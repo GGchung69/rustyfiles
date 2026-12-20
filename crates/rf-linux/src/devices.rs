@@ -302,7 +302,8 @@ pub fn drives() -> Vec<(Drive, Volume)> {
             } else {
                 DriveKind::Fixed
             };
-            let d = Drive { root, letter: letter_of(i), label, kind, total, free, fs: v.fs.clone(), external: v.usb, no_media: false };
+            let no_media = v.mount.is_none();
+            let d = Drive { root, letter: letter_of(i), label, kind, total, free, fs: v.fs.clone(), external: v.usb, no_media };
             (d, v)
         })
         .collect()
@@ -353,6 +354,24 @@ pub fn mount_for(path: &Path) -> anyhow::Result<Option<PathBuf>> {
     // "Mounted /dev/sdb1 at /run/media/user/LABEL"
     let at = said.trim().rsplit_once(" at ").map(|(_, p)| PathBuf::from(p.trim_end_matches('.')));
     Ok(Some(at.unwrap_or_else(|| v.root())))
+}
+
+/// Unmounts a single mounted volume at `path` without powering off the disk (so sibling partitions stay mounted).
+pub fn unmount(path: &Path) -> anyhow::Result<()> {
+    let Some(v) = scan().into_iter().find(|v| v.mount.as_deref() == Some(path)) else {
+        anyhow::bail!("volume is not mounted");
+    };
+    if v.mount.as_deref() == Some(Path::new("/")) {
+        anyhow::bail!("the system drive cannot be unmounted");
+    }
+    if v.network {
+        let ok = Command::new("umount").arg(path).status().is_ok_and(|s| s.success())
+            || Command::new("fusermount3").arg("-u").arg(path).status().is_ok_and(|s| s.success());
+        anyhow::ensure!(ok, "could not unmount {}", path.display());
+        return Ok(());
+    }
+    udisksctl(&["unmount", "-b", &v.source])?;
+    Ok(())
 }
 
 pub fn eject(letter: char) -> anyhow::Result<()> {
@@ -437,5 +456,21 @@ mod tests {
         assert_eq!(d[0].0.root, PathBuf::from("/"));
         assert_eq!(d[0].0.letter, 'C');
         assert!(d[0].0.total > 0);
+    }
+
+    #[test]
+    fn unmounted_drive_reports_zero_used_fraction() {
+        let d = Drive {
+            root: PathBuf::from("/run/media/user/Valorant"),
+            letter: 'K',
+            label: "Valorant".into(),
+            kind: DriveKind::Fixed,
+            total: 35_000_000_000,
+            free: 0,
+            fs: "ntfs".into(),
+            external: false,
+            no_media: true,
+        };
+        assert_eq!(d.used_fraction(), 0.0);
     }
 }

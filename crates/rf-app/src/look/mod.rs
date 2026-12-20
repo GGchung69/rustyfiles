@@ -142,6 +142,29 @@ impl LookManager {
     /// `other`: a second file, compared with `path` (see [`LookManager::compare`]).
     fn open(path: PathBuf, opts: ShowOpts, other: Option<PathBuf>, cx: &mut App) {
         let s = cx.global::<LookSettings>().clone();
+        #[cfg(target_os = "linux")]
+        let (work, display_id) = {
+            let active_disp = cx
+                .active_window()
+                .and_then(|w| w.update(cx, |_, win, cx| win.display(cx)).ok().flatten())
+                .or_else(|| cx.primary_display());
+            match active_disp {
+                Some(d) => {
+                    let b = d.visible_bounds();
+                    (
+                        geometry::Rect {
+                            x: f32::from(b.origin.x),
+                            y: f32::from(b.origin.y),
+                            w: f32::from(b.size.width),
+                            h: f32::from(b.size.height),
+                        },
+                        Some(d.id()),
+                    )
+                }
+                None => (rect(rf_win::look::win::work_area_at_cursor()), None),
+            }
+        };
+        #[cfg(not(target_os = "linux"))]
         let work = rect(rf_win::look::win::work_area_at_cursor());
         // a file in a slow place (a network drive) opens off the UI thread, in the window (two compared files always do)
         let slow = other.is_none() && rf_win::drives::slow_to_read(&path);
@@ -154,6 +177,7 @@ impl LookManager {
         let r = geometry::first_rect(size, work);
         let topmost = opts.topmost || s.look_topmost;
         // imlecin monitörü: GPUI koordinatları o monitörün ölçeğiyle çevirsin (çok monitörlü, farklı DPI)
+        #[cfg(not(target_os = "linux"))]
         let display_id = cx
             .displays()
             .into_iter()
@@ -170,9 +194,13 @@ impl LookManager {
             focus: s.look_focus_on_open,
             ..rf_ui::title_bar::window_options()
         };
-        // (a name of its own on Linux: the compositor's rules can float the preview instead of tiling it beside the list, issue 2)
+        // (a name of its own + Floating on Linux: Wayland compositors like Jay float child windows with set_parent and match app_id rules, issue 2)
         #[cfg(target_os = "linux")]
-        let options = gpui::WindowOptions { app_id: Some("com.rustyfiles.directlook".into()), ..options };
+        let options = gpui::WindowOptions {
+            kind: WindowKind::Floating,
+            app_id: Some("com.rustyfiles.directlook".into()),
+            ..options
+        };
         let show_in_taskbar = s.look_show_in_taskbar;
         match cx.open_window_sync(options, move |window, cx| {
             let hwnd = window::hwnd_of(window);

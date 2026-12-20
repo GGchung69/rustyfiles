@@ -557,7 +557,9 @@ pub mod emoji {
 }
 
 pub mod clipboard {
-    use std::path::PathBuf;
+    use std::io::Write;
+    use std::path::{Path, PathBuf};
+    use std::process::{Command, Stdio};
     use crate::fileops::Transfer;
 
     pub enum Content {
@@ -566,9 +568,9 @@ pub mod clipboard {
         Text(String),
     }
 
-    // The files copied or cut are kept in this process, so Copy, Cut and Paste work between rustyfiles' own folders, tabs and
-    // windows. They are not on the desktop's clipboard yet: rf-gpui's Linux clipboard holds text and pictures only (no
-    // text/uri-list), so another program does not see them, nor do they see its files.
+    // In-process mirror for fast UI checks (has_files, cut marks) and when no Wayland clipboard
+    // helper is present; synchronized with Wayland via wl-copy/wl-paste (text/uri-list,
+    // x-special/gnome-copied-files, image/png, text/plain) so copy/paste works across apps on Jay.
     static FILES: std::sync::Mutex<Option<(Vec<PathBuf>, Transfer)>> = std::sync::Mutex::new(None);
     static SEQUENCE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
 
@@ -576,22 +578,220 @@ pub mod clipboard {
         FILES.lock().unwrap_or_else(|p| p.into_inner())
     }
 
+    fn wayland_active() -> bool {
+        !cfg!(test) && std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty())
+    }
+
+    fn has_wl_copy() -> bool {
+        static HAS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        wayland_active() && *HAS.get_or_init(|| crate::on_path("wl-copy"))
+    }
+
+    fn has_wl_paste() -> bool {
+        static HAS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        wayland_active() && *HAS.get_or_init(|| crate::on_path("wl-paste"))
+    }
+
+    fn encode_file_uri(path: &Path) -> String {
+        use std::os::unix::ffi::OsStrExt;
+        let mut out = String::from("file://");
+        for &b in path.as_os_str().as_bytes() {
+            let safe = b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'_' | b'.' | b'~');
+            if safe {
+                out.push(b as char);
+            } else {
+                use std::fmt::Write as _;
+                let _ = write!(out, "%{b:02X}");
+            }
+        }
+        out
+    }
+
+    fn decode_file_uri(line: &str) -> Option<PathBuf> {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+        let line = line.trim();
+        let rest = line.strip_prefix("file://")?;
+        // Strip optional localhost authority (file://localhost/path -> /path)
+        let path_part = if rest.starts_with('/') {
+            rest
+        } else if let Some(after) = rest.strip_prefix("localhost/") {
+            &rest["localhost".len()..]
+        } else {
+            return None;
+        };
+        let bytes = path_part.as_bytes();
+        let mut out = Vec::with_capacity(bytes.len());
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'%' && i + 2 < bytes.len() {
+                let hi = (bytes[i + 1] as char).to_digit(16);
+                let lo = (bytes[i + 2] as char).to_digit(16);
+                if let (Some(h), Some(l)) = (hi, lo) {
+                    out.push(((h << 4) | l) as u8);
+                    i += 3;
+                    continue;
+                }
+            }
+            out.push(bytes[i]);
+            i += 1;
+        }
+        (!out.is_empty()).then(|| PathBuf::from(OsString::from_vec(out)))
+    }
+
+    fn parse_uri_list(text: &str) -> Vec<PathBuf> {
+        text.lines()
+            .filter(|l| !l.trim_start().starts_with('#'))
+            .filter_map(decode_file_uri)
+            .collect()
+    }
+
+    fn parse_gnome_copied_files(text: &str) -> Option<(Vec<PathBuf>, Transfer)> {
+        let mut lines = text.lines();
+        let kind = match lines.next()?.trim() {
+            "cut" => Transfer::Move,
+            "copy" => Transfer::Copy,
+            _ => return None,
+        };
+        let paths: Vec<PathBuf> = lines.filter_map(decode_file_uri).collect();
+        (!paths.is_empty()).then_some((paths, kind))
+    }
+
+    fn wl_copy_bytes(mime: &str, bytes: &[u8]) {
+        if !has_wl_copy() {
+            return;
+        }
+        if let Ok(mut child) = Command::new("wl-copy")
+            .args(["--type", mime])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            if let Some(mut stdin) = child.stdin.take() {
+                let _ = stdin.write_all(bytes);
+            }
+            let _ = child.wait();
+        }
+    }
+
+    fn wl_paste_types() -> Option<Vec<String>> {
+        if !has_wl_paste() {
+            return None;
+        }
+        let out = Command::new("wl-paste")
+            .arg("--list-types")
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        Some(String::from_utf8_lossy(&out.stdout).lines().map(|s| s.trim().to_string()).collect())
+    }
+
+    fn wl_paste_bytes(mime: &str) -> Option<Vec<u8>> {
+        let out = Command::new("wl-paste")
+            .args(["--no-newline", "--type", mime])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .ok()?;
+        (out.status.success() && !out.stdout.is_empty()).then_some(out.stdout)
+    }
+
     pub fn clear(_owner: isize) -> anyhow::Result<()> {
         *files() = None;
         SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if has_wl_copy() {
+            let _ = Command::new("wl-copy").arg("--clear").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status();
+        }
         Ok(())
     }
     pub fn sequence() -> u32 { SEQUENCE.load(std::sync::atomic::Ordering::Relaxed) }
+    /// Updates the in-process clipboard record without spawning `wl-copy` (used when GPUI's native
+    /// Wayland `wl_data_source` already published the multi-MIME selection).
+    pub fn set_files_local(paths: &[PathBuf], kind: Transfer) {
+        *files() = (!paths.is_empty()).then(|| (paths.to_vec(), kind));
+        SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
     pub fn set_files(_owner: isize, paths: &[PathBuf], kind: Transfer) -> anyhow::Result<()> {
         *files() = (!paths.is_empty()).then(|| (paths.to_vec(), kind));
         SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if has_wl_copy() {
+            if paths.is_empty() {
+                let _ = Command::new("wl-copy").arg("--clear").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status();
+            } else {
+                let mut uri_list = String::new();
+                for p in paths {
+                    uri_list.push_str(&encode_file_uri(p));
+                    uri_list.push_str("\r\n");
+                }
+                wl_copy_bytes("text/uri-list", uri_list.as_bytes());
+            }
+        }
         Ok(())
     }
     pub fn has_files() -> bool { files().is_some() }
-    pub fn can_paste() -> bool { has_files() }
-    pub fn get_files(_owner: isize) -> anyhow::Result<Option<(Vec<PathBuf>, Transfer)>> { Ok(files().clone()) }
-    pub fn get_content(_owner: isize) -> anyhow::Result<Option<Content>> { Ok(None) }
-    pub fn set_image(_owner: isize, _w: u32, _h: u32, _rgba: &[u8], _png: &[u8]) -> anyhow::Result<()> { Ok(()) }
+    pub fn can_paste() -> bool { has_files() || has_wl_paste() }
+    pub fn get_files(_owner: isize) -> anyhow::Result<Option<(Vec<PathBuf>, Transfer)>> {
+        if let Some(types) = wl_paste_types() {
+            if types.iter().any(|t| t == "x-special/gnome-copied-files") {
+                if let Some(bytes) = wl_paste_bytes("x-special/gnome-copied-files") {
+                    let text = String::from_utf8_lossy(&bytes);
+                    if let Some(parsed) = parse_gnome_copied_files(&text) {
+                        return Ok(Some(parsed));
+                    }
+                }
+            }
+            if types.iter().any(|t| t == "text/uri-list") {
+                if let Some(bytes) = wl_paste_bytes("text/uri-list") {
+                    let paths = parse_uri_list(&String::from_utf8_lossy(&bytes));
+                    if !paths.is_empty() {
+                        // Preserve Cut vs Copy when the Wayland selection matches our own copy/cut.
+                        let kind = files()
+                            .as_ref()
+                            .filter(|(own, _)| *own == paths)
+                            .map_or(Transfer::Copy, |(_, k)| *k);
+                        return Ok(Some((paths, kind)));
+                    }
+                }
+            }
+            // Wayland clipboard holds non-file content (e.g. a screenshot or text copied elsewhere);
+            // let get_content() handle it instead of pasting stale in-process files.
+            if !types.is_empty() {
+                return Ok(None);
+            }
+        }
+        Ok(files().clone())
+    }
+    pub fn get_content(_owner: isize) -> anyhow::Result<Option<Content>> {
+        let Some(types) = wl_paste_types() else { return Ok(None) };
+        if types.iter().any(|t| t == "image/png") {
+            if let Some(bytes) = wl_paste_bytes("image/png") {
+                return Ok(Some(Content::Png(bytes)));
+            }
+        }
+        for mime in ["text/plain;charset=utf-8", "text/plain"] {
+            if types.iter().any(|t| t == mime) {
+                if let Some(bytes) = wl_paste_bytes(mime) {
+                    if let Ok(s) = String::from_utf8(bytes) {
+                        if !s.is_empty() {
+                            return Ok(Some(Content::Text(s)));
+                        }
+                    }
+                }
+            }
+        }
+        Ok(None)
+    }
+    pub fn set_image(_owner: isize, _w: u32, _h: u32, _rgba: &[u8], png: &[u8]) -> anyhow::Result<()> {
+        if !png.is_empty() {
+            wl_copy_bytes("image/png", png);
+        }
+        Ok(())
+    }
 
     #[cfg(test)]
     mod tests {
@@ -608,6 +808,18 @@ pub mod clipboard {
             set_files(0, &[PathBuf::from("/a")], Transfer::Copy).unwrap();
             clear(0).unwrap();
             assert_eq!(get_files(0).unwrap(), None);
+        }
+
+        #[test]
+        fn file_uri_round_trips_spaces_and_special_chars() {
+            let p = PathBuf::from("/home/ggchung/my file #1 (100%).png");
+            let uri = encode_file_uri(&p);
+            assert_eq!(uri, "file:///home/ggchung/my%20file%20%231%20%28100%25%29.png");
+            assert_eq!(parse_uri_list(&format!("# comment\r\n{uri}\r\n")), vec![p.clone()]);
+            assert_eq!(
+                parse_gnome_copied_files(&format!("cut\n{uri}\n")),
+                Some((vec![p], Transfer::Move))
+            );
         }
     }
 }
@@ -1055,7 +1267,7 @@ pub mod drives {
             }
         }
         pub fn used_fraction(&self) -> f32 {
-            if self.total == 0 { return 0.0; }
+            if self.total == 0 || self.no_media { return 0.0; }
             (self.total.saturating_sub(self.free) as f64 / self.total as f64) as f32
         }
     }
@@ -4295,7 +4507,9 @@ pub mod look {
 
         pub fn is_raw(_ext: &str) -> bool { false }
         pub fn decode_raw_preview(_path: &Path, _max_side: u32) -> Option<Decoded> { None }
-        pub fn dimensions(_path: &Path) -> Option<(u32, u32)> { None }
+        pub fn dimensions(path: &Path) -> Option<(u32, u32)> {
+            image::ImageReader::open(path).ok()?.with_guessed_format().ok()?.into_dimensions().ok()
+        }
         pub fn decode_full(path: &Path, max_side: u32) -> anyhow::Result<Decoded> {
             decode(path, max_side)
         }
@@ -5408,7 +5622,17 @@ pub mod shell {
     }
     /// The terminal programs tried when `$TERMINAL` names none, in the order they are preferred: the desktop's own first,
     /// then the common ones.
-    const TERMINALS: &[&str] = &["x-terminal-emulator", "gnome-terminal", "konsole", "xfce4-terminal", "alacritty", "kitty", "wezterm", "foot", "xterm"];
+    const TERMINALS: &[&str] = &["x-terminal-emulator", "gnome-terminal", "konsole", "xfce4-terminal", "alacritty", "kitty", "wezterm", "footclient", "foot", "xterm"];
+
+    fn foot_server_running() -> bool {
+        let Ok(runtime) = std::env::var("XDG_RUNTIME_DIR") else { return false };
+        let Ok(entries) = std::fs::read_dir(runtime) else { return false };
+        entries.flatten().any(|e| {
+            let name = e.file_name();
+            let s = name.to_string_lossy();
+            s.starts_with("foot") && s.ends_with(".sock")
+        })
+    }
 
     /// The terminal to start: `$TERMINAL` when it is set and installed (the user's own choice), else the first of
     /// [`TERMINALS`] that is. `installed` says whether a program is there (the tests give their own answer).
@@ -5419,7 +5643,10 @@ pub mod shell {
         {
             return Some(w.to_string());
         }
-        TERMINALS.iter().find(|t| installed(t)).map(|t| t.to_string())
+        TERMINALS
+            .iter()
+            .find(|&&t| (t != "footclient" || foot_server_running()) && installed(t))
+            .map(|t| t.to_string())
     }
 
     /// How a terminal is told to open in `dir`: the arguments that name the folder, for the ones that do not keep the
@@ -5433,7 +5660,7 @@ pub mod shell {
             "wezterm" => vec!["start".into(), "--cwd".into(), d],
             "kitty" => vec!["--directory".into(), d],
             "alacritty" => vec!["--working-directory".into(), d],
-            "foot" => vec!["--working-directory".into(), d],
+            "foot" | "footclient" => vec!["--working-directory".into(), d],
             _ => Vec::new(),
         }
     }
@@ -6033,6 +6260,8 @@ pub mod volume {
         crate::drives::list_drives().into_iter().filter(|d| d.kind == crate::drives::DriveKind::Removable).map(|d| (d.letter, d.display_name())).collect()
     }
     pub fn eject(drive_letter: char) -> anyhow::Result<()> { crate::devices::eject(drive_letter) }
+    pub fn mount(path: &std::path::Path) -> anyhow::Result<Option<std::path::PathBuf>> { crate::devices::mount_for(path) }
+    pub fn unmount(path: &std::path::Path) -> anyhow::Result<()> { crate::devices::unmount(path) }
 }
 
 pub mod watch {

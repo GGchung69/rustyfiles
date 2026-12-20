@@ -1595,7 +1595,7 @@ impl FolderView {
                 }
                 v
             }
-            BarMenu::View { dual, shelf } if !crate::fluent_menu::in_window_menus() => {
+            BarMenu::View { dual, shelf } if !crate::fluent_menu::in_window_menus() || cfg!(target_os = "linux") => {
                 // Files' layout flyout (tiles, size slider, switches)
                 // opened after this update: its first frame reads this view
                 window.defer(cx, move |window, cx| crate::layout_panel::open(me, dual, shelf, pos, window, cx));

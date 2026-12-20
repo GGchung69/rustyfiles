@@ -28,6 +28,14 @@ pub fn open(view: WeakEntity<FolderView>, dual: bool, shelf: bool, pos: Point<Pi
     crate::flyout::toggle("layout", pos, WIDTH, body, explorer_style, window, cx);
 }
 
+fn dispatch_owner(owner: AnyWindowHandle, action: Box<dyn Action>, window: &mut Window, cx: &mut App) {
+    if window.window_handle() == owner {
+        window.dispatch_action(action, cx);
+    } else {
+        let _ = owner.update(cx, |_, w, cx| w.dispatch_action(action, cx));
+    }
+}
+
 fn section(p: &Palette, title: &str) -> Div {
     div().px_4().pt_3().pb_2().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(p.text).child(title.to_string())
 }
@@ -261,7 +269,7 @@ fn render(v: &Entity<FolderView>, owner: AnyWindowHandle, dual: Rc<Cell<bool>>, 
                 t!("Çift panel"),
                 crate::settings_view::switch("lt-dual", p, d, move |window, cx| {
                     dual2.set(!dual2.get());
-                    let _ = owner.update(cx, |_, w, cx| w.dispatch_action(Box::new(crate::actions::ToggleDualPane), cx));
+                    dispatch_owner(owner, Box::new(crate::actions::ToggleDualPane), window, cx);
                     window.refresh();
                 }),
             ))
@@ -271,7 +279,7 @@ fn render(v: &Entity<FolderView>, owner: AnyWindowHandle, dual: Rc<Cell<bool>>, 
             el.child(row(
                 t!("Panelleri karşılaştır"),
                 crate::settings_view::switch("lt-compare", p, compared, move |window, cx| {
-                    let _ = owner.update(cx, |_, w, cx| w.dispatch_action(Box::new(crate::actions::ComparePanes), cx));
+                    dispatch_owner(owner, Box::new(crate::actions::ComparePanes), window, cx);
                     window.refresh();
                 }),
             ))
@@ -281,7 +289,7 @@ fn render(v: &Entity<FolderView>, owner: AnyWindowHandle, dual: Rc<Cell<bool>>, 
             el.child(row(
                 t!("Alt klasörleri de karşılaştır"),
                 crate::settings_view::switch("lt-compare-sub", p, subfolders, move |window, cx| {
-                    let _ = owner.update(cx, |_, w, cx| w.dispatch_action(Box::new(crate::actions::CompareSubfolders), cx));
+                    dispatch_owner(owner, Box::new(crate::actions::CompareSubfolders), window, cx);
                     window.refresh();
                 }),
             ))
@@ -291,7 +299,7 @@ fn render(v: &Entity<FolderView>, owner: AnyWindowHandle, dual: Rc<Cell<bool>>, 
                 t!("Raf"),
                 crate::settings_view::switch("lt-shelf", p, sh, move |window, cx| {
                     shelf2.set(!shelf2.get());
-                    let _ = owner.update(cx, |_, w, cx| w.dispatch_action(Box::new(crate::actions::ToggleShelf), cx));
+                    dispatch_owner(owner, Box::new(crate::actions::ToggleShelf), window, cx);
                     window.refresh();
                 }),
             ))

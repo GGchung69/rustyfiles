@@ -788,9 +788,21 @@ pub mod jumplist {
 pub mod jumplists {}
 
 pub mod keys {
-    pub fn shift_down() -> bool { false }
-    pub fn ctrl_down() -> bool { false }
-    pub fn alt_down() -> bool { false }
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    static SHIFT: AtomicBool = AtomicBool::new(false);
+    static CTRL: AtomicBool = AtomicBool::new(false);
+    static ALT: AtomicBool = AtomicBool::new(false);
+
+    pub fn set_modifiers(ctrl: bool, shift: bool, alt: bool) {
+        CTRL.store(ctrl, Ordering::Relaxed);
+        SHIFT.store(shift, Ordering::Relaxed);
+        ALT.store(alt, Ordering::Relaxed);
+    }
+
+    pub fn shift_down() -> bool { SHIFT.load(Ordering::Relaxed) }
+    pub fn ctrl_down() -> bool { CTRL.load(Ordering::Relaxed) }
+    pub fn alt_down() -> bool { ALT.load(Ordering::Relaxed) }
     pub fn left_button_down() -> bool { false }
     pub fn shifted_char(_vk: u16) -> Option<String> { None }
     pub fn unshifted_char(_vk: u16) -> Option<String> { None }
@@ -1245,7 +1257,10 @@ pub mod shell_window {
 }
 
 pub mod shellfolder {
-    use std::path::PathBuf;
+    use std::collections::HashSet;
+    use std::path::{Path, PathBuf};
+    use std::process::{Command, Stdio};
+
     pub const THIS_PC: &str = "::{20D04FE0-3AEA-1069-A2D8-08002B30309D}";
     pub const NETWORK: &str = "::{F02C1A0D-BE21-4350-88B0-7367FC96EF3C}";
     #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1266,12 +1281,330 @@ pub mod shellfolder {
     }
     pub fn is_namespace_name(_s: &str) -> bool { false }
     pub fn browsable(_s: &str) -> Option<Place> { None }
-    pub fn display_name(_parsing: &str) -> Option<String> { None }
+    pub fn display_name(parsing: &str) -> Option<String> {
+        if parsing.eq_ignore_ascii_case(NETWORK) {
+            return Some("Network".to_string());
+        }
+        None
+    }
     pub fn parent(_parsing: &str) -> Option<Place> { None }
     pub fn devices() -> Vec<ShellChild> { Vec::new() }
-    pub fn list(_parsing: &str, _cancel: &dyn Fn() -> bool, _on_batch: &mut dyn FnMut(Vec<ShellChild>)) -> anyhow::Result<usize> { Ok(0) }
-    pub fn to_lines(_children: &[ShellChild]) -> String { String::new() }
-    pub fn from_lines(_s: &str) -> Vec<ShellChild> { Vec::new() }
+
+    fn push_unique(out: &mut Vec<ShellChild>, seen: &mut HashSet<String>, child: ShellChild) {
+        let key = child.parsing.to_ascii_lowercase();
+        if seen.insert(key) {
+            out.push(child);
+        }
+    }
+
+    pub(crate) fn parse_ssh_config(text: &str) -> Vec<(String, String)> {
+        let mut hosts: Vec<(Vec<String>, Option<String>, Option<String>, Option<u16>)> = Vec::new();
+        let mut cur: Option<(Vec<String>, Option<String>, Option<String>, Option<u16>)> = None;
+        for raw in text.lines() {
+            let line = raw.split('#').next().unwrap_or("").trim();
+            if line.is_empty() {
+                continue;
+            }
+            let (key, val) = match line.split_once(|c: char| c.is_whitespace() || c == '=') {
+                Some((k, v)) => (k.trim(), v.trim().trim_start_matches('=').trim()),
+                None => continue,
+            };
+            if key.eq_ignore_ascii_case("Host") {
+                if let Some(prev) = cur.take() {
+                    hosts.push(prev);
+                }
+                let names: Vec<String> = val
+                    .split_whitespace()
+                    .filter(|h| !h.contains('*') && !h.contains('?') && !h.starts_with('!'))
+                    .map(str::to_string)
+                    .collect();
+                cur = (!names.is_empty()).then_some((names, None, None, None));
+            } else if let Some((_, ref mut hostname, ref mut user, ref mut port)) = cur {
+                if key.eq_ignore_ascii_case("HostName") && hostname.is_none() && !val.is_empty() {
+                    *hostname = Some(val.to_string());
+                } else if key.eq_ignore_ascii_case("User") && user.is_none() && !val.is_empty() {
+                    *user = Some(val.to_string());
+                } else if key.eq_ignore_ascii_case("Port") && port.is_none() {
+                    *port = val.parse::<u16>().ok();
+                }
+            }
+        }
+        if let Some(last) = cur {
+            hosts.push(last);
+        }
+        let mut out = Vec::new();
+        for (names, hostname, user, port) in hosts {
+            let display = names.join(" / ");
+            let target_host = hostname.unwrap_or_else(|| names[0].clone());
+            let mut uri = String::from("sftp://");
+            if let Some(u) = user {
+                uri.push_str(&u);
+                uri.push('@');
+            }
+            uri.push_str(&target_host);
+            if let Some(p) = port.filter(|&p| p != 22) {
+                uri.push(':');
+                uri.push_str(&p.to_string());
+            }
+            out.push((display, uri));
+        }
+        out
+    }
+
+    fn recent_sftp_roots() -> Vec<(String, String)> {
+        let Some(data_dir) = std::env::var_os("XDG_DATA_HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))
+        else {
+            return Vec::new();
+        };
+        let Ok(text) = std::fs::read_to_string(data_dir.join("rustyfiles/folder_history.json")) else {
+            return Vec::new();
+        };
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(&text) else {
+            return Vec::new();
+        };
+        let Some(arr) = val.as_array() else { return Vec::new() };
+        let mut out = Vec::new();
+        for item in arr {
+            let Some(p) = item.get("path").and_then(|v| v.as_str()) else { continue };
+            let Some(url) = crate::sftp::SftpUrl::parse(p) else { continue };
+            let mut root = String::from("sftp://");
+            if let Some(ref u) = url.user {
+                root.push_str(u);
+                root.push('@');
+            }
+            root.push_str(&url.host);
+            if url.port != 22 {
+                root.push(':');
+                root.push_str(&url.port.to_string());
+            }
+            let host_label = if url.port != 22 { format!("{}:{}", url.host, url.port) } else { url.host.clone() };
+            let label = match &url.user {
+                Some(u) => format!("{u}@{host_label} (SFTP)"),
+                None => format!("{host_label} (SFTP)"),
+            };
+            out.push((label, root));
+        }
+        out
+    }
+
+    fn gvfs_network_entries() -> Vec<ShellChild> {
+        if !crate::on_path("gio") {
+            return Vec::new();
+        }
+        let Ok(out) = Command::new("gio")
+            .args(["list", "-a", "standard::display-name,standard::target-uri,standard::type", "network://"])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+        else {
+            return Vec::new();
+        };
+        if !out.status.success() {
+            return Vec::new();
+        }
+        let text = String::from_utf8_lossy(&out.stdout);
+        let mut res = Vec::new();
+        for line in text.lines() {
+            let mut display = None;
+            let mut target = None;
+            for part in line.split('\t') {
+                if let Some(v) = part.strip_prefix("standard::display-name=") {
+                    display = Some(v.trim().to_string());
+                } else if let Some(v) = part.strip_prefix("standard::target-uri=") {
+                    target = Some(v.trim().to_string());
+                }
+            }
+            let Some(uri) = target.filter(|u| !u.is_empty()) else { continue };
+            let name = display.filter(|n| !n.is_empty()).unwrap_or_else(|| uri.clone());
+            let fs_path = if crate::sftp::is_sftp(Path::new(&uri)) || crate::ftp::is_ftp(Path::new(&uri)) {
+                Some(PathBuf::from(&uri))
+            } else {
+                None
+            };
+            res.push(ShellChild { name, parsing: uri, is_folder: true, fs_path, size: None, modified_ms: None, created_ms: None });
+        }
+        res
+    }
+
+    fn avahi_network_entries(cancel: &dyn Fn() -> bool) -> Vec<ShellChild> {
+        if !crate::on_path("avahi-browse") {
+            return Vec::new();
+        }
+        let mut res = Vec::new();
+        for (svc, scheme, tag) in [
+            ("_sftp-ssh._tcp", "sftp", "SFTP"),
+            ("_smb._tcp", "smb", "SMB"),
+            ("_webdav._tcp", "dav", "WebDAV"),
+            ("_ftp._tcp", "ftp", "FTP"),
+        ] {
+            if cancel() {
+                break;
+            }
+            let Ok(out) = Command::new("avahi-browse")
+                .args(["-t", "-p", "-r", svc])
+                .stdin(Stdio::null())
+                .stderr(Stdio::null())
+                .output()
+            else {
+                continue;
+            };
+            if !out.status.success() {
+                continue;
+            }
+            for line in String::from_utf8_lossy(&out.stdout).lines() {
+                // Resolved entries start with '=': =;iface;proto;name;type;domain;hostname;addr;port;txt
+                let cols: Vec<&str> = line.split(';').collect();
+                if cols.first() != Some(&"=") || cols.len() < 9 {
+                    continue;
+                }
+                let svc_name = cols[3].replace("\\032", " ");
+                let host = if !cols[7].is_empty() && !cols[7].contains(':') { cols[7] } else { cols[6] };
+                let port: u16 = cols[8].parse().unwrap_or(0);
+                if host.is_empty() {
+                    continue;
+                }
+                let default_port = match scheme { "sftp" => 22, "smb" => 445, "dav" => 80, "ftp" => 21, _ => 0 };
+                let uri = if port != 0 && port != default_port {
+                    format!("{scheme}://{host}:{port}")
+                } else {
+                    format!("{scheme}://{host}")
+                };
+                let name = format!("{svc_name} ({tag})");
+                let fs_path = matches!(scheme, "sftp" | "ftp").then(|| PathBuf::from(&uri));
+                res.push(ShellChild { name, parsing: uri, is_folder: true, fs_path, size: None, modified_ms: None, created_ms: None });
+            }
+        }
+        res
+    }
+
+    pub fn list(parsing: &str, cancel: &dyn Fn() -> bool, on_batch: &mut dyn FnMut(Vec<ShellChild>)) -> anyhow::Result<usize> {
+        if !parsing.eq_ignore_ascii_case(NETWORK) {
+            return Ok(0);
+        }
+        let mut seen = HashSet::new();
+        let mut immediate = Vec::new();
+
+        // 1. Active GVfs mounts & mounted kernel network filesystems
+        for (name, path) in crate::gvfs::mounts() {
+            push_unique(&mut immediate, &mut seen, ShellChild {
+                name,
+                parsing: path.to_string_lossy().into_owned(),
+                is_folder: true,
+                fs_path: Some(path),
+                size: None,
+                modified_ms: None,
+                created_ms: None,
+            });
+        }
+        for v in crate::devices::scan().into_iter().filter(|v| v.network) {
+            if let Some(m) = v.mount {
+                let name = m.file_name().map(|n| n.to_string_lossy().into_owned()).filter(|n| !n.is_empty()).unwrap_or_else(|| v.source.clone());
+                push_unique(&mut immediate, &mut seen, ShellChild {
+                    name,
+                    parsing: m.to_string_lossy().into_owned(),
+                    is_folder: true,
+                    fs_path: Some(m),
+                    size: None,
+                    modified_ms: None,
+                    created_ms: None,
+                });
+            }
+        }
+
+        // 2. Recently visited SFTP servers & ~/.ssh/config hosts
+        for (name, uri) in recent_sftp_roots() {
+            push_unique(&mut immediate, &mut seen, ShellChild {
+                name,
+                parsing: uri.clone(),
+                is_folder: true,
+                fs_path: Some(PathBuf::from(uri)),
+                size: None,
+                modified_ms: None,
+                created_ms: None,
+            });
+        }
+        if let Some(home) = std::env::var_os("HOME") {
+            if let Ok(cfg) = std::fs::read_to_string(PathBuf::from(home).join(".ssh/config")) {
+                for (host, uri) in parse_ssh_config(&cfg) {
+                    push_unique(&mut immediate, &mut seen, ShellChild {
+                        name: format!("{host} (SSH)"),
+                        parsing: uri.clone(),
+                        is_folder: true,
+                        fs_path: Some(PathBuf::from(uri)),
+                        size: None,
+                        modified_ms: None,
+                        created_ms: None,
+                    });
+                }
+            }
+        }
+
+        let mut total = 0usize;
+        if !immediate.is_empty() {
+            total += immediate.len();
+            on_batch(immediate);
+        }
+        if cancel() {
+            return Ok(total);
+        }
+
+        // 3. Live LAN discovery via GVfs network:// and Avahi mDNS
+        let mut discovered = Vec::new();
+        for child in gvfs_network_entries() {
+            push_unique(&mut discovered, &mut seen, child);
+        }
+        if !cancel() {
+            for child in avahi_network_entries(cancel) {
+                push_unique(&mut discovered, &mut seen, child);
+            }
+        }
+        if !discovered.is_empty() {
+            total += discovered.len();
+            on_batch(discovered);
+        }
+        Ok(total)
+    }
+
+    pub fn to_lines(children: &[ShellChild]) -> String {
+        let mut out = String::new();
+        for c in children {
+            let fs = c.fs_path.as_ref().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
+            let clean = |s: &str| s.replace(['\t', '\r', '\n'], " ");
+            out.push_str(&clean(&c.name));
+            out.push('\t');
+            out.push_str(&clean(&c.parsing));
+            out.push('\t');
+            out.push_str(&clean(&fs));
+            out.push('\n');
+        }
+        out
+    }
+
+    pub fn from_lines(s: &str) -> Vec<ShellChild> {
+        s.lines()
+            .filter_map(|line| {
+                let mut parts = line.splitn(3, '\t');
+                let name = parts.next()?.trim();
+                let parsing = parts.next()?.trim();
+                let fs = parts.next().unwrap_or("").trim();
+                if name.is_empty() || parsing.is_empty() {
+                    return None;
+                }
+                Some(ShellChild {
+                    name: name.to_string(),
+                    parsing: parsing.to_string(),
+                    is_folder: true,
+                    fs_path: (!fs.is_empty()).then(|| PathBuf::from(fs)),
+                    size: None,
+                    modified_ms: None,
+                    created_ms: None,
+                })
+            })
+            .collect()
+    }
     pub fn copy_out(_sources: &[String], _dest: &std::path::Path) -> anyhow::Result<bool> { Ok(false) }
     pub fn open(_parsing: &str) -> anyhow::Result<()> { Ok(()) }
     pub fn last_segment(parsing: &str) -> &str { parsing.rsplit('/').next().unwrap_or(parsing) }

@@ -168,4 +168,48 @@ mod tests {
         assert!(fileinfo::info(&listing_dir.join("dir_link")).unwrap().is_dir);
         let _ = std::fs::remove_dir_all(&base);
     }
+    #[test]
+    fn ssh_config_and_network_cache_roundtrip() {
+        let cfg = r#"
+# comment
+Host *
+    ServerAliveInterval 60
+
+Host steam droiddeck
+    HostName 192.168.1.151
+    User ggchung
+    Port 2222
+
+Host redmi
+    HostName 192.168.1.99
+"#;
+        let parsed = shellfolder::parse_ssh_config(cfg);
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0], ("steam / droiddeck".into(), "sftp://ggchung@192.168.1.151:2222".into()));
+        assert_eq!(parsed[1], ("redmi".into(), "sftp://192.168.1.99".into()));
+
+        let items = vec![
+            shellfolder::ShellChild {
+                name: "192.168.1.151 (SFTP)".into(),
+                parsing: "sftp://192.168.1.151".into(),
+                is_folder: true,
+                fs_path: Some(std::path::PathBuf::from("sftp://192.168.1.151")),
+                size: None,
+                modified_ms: None,
+                created_ms: None,
+            },
+            shellfolder::ShellChild {
+                name: "NAS (SMB)".into(),
+                parsing: "smb://nas.local".into(),
+                is_folder: true,
+                fs_path: None,
+                size: None,
+                modified_ms: None,
+                created_ms: None,
+            },
+        ];
+        let lines = shellfolder::to_lines(&items);
+        let back = shellfolder::from_lines(&lines);
+        assert_eq!(back, items);
+    }
 }

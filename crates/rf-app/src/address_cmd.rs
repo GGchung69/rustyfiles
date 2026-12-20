@@ -168,6 +168,48 @@ impl Workspace {
         .detach();
     }
 
+    /// Linux: mounts an unmounted volume through udisks2 off the UI thread, refreshes the sidebar, and opens it.
+    #[cfg(target_os = "linux")]
+    pub(super) fn mount_linux_drive(&mut self, dir: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        let d = dir.clone();
+        let work = cx.background_spawn(async move { rf_win::volume::mount(&d) });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = work.await;
+            let _ = this.update_in(cx, |ws, window, cx| {
+                ws.places.update(cx, |p, cx| p.refresh(cx));
+                match result {
+                    Ok(Some(at)) => ws.navigate(Location::Path(at), window, cx),
+                    Ok(None) => ws.navigate(Location::Path(dir), window, cx),
+                    Err(e) => crate::prompt::notice(crate::t!("Could not mount drive"), format!("{e:#}"), window, cx),
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Linux: unmounts a single mounted volume through udisks2 off the UI thread; open tabs on it go Home.
+    #[cfg(target_os = "linux")]
+    pub(super) fn unmount_linux_drive(&mut self, dir: PathBuf, letter: char, window: &mut Window, cx: &mut Context<Self>) {
+        let d = dir.clone();
+        crate::workspace::release_drive(letter, cx);
+        let work = cx.background_spawn(async move { rf_win::volume::unmount(&d) });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = work.await;
+            let _ = this.update_in(cx, |ws, window, cx| {
+                ws.places.update(cx, |p, cx| p.refresh(cx));
+                match result {
+                    Ok(()) => {
+                        if matches!(ws.active_tab().read(cx).location(), Location::Path(p) if p.starts_with(&dir)) {
+                            ws.navigate(Location::Home, window, cx);
+                        }
+                    }
+                    Err(e) => crate::prompt::notice(crate::t!("Could not unmount drive"), format!("{e:#}"), window, cx),
+                }
+            });
+        })
+        .detach();
+    }
+
     /// The address field's Enter. `from_completion`: the text is a completion that was picked in the list (arrow keys), which is a
     /// place by construction and never a command.
     ///

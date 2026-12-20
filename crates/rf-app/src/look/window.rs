@@ -770,6 +770,11 @@ impl LookWindow {
     /// Görüntüleyicinin içeriği; gövdeden sürükleme dosyayı dışarı sürükler.
     fn render_content(&mut self, selection: rf_ui::selection::Selection, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let inner = self.viewer.render(window, cx);
+        let drag_paths: Vec<PathBuf> = match &self.other {
+            Some(o) => vec![self.path.clone(), o.clone()],
+            None => vec![self.path.clone()],
+        };
+        let drag_enabled = self.drag_by_body;
         v_flex()
             .id("look-content")
             .size_full()
@@ -788,6 +793,23 @@ impl LookWindow {
                     }
                 }
             }))
+            .when(cfg!(target_os = "linux") && drag_enabled, |d| {
+                d.on_drag(ExternalPaths(drag_paths.into()), |drag: &ExternalPaths, _offset, _window, cx| {
+                    cx.new(|_| drag.clone())
+                })
+                .external_drag_payload::<ExternalPaths>(|drag, window, _cx| {
+                    let entries: Vec<(PathBuf, bool)> = drag
+                        .paths()
+                        .iter()
+                        .filter(|p| p.exists())
+                        .map(|p| (p.clone(), p.is_dir()))
+                        .collect();
+                    #[cfg(target_os = "linux")]
+                    { crate::folder_view::build_file_drag_payload(entries, Palette::for_window(window).dark) }
+                    #[cfg(not(target_os = "linux"))]
+                    { let _ = window; (!entries.is_empty()).then(|| ExternalDragPayload::Files(FileDragPaths::new(entries))) }
+                })
+            })
             .child(inner)
             .into_any_element()
     }

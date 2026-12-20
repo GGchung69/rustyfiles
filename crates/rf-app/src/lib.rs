@@ -900,10 +900,10 @@ fn open_main_window_handle(
     }
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "linux"))]
 const MAIN_WINDOW_MIN_SIZE: (f32, f32) = (320., 240.);
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(not(any(target_os = "windows", target_os = "linux")))]
 const MAIN_WINDOW_MIN_SIZE: (f32, f32) = (720., 420.);
 
 #[cfg(all(test, target_os = "windows"))]

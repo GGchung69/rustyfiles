@@ -161,6 +161,10 @@ fn open_on_display(paths: Vec<PathBuf>, images: Entity<ImageCache>, locked: Lock
         display_id: display,
         window_min_size: Some(size(px(MIN_SIZE[0]), px(MIN_SIZE[1]))),
         window_background: crate::theme::properties_material(),
+        #[cfg(target_os = "linux")]
+        kind: WindowKind::Floating,
+        #[cfg(target_os = "linux")]
+        app_id: Some("com.rustyfiles.properties".into()),
         ..rf_ui::title_bar::window_options()
     };
     match rf_ui::root::open(options, cx, move |window, cx| {
@@ -1495,34 +1499,44 @@ impl PropsView {
                 },
             ],
         )];
-        out.push(if cloud_mount {
-            card(p, vec![div().py(px(7.)).text_sm().text_color(p.text_secondary).child(t!("Bulut kotası için Google One’a bakın")).into_any_element()])
-        } else { card(
-            p,
-            vec![
-                h_flex().gap_3().py(px(7.)).text_sm().items_center().child(swatch(used_color)).child(div().w(px(120.)).text_color(p.text_secondary).child(t!("Kullanılan alan"))).child(bytes(used)).into_any_element(),
-                // edged like the bar's empty part, or it is all but invisible on the dark card
-                h_flex().gap_3().py(px(7.)).text_sm().items_center().child(swatch(p.hover).border_1().border_color(p.border)).child(div().w(px(120.)).text_color(p.text_secondary).child(t!("Boş alan"))).child(bytes(d.free)).into_any_element(),
-                h_flex().gap_3().py(px(7.)).text_sm().items_center().child(div().size(px(12.))).child(div().w(px(120.)).text_color(p.text_secondary).child(t!("Kapasite"))).child(bytes(d.total)).into_any_element(),
-                // how full: a bar like the sidebar's, larger, with its figure under it in the same card row
-                v_flex()
-                    .child(
-                        div()
-                            .mt_2()
-                            .mb_1()
-                            .h(px(14.))
-                            .w_full()
-                            .rounded(px(7.))
-                            .bg(p.hover)
-                            .border_1()
-                            .border_color(p.border)
-                            .child(div().h_full().rounded(px(7.)).bg(used_color).w(relative(frac))),
-                    )
-                    .child(div().pb_1().text_xs().text_color(p.text_secondary).child(format!("{} {}", t!("Dolu:"), crate::i18n::pct(frac * 100.0))))
-                    .into_any_element(),
-            ],
-        ) });
-        if !cloud_mount && d.kind != DriveKind::Network && d.kind != DriveKind::Optical {
+        if d.no_media {
+            out.push(card(
+                p,
+                vec![
+                    row(p, t!("Durum"), t!("Not mounted").to_string()),
+                    row(p, t!("Kapasite"), if d.total > 0 { bytes(d.total) } else { "—".into() }),
+                ],
+            ));
+        } else if cloud_mount {
+            out.push(card(p, vec![div().py(px(7.)).text_sm().text_color(p.text_secondary).child(t!("Bulut kotası için Google One’a bakın")).into_any_element()]));
+        } else {
+            out.push(card(
+                p,
+                vec![
+                    h_flex().gap_3().py(px(7.)).text_sm().items_center().child(swatch(used_color)).child(div().w(px(120.)).text_color(p.text_secondary).child(t!("Kullanılan alan"))).child(bytes(used)).into_any_element(),
+                    // edged like the bar's empty part, or it is all but invisible on the dark card
+                    h_flex().gap_3().py(px(7.)).text_sm().items_center().child(swatch(p.hover).border_1().border_color(p.border)).child(div().w(px(120.)).text_color(p.text_secondary).child(t!("Boş alan"))).child(bytes(d.free)).into_any_element(),
+                    h_flex().gap_3().py(px(7.)).text_sm().items_center().child(div().size(px(12.))).child(div().w(px(120.)).text_color(p.text_secondary).child(t!("Kapasite"))).child(bytes(d.total)).into_any_element(),
+                    // how full: a bar like the sidebar's, larger, with its figure under it in the same card row
+                    v_flex()
+                        .child(
+                            div()
+                                .mt_2()
+                                .mb_1()
+                                .h(px(14.))
+                                .w_full()
+                                .rounded(px(7.))
+                                .bg(p.hover)
+                                .border_1()
+                                .border_color(p.border)
+                                .child(div().h_full().rounded(px(7.)).bg(used_color).w(relative(frac))),
+                        )
+                        .child(div().pb_1().text_xs().text_color(p.text_secondary).child(format!("{} {}", t!("Dolu:"), crate::i18n::pct(frac * 100.0))))
+                        .into_any_element(),
+                ],
+            ));
+        }
+        if !cfg!(target_os = "linux") && !cloud_mount && d.kind != DriveKind::Network && d.kind != DriveKind::Optical {
             let letter = d.letter;
             out.push(
                 link_button(p, "cleanup", L::Eraser, t!("Disk Temizleme…"))
@@ -2136,6 +2150,11 @@ fn load_one(p: &Path) -> Loaded {
         l.desc = rf_win::props::editable(p);
     }
     l.caps = rf_win::fileinfo::volume_caps(p);
+    #[cfg(target_os = "linux")]
+    {
+        l.drive = rf_win::drives::list_drives().into_iter().find(|d| d.root == p);
+    }
+    #[cfg(not(target_os = "linux"))]
     if is_dir && is_root(p) {
         let letter = p.to_string_lossy().chars().next().unwrap_or('C').to_ascii_uppercase();
         l.drive = rf_win::drives::list_drives().into_iter().find(|d| d.letter.to_ascii_uppercase() == letter);
@@ -2583,9 +2602,14 @@ impl Render for PropsView {
                 .child(label)
         };
         let dirty = self.dirty(cx);
-        let bar_w = title_bar_content_width(window.viewport_size().width, window.rem_size());
+        let bar_w = if cfg!(target_os = "linux") && !matches!(window.window_decorations(), Decorations::Client { .. }) {
+            px((f32::from(window.viewport_size().width) - 24.).max(80.))
+        } else {
+            title_bar_content_width(window.viewport_size().width, window.rem_size())
+        };
 
         v_flex()
+            .relative()
             .size_full()
             .bg(p.window_bg)
             .text_color(p.text)
@@ -2644,6 +2668,7 @@ impl Render for PropsView {
                             .on_click(cx.listener(|v, _, window, cx| v.apply(false, window, cx))),
                     ),
             )
+            .children(crate::select_box::overlay(window, cx))
     }
 }
 

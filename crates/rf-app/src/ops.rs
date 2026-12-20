@@ -130,6 +130,24 @@ fn cloud_paste() -> Option<(Vec<PathBuf>, Transfer)> {
     { None }
 }
 
+#[cfg(target_os = "linux")]
+pub(crate) fn write_files_to_clipboard_linux(paths: &[PathBuf], kind: Transfer, cx: &mut App) {
+    let plain = paths.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join("\n");
+    let meta = if kind == Transfer::Move { "cut" } else { "copy" };
+    let item = ClipboardItem {
+        entries: vec![
+            ClipboardEntry::ExternalPaths(ExternalPaths(paths.iter().cloned().collect())),
+            ClipboardEntry::String(ClipboardString {
+                text: plain,
+                metadata: Some(meta.to_string()),
+            }),
+        ],
+    };
+    rf_win::clipboard::set_files_local(paths, kind);
+    cx.write_to_clipboard(item);
+    crate::cut_marks::written(paths);
+}
+
 const MENU_NEW_TAB: u32 = 1;
 const MENU_PIN: u32 = 2;
 const MENU_COPY_PATH: u32 = 3;
@@ -657,7 +675,13 @@ impl FolderView {
         // a cut is drawn faded until it is pasted or the clipboard changes (issue 201); a copy ends an earlier cut's marks
         crate::cut_marks::cutting((kind == Transfer::Move).then_some(paths.as_slice()));
         cx.notify();
+        #[cfg(target_os = "linux")]
+        {
+            write_files_to_clipboard_linux(&paths, kind, cx);
+            return;
+        }
         // OpenClipboard can wait on other apps: never on the UI thread.
+        #[cfg(not(target_os = "linux"))]
         rf_win::sta::run_clipboard(move |owner| match rf_win::clipboard::set_files(owner, &paths, kind) {
             Ok(_) => crate::cut_marks::written(&paths),
             Err(e) => {

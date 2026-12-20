@@ -384,6 +384,11 @@ fn show_tab_drag_popup(
     dark: bool,
     cx: &mut App,
 ) {
+    // On Linux/Wayland there is no Win32 HWND and no client-controlled absolute window positioning;
+    // opening the popup anyway would leak an unpositioned xdg_toplevel window on every tab drag.
+    if owner_hwnd == 0 {
+        return;
+    }
     let TabDrag { title, location: loc, icon, windows_home, pinned, pill, .. } = drag;
     let perf_mode = cx.global::<crate::settings::Settings>().dock_performance;
     if cx.try_global::<TabDragPopupHost>().is_none() {
@@ -4196,6 +4201,12 @@ impl Workspace {
             FolderEvent::PickerText(text) => crate::picker::pasted_text(this, text, window, cx),
             FolderEvent::SidebarMenu(path) => this.sidebar_menu(path.clone(), window, cx),
             FolderEvent::NetworkMenu => this.network_menu(window, cx),
+            FolderEvent::ConnectNetwork(uri) => {
+                #[cfg(target_os = "linux")]
+                this.connect_network_place(uri.clone(), None, window, cx);
+                #[cfg(not(target_os = "linux"))]
+                let _ = uri;
+            }
             FolderEvent::ToOtherPane(kind, paths) => {
                 if let Some(other) = this.other_pane(emitter) {
                     let dest = match other.read(cx).location() {
@@ -7165,7 +7176,9 @@ impl Workspace {
         let control_margin = f32::from(rems(0.25).to_pixels(window.rem_size()));
         let label_padding = rems(0.5).to_pixels(window.rem_size());
         let label_gap = rems(0.375).to_pixels(window.rem_size());
-        let session_label_max_w = titlebar_session_label_max_width(self.viewport_w, vtab_w, vertical_tabs, control_margin);
+        let no_client_buttons = cfg!(target_os = "linux") && !matches!(window.window_decorations(), Decorations::Client { .. });
+        let bar_viewport_w = if no_client_buttons { self.viewport_w + TITLEBAR_WINDOW_BUTTONS_W - 16. } else { self.viewport_w };
+        let session_label_max_w = titlebar_session_label_max_width(bar_viewport_w, vtab_w, vertical_tabs, control_margin);
         let session_label_width = session_label_name.as_ref().map(|name| {
             let font_size = rems(0.75).to_pixels(window.rem_size());
             let run = window.text_style().to_run(name.len());
@@ -7201,7 +7214,7 @@ impl Workspace {
         let (tabs, new_tab): (Option<AnyElement>, Option<AnyElement>) = if vertical_tabs {
             (None, None)
         } else {
-            let tab_strip_w = titlebar_tabs_width(self.viewport_w, session_label_width, control_margin);
+            let tab_strip_w = titlebar_tabs_width(bar_viewport_w, session_label_width, control_margin);
             let (tabs, plus) = self.render_top_tab_strip(p, tab_strip_w, control_margin, window, cx);
             (Some(tabs), Some(plus))
         };
@@ -7210,7 +7223,7 @@ impl Workspace {
             theme::titlebar_h(),
             h_flex()
                     .h_full()
-                    .w(px(titlebar_content_width(self.viewport_w, vtab_w)))
+                    .w(px(titlebar_content_width(bar_viewport_w, vtab_w)))
                     .min_w_0()
                     .overflow_hidden()
                     .items_end()
@@ -8006,7 +8019,9 @@ impl Workspace {
         }
         let me = cx.entity().downgrade();
         let is_pinned = self.current_pins(cx).contains(&path);
-        let root = path.parent().is_none();
+        let matched_drive = self.places.read(cx).drives.iter().find(|d| d.root == path).cloned();
+        let root = path.parent().is_none() || matched_drive.is_some();
+        let unmounted_drive = matched_drive.as_ref().is_some_and(|d| d.no_media);
         let with = |f: fn(&mut Workspace, PathBuf, &mut Window, &mut Context<Workspace>)| {
             let (me, path) = (me.clone(), path.clone());
             move |w: &mut Window, cx: &mut App| {
@@ -8087,8 +8102,28 @@ impl Workspace {
         if rf_win::gvfs::mount_label(&path).is_some() {
             items.push(Item::action(t!("Disconnect"), MenuIcon::Lucide(L::Eject), with(|ws, p, w, cx| ws.disconnect_network_place(p, w, cx))));
         }
+        // Linux: Mount / Unmount / Eject actions for volumes listed in the Drives section
+        #[cfg(target_os = "linux")]
+        if let Some(ref d) = matched_drive {
+            if d.no_media {
+                items.push(Item::action(t!("Bağla"), MenuIcon::Lucide(L::HardDrive), with(|ws, p, w, cx| ws.mount_linux_drive(p, w, cx))));
+            } else if d.root != std::path::Path::new("/") {
+                let letter = d.letter;
+                let (me2, p2) = (me.clone(), path.clone());
+                items.push(Item::action(t!("Unmount"), MenuIcon::Lucide(L::Eject), move |w, cx| {
+                    let p = p2.clone();
+                    let _ = me2.update(cx, |ws, cx| ws.unmount_linux_drive(p, letter, w, cx));
+                }));
+                if matches!(d.kind, rf_win::DriveKind::Removable | rf_win::DriveKind::Optical) || d.external {
+                    let me3 = me.clone();
+                    items.push(Item::action(t!("Güvenle çıkar"), MenuIcon::Lucide(L::Power), move |w, cx| {
+                        let _ = me3.update(cx, |ws, cx| ws.eject_drive(letter, w, cx));
+                    }));
+                }
+            }
+        }
         // (a folder pinned from inside an archive, a pinned FTP folder: no terminal can start there)
-        if crate::ctx_menu::can_open_terminal(&path) {
+        if !unmounted_drive && crate::ctx_menu::can_open_terminal(&path) {
             // (the file list's rows: named for the terminal chosen, "as administrator" as the row's side button)
             items.extend(crate::ctx_menu::terminal_rows(&path));
         }
@@ -8100,7 +8135,7 @@ impl Workspace {
             }));
         }
         // a drive's disk usage, in a tab of its own (it was offered only on Home: a Discord report)
-        if path.parent().is_none() && !rf_win::localized::is_network(&path) {
+        if root && !unmounted_drive && !rf_win::localized::is_network(&path) {
             items.push(Item::action(t!("Disk kullanımını göster"), MenuIcon::Lucide(L::ChartPie), with(|ws, p, w, cx| ws.open_tab_beside(Location::DiskUsage(p), None, true, w, cx))));
         }
         // Windows' own Map / Disconnect network drive, on a drive's row (discussion 1063: they were in the command palette only, and
@@ -8174,7 +8209,7 @@ impl Workspace {
             );
         }
         // a drive can be taken off the lists of places (it comes back from Settings > Files and folders)
-        if let Some(letter) = crate::settings_view::drive_letter(&path) {
+        if let Some(letter) = crate::settings_view::drive_letter(&path).or_else(|| matched_drive.as_ref().map(|d| d.letter)) {
             let at = items.len() - 2;
             items.insert(
                 at,
@@ -8200,13 +8235,22 @@ impl Workspace {
             use crate::fluent_menu::Quick;
             let clip = |kind: rf_win::fileops::Transfer| {
                 let p = path.clone();
-                move |_: &mut Window, _: &mut App| {
+                move |_: &mut Window, cx: &mut App| {
                     let p = p.clone();
-                    rf_win::sta::run(move |owner| {
-                        if let Err(e) = rf_win::clipboard::set_files(owner, &[p], kind) {
-                            log::warn!("clipboard: {e:#}");
-                        }
-                    });
+                    #[cfg(target_os = "linux")]
+                    {
+                        crate::ops::write_files_to_clipboard_linux(&[p], kind, cx);
+                        return;
+                    }
+                    #[cfg(not(target_os = "linux"))]
+                    {
+                        let _ = cx;
+                        rf_win::sta::run(move |owner| {
+                            if let Err(e) = rf_win::clipboard::set_files(owner, &[p], kind) {
+                                log::warn!("clipboard: {e:#}");
+                            }
+                        });
+                    }
                 }
             };
             let mut quick = vec![
@@ -9810,7 +9854,7 @@ impl Workspace {
     /// The letter of the drive `path` is the root of, if it can be ejected: a USB drive, a disc.
     fn ejectable_drive(&self, path: &Path, cx: &App) -> Option<char> {
         let drives = &self.places.read(cx).drives;
-        drives.iter().find(|d| d.root == path && (matches!(d.kind, rf_win::DriveKind::Removable | rf_win::DriveKind::Optical) || d.external)).map(|d| d.letter)
+        drives.iter().find(|d| d.root == path && !d.no_media && (matches!(d.kind, rf_win::DriveKind::Removable | rf_win::DriveKind::Optical) || d.external)).map(|d| d.letter)
     }
 
     /// The eject button of a drive's row, and Eject in its menu: removed the way Explorer removes it (the shell's verb, on the shell
@@ -10939,7 +10983,7 @@ impl Workspace {
             let row = self.sidebar_item(
                 ("sb-drive", i).into(),
                 places::drive_icon(&d),
-                p.text_secondary,
+                if d.no_media { p.text_tertiary } else { p.text_secondary },
                 crate::places::drive_name(&d),
                 loc,
                 active,
@@ -12734,7 +12778,7 @@ pub(crate) fn drop_files_then(paths: &ExternalPaths, dest: PathBuf, cx: &mut App
         (GetAsyncKeyState(VK_CONTROL.0 as i32) < 0, GetAsyncKeyState(VK_SHIFT.0 as i32) < 0, GetAsyncKeyState(VK_MENU.0 as i32) < 0)
     };
     #[cfg(not(windows))]
-    let (ctrl, shift, alt) = (false, false, false);
+    let (ctrl, shift, alt) = (rf_win::keys::ctrl_down(), rf_win::keys::shift_down(), rf_win::keys::alt_down());
     drop_with_keys(sources, dest, ctrl, shift, alt, after, cx);
 }
 
@@ -14331,6 +14375,12 @@ impl Render for Workspace {
         let mut menu = crate::fluent_menu::current(window, cx);
         let workspace = v_flex()
             .id("workspace")
+            .when(cfg!(target_os = "linux"), |d| {
+                d.on_modifiers_changed(|ev, _, _| {
+                    #[cfg(target_os = "linux")]
+                    rf_win::keys::set_modifiers(ev.modifiers.control, ev.modifiers.shift, ev.modifiers.alt);
+                })
+            })
             // Release at the workspace level so navigation, redraws and focus changes
             // between the filter and list do not lose the press state.
             .capture_key_up(cx.listener(|this, ev: &KeyUpEvent, _, _| this.parent_backspace.release(&ev.keystroke)))
@@ -14813,6 +14863,7 @@ impl Render for Workspace {
             .children(self.quick_jump.clone())
             .children(if self.dialog.is_none() { menu.take() } else { None })
             .children(crate::select_box::overlay(window, cx))
+            .children(crate::flyout::current(window, cx))
             .children(crate::prompt::current(window, cx))
             .children(crate::prop_chooser::overlay(window, cx))
             .children(crate::torrent_choice::overlay(window, cx))
@@ -15893,6 +15944,14 @@ impl DriveSpace {
 
     /// The bar (it can be switched off, discussion 830) and the numbers (issue 167) of this drive, or nothing.
     fn lines(self, d: &rf_win::drives::Drive, p: &Palette) -> Option<AnyElement> {
+        if d.no_media {
+            let note = if self.numbers && d.total > 0 {
+                format!("{} · {}", rf_core::format::size(d.total), t!("Not mounted"))
+            } else {
+                t!("Not mounted").to_string()
+            };
+            return Some(div().mt(px(2.)).text_xs().text_color(p.text_tertiary).whitespace_nowrap().child(note).into_any_element());
+        }
         let (bar, text) = self.shown(d);
         let frac = d.used_fraction();
         let cloud = crate::places::is_google_drive_mount(d);
