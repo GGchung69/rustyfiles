@@ -725,6 +725,7 @@ impl Render for DownloadsWindow {
             .child(div().flex_1().min_h_0().child(self.view.clone()))
             // (issue 2371: Add link asks through the prompt dialog and this window must paint it or the click shows nothing)
             .children(crate::prompt::current(window, cx))
+            .children(crate::select_box::current(window, cx))
     }
 }
 
@@ -740,6 +741,10 @@ pub fn open_window(cx: &mut App) {
         window_bounds: Some(bounds),
         window_min_size: Some(size(px(560.), px(360.))),
         window_background: crate::theme::cleartype_material(WindowBackgroundAppearance::MicaBackdrop),
+        #[cfg(target_os = "linux")]
+        kind: WindowKind::Floating,
+        #[cfg(target_os = "linux")]
+        app_id: Some("com.rustyfiles.downloads".into()),
         ..gpui_kit::component::TitleBar::window_options()
     };
     // (the window opens through a task, a tick later: a second ask in between must not make a second window)

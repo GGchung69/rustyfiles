@@ -41,7 +41,7 @@ pub(crate) fn on_path(program: &str) -> bool {
 pub fn has_subfolder(dir: &std::path::Path) -> Option<bool> {
     let entries = std::fs::read_dir(dir).ok()?;
     for entry in entries.flatten() {
-        if entry.file_type().is_ok_and(|t| t.is_dir()) {
+        if entry.file_type().is_ok_and(|t| t.is_dir() || (t.is_symlink() && entry.path().is_dir())) {
             return Some(true);
         }
     }
@@ -124,5 +124,85 @@ mod tests {
         assert_eq!(default_fm::without_us(other), other);
         let entry = default_fm::entry_text("/usr/bin/rustyfiles");
         assert!(entry.contains("MimeType=inode/directory;") && entry.contains("Exec=\"/usr/bin/rustyfiles\" %U"));
+    }
+
+    #[test]
+    fn list_dir_and_has_subfolder_classify_directory_symlinks_as_dirs() {
+        let base = std::env::temp_dir().join(format!("rf-symlink-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let target_dir = base.join("real_dir");
+        let target_file = base.join("real_file.txt");
+        let listing_dir = base.join("listing");
+        std::fs::create_dir_all(&target_dir).unwrap();
+        std::fs::create_dir_all(&listing_dir).unwrap();
+        std::fs::write(&target_file, b"hello").unwrap();
+        std::os::unix::fs::symlink(&target_dir, listing_dir.join("dir_link")).unwrap();
+        std::os::unix::fs::symlink(&target_file, listing_dir.join("file_link")).unwrap();
+        std::os::unix::fs::symlink(base.join("does_not_exist"), listing_dir.join("broken_link")).unwrap();
+
+        let mut entries = Vec::new();
+        listing::list_dir(&listing_dir, 64, &|| false, &mut |b| entries.extend(b)).unwrap();
+
+        let dir_link = entries.iter().find(|e| &*e.name == "dir_link").expect("dir_link listed");
+        assert!(dir_link.is_dir(), "symlink to directory should be EntryKind::Dir");
+        assert!(dir_link.link, "dir_link should retain link flag");
+
+        let file_link = entries.iter().find(|e| &*e.name == "file_link").expect("file_link listed");
+        assert!(!file_link.is_dir(), "symlink to file should be EntryKind::File");
+        assert!(file_link.link, "file_link should retain link flag");
+        assert_eq!(file_link.size, 5);
+
+        let broken_link = entries.iter().find(|e| &*e.name == "broken_link").expect("broken_link listed");
+        assert!(!broken_link.is_dir());
+        assert!(broken_link.link);
+
+        assert_eq!(has_subfolder(&listing_dir), Some(true));
+        assert!(fileinfo::info(&listing_dir.join("dir_link")).unwrap().is_dir);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn ssh_config_and_network_cache_roundtrip() {
+        let cfg = r#"
+# comment
+Host *
+    ServerAliveInterval 60
+
+Host steam droiddeck
+    HostName 192.168.1.151
+    User ggchung
+    Port 2222
+
+Host redmi
+    HostName 192.168.1.99
+"#;
+        let parsed = shellfolder::parse_ssh_config(cfg);
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0], ("steam / droiddeck".into(), "sftp://ggchung@192.168.1.151:2222".into()));
+        assert_eq!(parsed[1], ("redmi".into(), "sftp://192.168.1.99".into()));
+
+        let items = vec![
+            shellfolder::ShellChild {
+                name: "192.168.1.151 (SFTP)".into(),
+                parsing: "sftp://192.168.1.151".into(),
+                is_folder: true,
+                fs_path: Some(std::path::PathBuf::from("sftp://192.168.1.151")),
+                size: None,
+                modified_ms: None,
+                created_ms: None,
+            },
+            shellfolder::ShellChild {
+                name: "NAS (SMB)".into(),
+                parsing: "smb://nas.local".into(),
+                is_folder: true,
+                fs_path: None,
+                size: None,
+                modified_ms: None,
+                created_ms: None,
+            },
+        ];
+        let lines = shellfolder::to_lines(&items);
+        let back = shellfolder::from_lines(&lines);
+        assert_eq!(back, items);
     }
 }

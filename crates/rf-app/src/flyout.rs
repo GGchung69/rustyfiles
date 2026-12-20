@@ -20,8 +20,17 @@ use crate::theme::Palette;
 /// Builds the flyout content on every frame (so it always shows the current state).
 pub type Body = Rc<dyn Fn(&Palette, &mut Window, &mut App) -> AnyElement>;
 
+struct InWindowFlyout {
+    owner: AnyWindowHandle,
+    pos: Point<Pixels>,
+    width: f32,
+    view: Entity<FlyoutView>,
+    restore: Option<FocusHandle>,
+}
+
 struct Host {
     window: Option<AnyWindowHandle>,
+    in_window: Option<InWindowFlyout>,
     key: &'static str,
     /// When a flyout closed itself (focus left): a click on its button right after is the
     /// click that closed it, not a request to reopen.
@@ -31,21 +40,83 @@ impl Global for Host {}
 
 fn host(cx: &mut App) -> &mut Host {
     if !cx.has_global::<Host>() {
-        cx.set_global(Host { window: None, key: "", closed: None });
+        cx.set_global(Host { window: None, in_window: None, key: "", closed: None });
     }
     cx.global_mut::<Host>()
 }
 
 /// Whether a flyout is open (toolbar buttons hide their tooltips meanwhile).
 pub fn is_open(cx: &App) -> bool {
-    cx.try_global::<Host>().is_some_and(|h| h.window.is_some())
+    cx.try_global::<Host>().is_some_and(|h| h.window.is_some() || h.in_window.is_some())
+}
+
+/// The open in-window flyout, if it belongs to `window` (painted on top of content on Linux/Wayland).
+pub fn current(window: &Window, cx: &App) -> Option<AnyElement> {
+    let h = cx.try_global::<Host>()?;
+    let f = h.in_window.as_ref()?;
+    if f.owner != window.window_handle() {
+        return None;
+    }
+    let vp = window.viewport_size();
+    let vw = f32::from(vp.width);
+    let vh = f32::from(vp.height);
+    let w = f.width.min((vw - 16.).max(120.));
+    let x = f32::from(f.pos.x).min(vw - w - 8.).max(8.);
+    let y = f32::from(f.pos.y).min((vh - 80.).max(8.)).max(8.);
+    let key = h.key;
+    let view = f.view.clone();
+    Some(
+        div()
+            .id("flyout-backdrop")
+            .absolute()
+            .inset_0()
+            .occlude()
+            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                cx.stop_propagation();
+                host(cx).closed = Some((key, Instant::now()));
+                close(cx);
+            })
+            .on_mouse_down(MouseButton::Right, move |_, _, cx| {
+                cx.stop_propagation();
+                close(cx);
+            })
+            .child(
+                div()
+                    .absolute()
+                    .left(px(x))
+                    .top(px(y))
+                    .w(px(w))
+                    .max_h(px((vh - y - 8.).max(120.)))
+                    .overflow_hidden()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                    .child(view),
+            )
+            .into_any_element(),
+    )
 }
 
 /// Closes the open flyout, if any.
 pub fn close(cx: &mut App) {
-    if let Some(w) = host(cx).window.take() {
+    let (w, f) = {
+        let h = host(cx);
+        (h.window.take(), h.in_window.take())
+    };
+    if let Some(w) = w {
         gpui_platform_windows::KEEP_ACTIVE_LOOK.store(false, std::sync::atomic::Ordering::Relaxed);
         let _ = w.update(cx, |_, window, _| window.remove_window());
+    }
+    if let Some(f) = f {
+        let owner = f.owner;
+        let restore = f.restore;
+        cx.defer(move |cx| {
+            let _ = owner.update(cx, |_, window, cx| {
+                if let Some(focus) = restore {
+                    window.focus(&focus, cx);
+                }
+                window.refresh();
+            });
+        });
     }
 }
 
@@ -53,7 +124,7 @@ pub fn close(cx: &mut App) {
 /// coordinates, the flyout's top-left), `width` logical pixels wide.
 pub fn toggle(key: &'static str, pos: Point<Pixels>, width: f32, body: Body, explorer_style: bool, owner: &mut Window, cx: &mut App) {
     let h = host(cx);
-    if h.window.is_some() && h.key == key {
+    if (h.window.is_some() || h.in_window.is_some()) && h.key == key {
         close(cx);
         return;
     }
@@ -62,6 +133,16 @@ pub fn toggle(key: &'static str, pos: Point<Pixels>, width: f32, body: Body, exp
         return;
     }
     close(cx);
+    if crate::fluent_menu::in_window_menus() {
+        let restore = owner.focused(cx);
+        let owner_handle = owner.window_handle();
+        let view = cx.new(|cx| FlyoutView::new(key, width, body, None, true, true, owner, cx));
+        let h = host(cx);
+        h.in_window = Some(InWindowFlyout { owner: owner_handle, pos, width, view, restore });
+        h.key = key;
+        owner.refresh();
+        return;
+    }
     let vw = f32::from(owner.viewport_size().width);
     let x = f32::from(pos.x).min(vw - width - 8.).max(8.);
     let mut origin = owner.bounds().origin + point(px(x), pos.y);
@@ -106,7 +187,7 @@ pub fn toggle(key: &'static str, pos: Point<Pixels>, width: f32, body: Body, exp
                 crate::glass::keep_out_of_capture(h.hwnd.get());
             }
         }
-        cx.new(|cx| FlyoutView::new(key, width, body, liquid.then_some(dark), explorer_style, w, cx))
+        cx.new(|cx| FlyoutView::new(key, width, body, liquid.then_some(dark), explorer_style, false, w, cx))
     });
     match r {
         Ok(w) => {
@@ -126,6 +207,7 @@ struct FlyoutView {
     width: f32,
     body: Body,
     explorer_style: bool,
+    in_window: bool,
     focus: FocusHandle,
     /// The glass behind the flyout, in the liquid look.
     glass: Option<PopupGlass>,
@@ -141,6 +223,7 @@ impl FlyoutView {
         body: Body,
         liquid: Option<bool>,
         explorer_style: bool,
+        in_window: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -149,7 +232,7 @@ impl FlyoutView {
             let key = this.key;
             cx.defer(move |cx| {
                 let h = host(cx);
-                if h.key == key && h.window.is_some() {
+                if h.key == key && (h.window.is_some() || h.in_window.is_some()) {
                     h.closed = Some((key, Instant::now()));
                     close(cx);
                 }
@@ -159,7 +242,7 @@ impl FlyoutView {
         window.focus(&focus, cx);
         let glass = liquid.map(|dark| PopupGlass::start(crate::look::window::hwnd_of(window), dark));
         let watch = glass.is_some().then(|| glass_watch::watch(cx, |this: &mut Self| this.glass.as_mut()));
-        Self { key, width, body, explorer_style, focus, glass, _watch: watch, _subs: subs }
+        Self { key, width, body, explorer_style, in_window, focus, glass, _watch: watch, _subs: subs }
     }
 }
 
@@ -169,10 +252,12 @@ impl Render for FlyoutView {
         let content = (self.body)(&p, window, cx);
         let vh = window.viewport_size().height;
         let width = self.width;
+        let in_window = self.in_window;
         // over glass a wash, or the plain fill until the glass runs (never a see-through panel with nothing behind it)
         let fill = self.glass.as_ref().map(|g| glass_watch::panel_fill(p.dark, g.fallback())).or_else(|| crate::theme::popup_fill(&p));
         v_flex()
-            .size_full()
+            .when(!in_window, |d| d.size_full())
+            .when(in_window, |d| d.w_full())
             .when(self.explorer_style, |d| d.rounded(crate::theme::RADIUS).bg(p.card_bg).border_1().border_color(p.border).shadow_lg())
             .when(!self.explorer_style, |d| d.when_some(fill, |d, f| d.bg(f)))
             .track_focus(&self.focus)
@@ -186,20 +271,22 @@ impl Render for FlyoutView {
                 }
             })
             .child(
-                div().relative().w_full().child(content).child(
-                    // the window follows the content's height
-                    canvas(
-                        move |b, window, _| {
-                            let h = b.size.height.ceil();
-                            if (f32::from(h) - f32::from(vh)).abs() > 1. {
-                                window.on_next_frame(move |w, _| w.resize(size(px(width), h)));
-                            }
-                        },
-                        |_, _, _, _| {},
+                div().relative().w_full().child(content).when(!in_window, |d| {
+                    d.child(
+                        // the window follows the content's height
+                        canvas(
+                            move |b, window, _| {
+                                let h = b.size.height.ceil();
+                                if (f32::from(h) - f32::from(vh)).abs() > 1. {
+                                    window.on_next_frame(move |w, _| w.resize(size(px(width), h)));
+                                }
+                            },
+                            |_, _, _, _| {},
+                        )
+                        .absolute()
+                        .inset_0(),
                     )
-                    .absolute()
-                    .inset_0(),
-                ),
+                }),
             )
     }
 }

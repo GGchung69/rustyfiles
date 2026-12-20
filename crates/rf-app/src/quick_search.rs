@@ -1293,9 +1293,25 @@ pub fn toggle(cx: &mut App) {
         }
     };
     // centered on the screen under the pointer, in its upper part (where the eyes are)
+    #[cfg(target_os = "linux")]
+    let (work, display_id) = {
+        let disp = cx
+            .active_window()
+            .and_then(|w| w.update(cx, |_, win, cx| win.display(cx)).ok().flatten())
+            .or_else(|| cx.primary_display());
+        match disp {
+            Some(d) => {
+                let b = d.visible_bounds();
+                ([f32::from(b.origin.x), f32::from(b.origin.y), f32::from(b.size.width), f32::from(b.size.height)], Some(d.id()))
+            }
+            None => (rf_win::look::win::work_area_at_cursor(), None),
+        }
+    };
+    #[cfg(not(target_os = "linux"))]
     let work = rf_win::look::win::work_area_at_cursor();
     let origin = point(px(work[0] + (work[2] - WIDTH) / 2.), px(work[1] + work[3] * 0.22));
     let max_h = (work[3] * 0.78 - 24.).max(200.);
+    #[cfg(not(target_os = "linux"))]
     let display_id = cx
         .displays()
         .into_iter()
@@ -1311,37 +1327,61 @@ pub fn toggle(cx: &mut App) {
     let black = theme::black_popups();
     let glassy = backdrop == BackdropPref::Glass && crate::settings::glass_available() && !black;
     let opaque = black || theme::cleartype_solid();
-    let opts = WindowOptions {
+    let make_opts = |kind: WindowKind| WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(Bounds::new(origin, size(px(WIDTH), px(64.))))),
         display_id,
         titlebar: None,
         focus: !test,
         show: true,
-        kind: WindowKind::PopUp,
+        kind,
         is_movable: false,
         is_resizable: false,
         is_minimizable: false,
+        #[cfg(target_os = "linux")]
+        app_id: Some("com.rustyfiles.quicksearch".into()),
         // (opaque with "ClearType text" while the material is Solid; Windows rounds its corners)
         window_background: theme::window_material(search_background(backdrop, glassy, opaque)),
         ..Default::default()
     };
-    match cx.open_window_sync(opts, move |window, cx| {
-        let hwnd = crate::look::window::hwnd_of(window);
-        rf_win::window::set_dark_mode(hwnd, Palette::for_window(window).dark);
-        if opaque {
-            rf_win::window::set_rounded_no_border(hwnd);
-            if black {
-                // black on black needs an edge: the palette's border (white at 14%) over black
-                rf_win::window::set_border_color(hwnd, 0x0024_2424);
+    let build = {
+        let images = images.clone();
+        move |window: &mut Window, cx: &mut App| {
+            let hwnd = crate::look::window::hwnd_of(window);
+            rf_win::window::set_dark_mode(hwnd, Palette::for_window(window).dark);
+            if opaque {
+                rf_win::window::set_rounded_no_border(hwnd);
+                if black {
+                    // black on black needs an edge: the palette's border (white at 14%) over black
+                    rf_win::window::set_border_color(hwnd, 0x0024_2424);
+                }
             }
+            crate::glass::keep_out_of_capture(hwnd);
+            // summoned from another app: take the keyboard (the hotkey press allows it)
+            if !test {
+                rf_win::window::bring_to_front(hwnd);
+            }
+            cx.new(|cx| QuickSearch::new(images.clone(), max_h, glassy, window, cx))
         }
-        crate::glass::keep_out_of_capture(hwnd);
-        // summoned from another app: take the keyboard (the hotkey press allows it)
-        if !test {
-            rf_win::window::bring_to_front(hwnd);
-        }
-        cx.new(|cx| QuickSearch::new(images, max_h, glassy, window, cx))
-    }) {
+    };
+    #[cfg(target_os = "linux")]
+    let opened = {
+        let layer_opts = make_opts(WindowKind::LayerShell(gpui_kit::layer_shell::LayerShellOptions {
+            namespace: "rustyfiles-quick-search".into(),
+            layer: gpui_kit::layer_shell::Layer::Overlay,
+            anchor: gpui_kit::layer_shell::Anchor::TOP,
+            margin: Some((px((work[3] * 0.22).round()), px(0.), px(0.), px(0.))),
+            keyboard_interactivity: if test {
+                gpui_kit::layer_shell::KeyboardInteractivity::OnDemand
+            } else {
+                gpui_kit::layer_shell::KeyboardInteractivity::Exclusive
+            },
+            ..Default::default()
+        }));
+        cx.open_window_sync(layer_opts, build.clone()).or_else(|_| cx.open_window_sync(make_opts(WindowKind::Floating), build))
+    };
+    #[cfg(not(target_os = "linux"))]
+    let opened = cx.open_window_sync(make_opts(WindowKind::PopUp), build);
+    match opened {
         Ok(w) => host(cx).window = Some(w),
         Err(e) => log::warn!("quick search window: {e:#}"),
     }
@@ -1913,6 +1953,7 @@ impl Render for QuickSearch {
                         let item_l = item.clone();
                         let path_r = path.clone();
                         let item_r = item.clone();
+                        let path_wl = path.clone();
                         d.on_mouse_down(
                             MouseButton::Left,
                             cx.listener(move |this, ev: &MouseDownEvent, _, _| {
@@ -1929,6 +1970,23 @@ impl Render for QuickSearch {
                                 }
                             }),
                         )
+                        .when(cfg!(target_os = "linux"), |d| {
+                            d.on_drag(ExternalPaths(vec![path_wl].into()), |drag: &ExternalPaths, _offset, _window, cx| {
+                                cx.new(|_| drag.clone())
+                            })
+                            .external_drag_payload::<ExternalPaths>(|drag, window, _cx| {
+                                let entries: Vec<(PathBuf, bool)> = drag
+                                    .paths()
+                                    .iter()
+                                    .filter(|p| p.exists())
+                                    .map(|p| (p.clone(), p.is_dir()))
+                                    .collect();
+                                #[cfg(target_os = "linux")]
+                                { crate::folder_view::build_file_drag_payload(entries, Palette::for_window(window).dark) }
+                                #[cfg(not(target_os = "linux"))]
+                                { let _ = window; (!entries.is_empty()).then(|| ExternalDragPayload::Files(FileDragPaths::new(entries))) }
+                            })
+                        })
                     })
                     .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
                         if this.dragging || std::mem::take(&mut this.suppress_click) {

@@ -643,22 +643,26 @@ fn open_window(cx: &mut App) {
     let Some(display) = cx.primary_display() else { return };
     let area = display.visible_bounds();
     let origin = point(area.origin.x + area.size.width - px(WINDOW_W + 16.), area.origin.y + area.size.height - px(WINDOW_H + 16.));
-    let opts = WindowOptions {
+    let window_background = match cx.global::<Settings>().menu_material.for_panel(glassy(cx), false, crate::settings::materials_available(), crate::settings::glass_available()) {
+        Some((_, bg, _)) => bg,
+        None => crate::theme::popup_material(glassy(cx)),
+    };
+    let display_id = Some(display.id());
+    let make_opts = move |kind: WindowKind| WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(Bounds::new(origin, size(px(WINDOW_W), px(WINDOW_H))))),
-        display_id: Some(display.id()),
+        display_id,
         titlebar: None,
         focus: false,
         show: true,
-        kind: WindowKind::PopUp,
+        kind,
         is_movable: false,
         is_resizable: false,
         is_minimizable: false,
+        #[cfg(target_os = "linux")]
+        app_id: Some("com.rustyfiles.ferry".into()),
         // the app's own popup look: on HyperGlass when that is the backdrop (as the quick search), else Windows' acrylic; the popup
         // menus' material when one is chosen (issue 380)
-        window_background: match cx.global::<Settings>().menu_material.for_panel(glassy(cx), false, crate::settings::materials_available(), crate::settings::glass_available()) {
-            Some((_, bg, _)) => bg,
-            None => crate::theme::popup_material(glassy(cx)),
-        },
+        window_background,
         ..Default::default()
     };
     let glass = match cx.global::<Settings>().menu_material.for_panel(glassy(cx), false, crate::settings::materials_available(), crate::settings::glass_available()) {
@@ -670,13 +674,39 @@ fn open_window(cx: &mut App) {
     if OPENING.swap(true, std::sync::atomic::Ordering::AcqRel) {
         return;
     }
+    #[cfg(target_os = "linux")]
+    let opts = make_opts(WindowKind::LayerShell(gpui_kit::layer_shell::LayerShellOptions {
+        namespace: "rustyfiles-ferry".into(),
+        layer: gpui_kit::layer_shell::Layer::Overlay,
+        anchor: gpui_kit::layer_shell::Anchor::BOTTOM | gpui_kit::layer_shell::Anchor::RIGHT,
+        margin: Some((px(0.), px(16.), px(16.), px(0.))),
+        keyboard_interactivity: gpui_kit::layer_shell::KeyboardInteractivity::OnDemand,
+        ..Default::default()
+    }));
+    #[cfg(not(target_os = "linux"))]
+    let opts = make_opts(WindowKind::PopUp);
     let opened = cx.open_window(opts, move |window, cx| {
         let hwnd = crate::look::window::hwnd_of(window);
         rf_win::window::set_dark_mode(hwnd, Palette::for_window(window).dark);
         cx.new(|cx| QuestionView::new(glass, window, cx))
     });
     cx.spawn(async move |cx| {
-        let result = opened.await;
+        let result = match opened.await {
+            Ok(h) => Ok(h),
+            #[cfg(target_os = "linux")]
+            Err(_) => {
+                let fallback = cx.update(|cx| {
+                    cx.open_window(make_opts(WindowKind::Floating), move |window, cx| {
+                        let hwnd = crate::look::window::hwnd_of(window);
+                        rf_win::window::set_dark_mode(hwnd, Palette::for_window(window).dark);
+                        cx.new(|cx| QuestionView::new(glass, window, cx))
+                    })
+                });
+                fallback.await
+            }
+            #[cfg(not(target_os = "linux"))]
+            Err(e) => Err(e),
+        };
         OPENING.store(false, std::sync::atomic::Ordering::Release);
         match result {
             Ok(w) => {

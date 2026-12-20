@@ -70,11 +70,64 @@ impl Choice {
 }
 
 struct OpenPopup {
-    window: AnyWindowHandle,
+    window: Option<AnyWindowHandle>,
+    view: Option<Entity<SelectView>>,
+    rect: Bounds<Pixels>,
     owner: AnyWindowHandle,
     key: SharedString,
     field: Bounds<Pixels>,
     owner_origin: Point<Pixels>,
+    restore: Option<FocusHandle>,
+}
+
+/// Whether any select-box dropdown is open (toolbar buttons hide their tooltips meanwhile).
+pub fn is_open(cx: &App) -> bool {
+    cx.try_global::<Host>().is_some_and(|h| h.open.is_some())
+}
+
+/// The open in-window select dropdown, if it belongs to `window` (painted on top of dialogs/content on Linux/Wayland).
+pub fn current(window: &Window, cx: &App) -> Option<AnyElement> {
+    let p = cx.try_global::<Host>()?.open.as_ref()?;
+    if p.window.is_some() || p.owner != window.window_handle() {
+        return None;
+    }
+    let view = p.view.clone()?;
+    let rect = p.rect;
+    let key = p.key.clone();
+    let pal = Palette::for_window(window);
+    Some(
+        div()
+            .id("select-box-backdrop")
+            .absolute()
+            .inset_0()
+            .occlude()
+            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                cx.stop_propagation();
+                cx.default_global::<Host>().closed = Some((key.clone(), Instant::now()));
+                close_open(cx);
+            })
+            .on_mouse_down(MouseButton::Right, move |_, _, cx| {
+                cx.stop_propagation();
+                close_open(cx);
+            })
+            .child(
+                div()
+                    .absolute()
+                    .left(rect.origin.x)
+                    .top(rect.origin.y)
+                    .w(rect.size.width)
+                    .h(rect.size.height)
+                    .rounded(theme::RADIUS)
+                    .border_1()
+                    .border_color(pal.border)
+                    .shadow_lg()
+                    .overflow_hidden()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                    .child(view),
+            )
+            .into_any_element(),
+    )
 }
 
 /// The open popup (one at a time), and which field closed one last: a click on the field that
@@ -287,6 +340,39 @@ fn open(key: SharedString, field: Bounds<Pixels>, choices: Vec<Choice>, window: 
         crate::settings::ThemePref::System => matches!(cx.window_appearance(), WindowAppearance::Dark | WindowAppearance::VibrantDark),
     };
     let main = window.window_handle();
+    if crate::fluent_menu::in_window_menus() {
+        let vp = window.viewport_size();
+        let vw = f32::from(vp.width);
+        let vh = f32::from(vp.height);
+        let w = w.min((vw - 2. * EDGE).max(120.));
+        let max_below = (vh - EDGE - (f32::from(field.bottom()) + 4.)).max(0.);
+        let max_above = (f32::from(field.top()) - 4. - EDGE).max(0.);
+        let (y, h) = if h <= max_below || max_below >= max_above {
+            let clamped_h = h.min(max_below.max(m.row_h + 2. * m.pad_y)).min((vh - 2. * EDGE).max(m.row_h));
+            let y = (f32::from(field.bottom()) + 4.).min((vh - EDGE - clamped_h).max(EDGE));
+            (y, clamped_h)
+        } else {
+            let clamped_h = h.min(max_above.max(m.row_h + 2. * m.pad_y)).min((vh - 2. * EDGE).max(m.row_h));
+            let y = (f32::from(field.top()) - 4. - clamped_h).max(EDGE);
+            (y, clamped_h)
+        };
+        let x = f32::from(field.origin.x).clamp(EDGE, (vw - EDGE - w).max(EDGE));
+        let restore = window.focused(cx);
+        let key_open = key.clone();
+        let view = cx.new(|cx| SelectView::new(key_open, choices, search, main, None, true, true, window, cx));
+        cx.default_global::<Host>().open = Some(OpenPopup {
+            window: None,
+            view: Some(view),
+            rect: Bounds::new(point(px(x), px(y)), size(px(w), px(h))),
+            owner: main,
+            key,
+            field,
+            owner_origin: win.origin,
+            restore,
+        });
+        window.refresh();
+        return;
+    }
     let opts = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(Bounds::new(point(px(x), px(y)), size(px(w), px(h))))),
         display_id: crate::theme::popup_display(window, cx),
@@ -311,18 +397,21 @@ fn open(key: SharedString, field: Bounds<Pixels>, choices: Vec<Choice>, window: 
                 crate::glass::keep_out_of_capture(h.hwnd.get());
             }
         }
-        cx.new(|cx| SelectView::new(key_open, choices, search, main, liquid.then_some(dark), opaque, w, cx))
+        cx.new(|cx| SelectView::new(key_open, choices, search, main, liquid.then_some(dark), opaque, false, w, cx))
     });
     match opened {
         Ok(h) => {
             // the app window keeps its active look while the popup has the keyboard
             gpui_platform_windows::KEEP_ACTIVE_LOOK.store(true, std::sync::atomic::Ordering::Relaxed);
             cx.default_global::<Host>().open = Some(OpenPopup {
-                window: h.into(),
+                window: Some(h.into()),
+                view: None,
+                rect: Bounds::default(),
                 owner: main,
                 key,
                 field,
                 owner_origin: win.origin,
+                restore: None,
             });
         }
         Err(e) => log::warn!("select popup: {e:#}"),
@@ -339,11 +428,23 @@ pub(crate) fn close_open_for(owner: AnyWindowHandle, cx: &mut App) {
 /// Closes the open popup (if any), after the current update.
 fn close_open(cx: &mut App) {
     let Some(p) = cx.default_global::<Host>().open.take() else { return };
-    let w = p.window;
-    gpui_platform_windows::KEEP_ACTIVE_LOOK.store(false, std::sync::atomic::Ordering::Relaxed);
-    cx.defer(move |cx| {
-        let _ = w.update(cx, |_, window, _| window.remove_window());
-    });
+    if let Some(w) = p.window {
+        gpui_platform_windows::KEEP_ACTIVE_LOOK.store(false, std::sync::atomic::Ordering::Relaxed);
+        cx.defer(move |cx| {
+            let _ = w.update(cx, |_, window, _| window.remove_window());
+        });
+    } else {
+        let owner = p.owner;
+        let restore = p.restore;
+        cx.defer(move |cx| {
+            let _ = owner.update(cx, |_, window, cx| {
+                if let Some(f) = restore {
+                    window.focus(&f, cx);
+                }
+                window.refresh();
+            });
+        });
+    }
 }
 
 struct SelectView {
@@ -358,6 +459,7 @@ struct SelectView {
     focus: FocusHandle,
     scroll: ScrollHandle,
     main: AnyWindowHandle,
+    in_window: bool,
     done: bool,
     /// The liquid look: the list sits on real glass (`glass`), its rows are 34 high and one capsule (`glide`) is the highlight.
     liquid: bool,
@@ -371,13 +473,15 @@ struct SelectView {
 impl SelectView {
     /// `liquid`: `Some(dark)` for the liquid look over glass (and which tint), `None` otherwise.
     #[allow(clippy::too_many_arguments)]
-    fn new(key: SharedString, choices: Vec<Choice>, search: bool, main: AnyWindowHandle, liquid: Option<bool>, opaque: bool, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn new(key: SharedString, choices: Vec<Choice>, search: bool, main: AnyWindowHandle, liquid: Option<bool>, opaque: bool, in_window: bool, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let labels: Vec<SharedString> = choices.iter().map(|c| c.label.clone()).collect();
         let shown: Vec<usize> = (0..choices.len()).collect();
         let hl = initial_hl(&shown, &choices);
         let focus = cx.focus_handle();
-        // Settings › Appearance › "Text size": a window of its own does not get the main window's base size, which its texts are given in
-        window.set_rem_size(px(crate::settings::text_rem()));
+        if !in_window {
+            // Settings › Appearance › "Text size": a window of its own does not get the main window's base size, which its texts are given in
+            window.set_rem_size(px(crate::settings::text_rem()));
+        }
         // (not while a screenshot is being taken: see `fluent_menu::observe_lost`)
         let mut subs = vec![crate::fluent_menu::observe_lost(window, cx, |this: &mut Self, window, cx| {
             let wid = window.window_handle().window_id();
@@ -434,6 +538,7 @@ impl SelectView {
             focus,
             scroll,
             main,
+            in_window,
             done: false,
             liquid: is_liquid,
             glass,
@@ -470,10 +575,13 @@ impl SelectView {
         }
         let run = self.choices[ix].run.clone();
         let main = self.main;
+        let in_window = self.in_window;
         self.dismiss(cx);
         cx.defer(move |cx| {
             let _ = main.update(cx, |_, window, cx| {
-                window.activate_window();
+                if !in_window {
+                    window.activate_window();
+                }
                 run(window, cx);
                 window.refresh();
             });
