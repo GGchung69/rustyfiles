@@ -1296,7 +1296,21 @@ pub mod jumplists {
     }
 }
 pub mod keys {
-    pub fn shift_down() -> bool { false }
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    static SHIFT: AtomicBool = AtomicBool::new(false);
+    static CTRL: AtomicBool = AtomicBool::new(false);
+    static ALT: AtomicBool = AtomicBool::new(false);
+
+    pub fn set_modifiers(ctrl: bool, shift: bool, alt: bool) {
+        CTRL.store(ctrl, Ordering::Relaxed);
+        SHIFT.store(shift, Ordering::Relaxed);
+        ALT.store(alt, Ordering::Relaxed);
+    }
+
+    pub fn shift_down() -> bool { SHIFT.load(Ordering::Relaxed) }
+    pub fn ctrl_down() -> bool { CTRL.load(Ordering::Relaxed) }
+    pub fn alt_down() -> bool { ALT.load(Ordering::Relaxed) }
     pub fn left_button_down() -> bool { false }
     pub fn let_go_of_stale_modifiers() -> bool { false }
     pub fn shifted_char(_vk: u16) -> Option<String> { None }
@@ -1784,7 +1798,12 @@ pub mod shellfolder {
     }
     pub fn is_namespace_name(_s: &str) -> bool { false }
     pub fn browsable(_s: &str) -> Option<Place> { None }
-    pub fn display_name(_parsing: &str) -> Option<String> { None }
+    pub fn display_name(parsing: &str) -> Option<String> {
+        if parsing.eq_ignore_ascii_case(NETWORK) {
+            return Some("Network".to_string());
+        }
+        None
+    }
     pub fn parent(_parsing: &str) -> Option<Place> { None }
     pub fn devices() -> Vec<ShellChild> { Vec::new() }
     /// Linux has one shell folder: Network, the computers that announce themselves (discovery.rs). A computer's `parsing`

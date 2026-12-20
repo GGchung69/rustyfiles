@@ -3975,8 +3975,16 @@ impl FolderView {
                         cx.listener(move |this, ev: &MouseDownEvent, window, cx| this.on_row_right_down(vi, ev.position, window, cx)),
                     )
                     .on_mouse_down(MouseButton::Middle, cx.listener(move |this, ev: &MouseDownEvent, _, cx| this.middle_open(vi, ev.modifiers, ev.position, cx)))
-                    .when_some(self.path_of(ei), |d, path| file_drop_target(d, path, is_dir, &p, Some(cx.entity().downgrade())))
-                    .map(|d| file_drag_source(d, self.own_drag(ei), cx))
+                    .when_some(self.path_of(ei), |d, path| {
+                        let d = file_drop_target(d, path.clone(), is_dir, &p, Some(cx.entity().downgrade()));
+                        #[cfg(target_os = "linux")]
+                        let d = if self.renaming.as_ref().is_none_or(|r| r.0 != ei) {
+                            self.attach_file_drag(d, path, is_dir, e.shown().to_string().into(), selected, cx)
+                        } else {
+                            d
+                        };
+                        d
+                    })
                     .on_hover(cx.listener(move |this, on: &bool, window, cx| {
                         this.item_hover(vi, *on, window, cx);
                         if hover_select {
@@ -9127,8 +9135,16 @@ impl FolderView {
                 cx.listener(move |this, ev: &MouseDownEvent, window, cx| this.on_row_right_down(vi, ev.position, window, cx)),
             )
             .on_mouse_down(MouseButton::Middle, cx.listener(move |this, ev: &MouseDownEvent, _, cx| this.middle_open(vi, ev.modifiers, ev.position, cx)))
-            .when_some(self.path_of(ei), |d, path| file_drop_target(d, path, e.is_dir(), &p, Some(cx.entity().downgrade())))
-            .map(|d| file_drag_source(d, self.own_drag(ei), cx))
+            .when_some(self.path_of(ei), |d, path| {
+                let d = file_drop_target(d, path.clone(), e.is_dir(), &p, Some(cx.entity().downgrade()));
+                #[cfg(target_os = "linux")]
+                let d = if !renaming_here {
+                    self.attach_file_drag(d, path, e.is_dir(), e.shown().to_string().into(), selected, cx)
+                } else {
+                    d
+                };
+                d
+            })
             // Settings → "Select files and folders on hover"; in a sliced row the tile's fill follows the whole tile.
             .on_hover(cx.listener(move |this, on: &bool, window, cx| {
                 let sliced = part.is_some();
@@ -13131,8 +13147,16 @@ impl FolderView {
                         }
                     }),
                 )
-                .when_some(self.path_of(ei), |d, path| file_drop_target(d, path, e.is_dir(), &p, Some(cx.entity().downgrade())))
-                .map(|d| file_drag_source(d, self.own_drag(ei), cx))
+                .when_some(self.path_of(ei), |d, path| {
+                    let d = file_drop_target(d, path.clone(), e.is_dir(), &p, Some(cx.entity().downgrade()));
+                    #[cfg(target_os = "linux")]
+                    let d = if !renaming_row && (!names_only || selected) {
+                        self.attach_file_drag(d, path, e.is_dir(), e.shown().to_string().into(), selected, cx)
+                    } else {
+                        d
+                    };
+                    d
+                })
                 .on_mouse_down(MouseButton::Middle, cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
                     let hit_name = this.hits_name(ei, ev.position);
                     let middle_up = cx.global::<crate::settings::Settings>().middle_click_up;
@@ -13148,11 +13172,18 @@ impl FolderView {
                 }))
                 .child(
                     h_flex()
+                        .id(("row-name-cell", vi))
                         .h_full()
                         .map(|d| match name_w {
                             _ if grow > 0. => d.w(px(self.name_now(cx) + grow)).flex_shrink_0(),
                             Some(w) => d.w(px(w)).flex_shrink_0(),
                             None => d.flex_1().min_w(px(180.)),
+                        })
+                        .when_some(self.path_of(ei).filter(|_| cfg!(target_os = "linux") && !renaming_row && names_only && !selected), |d, path| {
+                            #[cfg(target_os = "linux")]
+                            { self.attach_file_drag(d, path, e.is_dir(), e.shown().to_string().into(), selected, cx) }
+                            #[cfg(not(target_os = "linux"))]
+                            { let _ = path; d }
                         })
                         .when(cx.global::<crate::settings::Settings>().windows_file_explorer_theme, |d| d.pl(px(22.)).pr_2().gap_1p5())
                         .when(!cx.global::<crate::settings::Settings>().windows_file_explorer_theme, |d| d.px_2().gap_2())
@@ -19408,6 +19439,210 @@ mod same_type_tests {
 ///
 /// `spring`: the view that opens the folder when files rest on it (`spring_load`, Settings); `None` where a folder row is not a place
 /// to go to (the Miller columns, where a folder is a selection of its column).
+#[cfg(target_os = "linux")]
+pub(crate) fn build_file_drag_payload(entries: Vec<(PathBuf, bool)>, dark: bool) -> Option<ExternalDragPayload> {
+    if entries.is_empty() {
+        return None;
+    }
+    let icon = render_drag_icon(&entries, dark);
+    let mut payload = FileDragPaths::new(entries);
+    if let Some(icon) = icon {
+        payload = payload.with_icon(icon);
+    }
+    Some(ExternalDragPayload::Files(payload))
+}
+
+#[cfg(target_os = "linux")]
+fn xml_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            c if c.is_control() => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+#[cfg(target_os = "linux")]
+fn truncate_drag_name(name: &str, max_chars: usize) -> String {
+    let count = name.chars().count();
+    if count <= max_chars {
+        return name.to_string();
+    }
+    let mut s: String = name.chars().take(max_chars.saturating_sub(1)).collect();
+    s.push('…');
+    s
+}
+
+/// Renders a translucent premultiplied BGRA8 badge listing the dragged files (up to 4 names +
+/// "+N more" + count pill) for Wayland `wl_data_device.start_drag` (`DndIcon`).
+#[cfg(target_os = "linux")]
+fn render_drag_icon(entries: &[(PathBuf, bool)], dark: bool) -> Option<std::sync::Arc<BgraImage>> {
+    use resvg::{tiny_skia, usvg};
+    use std::fmt::Write as _;
+    use std::sync::Arc;
+
+    const MAX_SHOWN: usize = 4;
+    const ROW_H: u32 = 22;
+    const PAD_Y: u32 = 8;
+    const PAD_X: u32 = 10;
+
+    let total = entries.len();
+    let shown = total.min(MAX_SHOWN);
+    let extra = total.saturating_sub(MAX_SHOWN);
+    let rows = shown + usize::from(extra > 0);
+
+    let names: Vec<(String, bool)> = entries
+        .iter()
+        .take(shown)
+        .map(|(p, is_dir)| {
+            let raw = p.file_name().and_then(|n| n.to_str()).unwrap_or_else(|| p.to_str().unwrap_or(""));
+            (truncate_drag_name(raw, 28), *is_dir)
+        })
+        .collect();
+    let longest = names.iter().map(|(n, _)| n.chars().count()).max().unwrap_or(8);
+    let badge_w: u32 = if total > 1 { 34 } else { 0 };
+    let w: u32 = (PAD_X * 2 + 22 + (longest as u32) * 7 + badge_w + 10).clamp(150, 290);
+    let h: u32 = PAD_Y * 2 + (rows as u32) * ROW_H;
+
+    let (bg, border, text_fg, muted_fg, accent) = if dark {
+        ("#1E1E22", "#3A3A44", "#F2F2F5", "#9A9AA6", "#47ADD6")
+    } else {
+        ("#F8F8FA", "#D0D0D8", "#18181C", "#666672", "#0078D4")
+    };
+
+    let mut svg = String::with_capacity(1024);
+    let _ = write!(
+        svg,
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="{w}" height="{h}" viewBox="0 0 {w} {h}">"#
+    );
+    let _ = write!(
+        svg,
+        r#"<rect x="1" y="1" width="{}" height="{}" rx="8" ry="8" fill="{bg}" fill-opacity="0.94" stroke="{border}" stroke-width="1.2"/>"#,
+        w - 2,
+        h - 2
+    );
+
+    for (i, (name, is_dir)) in names.iter().enumerate() {
+        let row_top = PAD_Y + (i as u32) * ROW_H;
+        let icon_y = row_top + 4;
+        let text_y = row_top + 15;
+        if *is_dir {
+            let _ = write!(
+                svg,
+                r#"<path d="M{x} {y2} h5 l1.5 2 h6.5 a1.2 1.2 0 0 1 1.2 1.2 v7.6 a1.2 1.2 0 0 1-1.2 1.2 h-13 a1.2 1.2 0 0 1-1.2-1.2 v-9.6 a1.2 1.2 0 0 1 1.2-1.2 z" fill="{accent}" fill-opacity="0.9"/>"#,
+                x = PAD_X + 1,
+                y2 = icon_y
+            );
+        } else {
+            let _ = write!(
+                svg,
+                r#"<path d="M{x} {y} h6.5 l3.5 3.5 v9.5 a1 1 0 0 1-1 1 h-9 a1 1 0 0 1-1-1 v-12 a1 1 0 0 1 1-1 z" fill="none" stroke="{accent}" stroke-width="1.4"/>"#,
+                x = PAD_X + 2,
+                y = icon_y
+            );
+        }
+        let _ = write!(
+            svg,
+            r#"<text x="{}" y="{text_y}" font-family="sans-serif" font-size="12" fill="{text_fg}">{}</text>"#,
+            PAD_X + 21,
+            xml_escape(name)
+        );
+    }
+
+    if extra > 0 {
+        let text_y = PAD_Y + (shown as u32) * ROW_H + 14;
+        let _ = write!(
+            svg,
+            r#"<text x="{}" y="{text_y}" font-family="sans-serif" font-size="11" fill="{muted_fg}">+{extra} more</text>"#,
+            PAD_X + 21
+        );
+    }
+
+    if total > 1 {
+        let pill_x = w - 34;
+        let pill_y = PAD_Y + 2;
+        let _ = write!(
+            svg,
+            r#"<rect x="{pill_x}" y="{pill_y}" width="26" height="18" rx="9" ry="9" fill="{accent}"/>"#
+        );
+        let _ = write!(
+            svg,
+            r##"<text x="{}" y="{}" text-anchor="middle" font-family="sans-serif" font-size="11" font-weight="600" fill="#FFFFFF">{total}</text>"##,
+            pill_x + 13,
+            pill_y + 13
+        );
+    }
+    svg.push_str("</svg>");
+
+    let tree = usvg::Tree::from_data(svg.as_bytes(), &usvg::Options::default(), &crate::icon_theme::svg_resolvers()).ok()?;
+    let mut pix = tiny_skia::Pixmap::new(w, h)?;
+    resvg::render(&tree, tiny_skia::Transform::identity(), &mut pix.as_mut());
+    // tiny_skia produces premultiplied RGBA8; swap R and B for Wayland wl_shm ARGB8888 (little-endian BGRA8).
+    let mut bgra = pix.take();
+    for px in bgra.chunks_exact_mut(4) {
+        px.swap(0, 2);
+    }
+    BgraImage::from_bgra(w, h, bgra).ok().map(Arc::new)
+}
+
+#[cfg(target_os = "linux")]
+impl FolderView {
+    /// Wires GPUI in-app + Wayland outbound drag-and-drop (`wl_data_device.start_drag` with
+    /// `text/uri-list` and a rendered multi-file `DndIcon`) onto an item element.
+    fn attach_file_drag(
+        &self,
+        el: Stateful<Div>,
+        path: PathBuf,
+        _is_dir: bool,
+        _label: SharedString,
+        selected: bool,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
+        let paths: Vec<PathBuf> = if selected {
+            let sel = self.selection_paths();
+            if sel.is_empty() { vec![path.clone()] } else { sel }
+        } else {
+            vec![path.clone()]
+        };
+        let weak_start = cx.entity().downgrade();
+        let weak_ext = cx.entity().downgrade();
+        el.on_drag(ExternalPaths(paths.into()), move |drag: &ExternalPaths, _offset, _window, cx| {
+            let _ = weak_start.update(cx, |v, _| {
+                v.drag_origin = None;
+                v.marquee = None;
+                v.slow_click = None;
+                v.hover_pick = None;
+            });
+            // On Wayland the drag promotes immediately and the compositor draws the DndIcon surface,
+            // so the in-window drag view stays Empty to avoid double-drawing.
+            cx.new(|_| drag.clone())
+        })
+        .external_drag_payload::<ExternalPaths>(move |drag, window, cx| {
+            let live: Vec<PathBuf> = weak_ext
+                .upgrade()
+                .map(|v| v.read(cx).selection_paths())
+                .filter(|v| !v.is_empty())
+                .unwrap_or_else(|| drag.paths().to_vec());
+            let entries: Vec<(PathBuf, bool)> = live
+                .into_iter()
+                .filter(|p| p.exists())
+                .map(|p| {
+                    let dir = p.is_dir();
+                    (p, dir)
+                })
+                .collect();
+            build_file_drag_payload(entries, Palette::for_window(window).dark)
+        })
+    }
+}
+
 fn file_drop_target(row: Stateful<Div>, target: PathBuf, is_dir: bool, p: &Palette, spring: Option<WeakEntity<FolderView>>) -> Stateful<Div> {
     let program = !is_dir && crate::program_launch::accepts_program(&target);
     if !is_dir && !program && !crate::program_launch::takes_drops(&target) {

@@ -538,6 +538,24 @@ pub fn mount_for(path: &Path) -> anyhow::Result<Option<PathBuf>> {
     Ok(at)
 }
 
+/// Unmounts a single mounted volume at `path` without powering off the disk (so sibling partitions stay mounted).
+pub fn unmount(path: &Path) -> anyhow::Result<()> {
+    let Some(v) = scan().into_iter().find(|v| v.mount.as_deref() == Some(path)) else {
+        anyhow::bail!("volume is not mounted");
+    };
+    if v.mount.as_deref() == Some(Path::new("/")) {
+        anyhow::bail!("the system drive cannot be unmounted");
+    }
+    if v.network {
+        let ok = Command::new("umount").arg(path).status().is_ok_and(|s| s.success())
+            || Command::new("fusermount3").arg("-u").arg(path).status().is_ok_and(|s| s.success());
+        anyhow::ensure!(ok, "could not unmount {}", path.display());
+        return Ok(());
+    }
+    udisksctl(&["unmount", "-b", &v.source])?;
+    Ok(())
+}
+
 pub fn eject(letter: char) -> anyhow::Result<()> {
     let Some(v) = volume_of_letter(letter) else { anyhow::bail!("no such drive") };
     if v.mount.as_deref() == Some(Path::new("/")) {

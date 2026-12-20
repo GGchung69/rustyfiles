@@ -1722,6 +1722,21 @@ pub fn toggle(cx: &mut App) {
         }
     };
     // centered on the screen under the pointer, in its upper part (where the eyes are)
+    #[cfg(target_os = "linux")]
+    let (work, display_id) = {
+        let disp = cx
+            .active_window()
+            .and_then(|w| w.update(cx, |_, win, cx| win.display(cx)).ok().flatten())
+            .or_else(|| cx.primary_display());
+        match disp {
+            Some(d) => {
+                let b = d.visible_bounds();
+                ([f32::from(b.origin.x), f32::from(b.origin.y), f32::from(b.size.width), f32::from(b.size.height)], Some(d.id()))
+            }
+            None => (rf_win::look::win::work_area_at_cursor(), None),
+        }
+    };
+    #[cfg(not(target_os = "linux"))]
     let work = rf_win::look::win::work_area_at_cursor();
     let bar = cx.try_global::<Settings>().is_some_and(|s| s.quick_search_bar);
     let (origin, max_h) = if bar {
@@ -1740,6 +1755,7 @@ pub fn toggle(cx: &mut App) {
     } else {
         size(px(WIDTH), px(first_height(max_h, ready.as_ref().map_or(0, Vec::len))))
     };
+    #[cfg(not(target_os = "linux"))]
     let display_id = cx
         .displays()
         .into_iter()
@@ -1758,60 +1774,90 @@ pub fn toggle(cx: &mut App) {
     let opaque = (black || theme::cleartype_solid()) && !bar;
     // (the glass needs a window on the screen to start behind, and the bar is transparent until its card is drawn)
     let drawn_first = cfg!(windows) && !bar && !glassy && !test;
-    let opts = WindowOptions {
+    let make_opts = |kind: WindowKind| WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(Bounds::new(origin, first))),
         display_id,
         titlebar: None,
         focus: !test,
         show: !drawn_first,
-        kind: WindowKind::PopUp,
+        kind,
         is_movable: bar,
         is_resizable: false,
         is_minimizable: false,
+        #[cfg(target_os = "linux")]
+        app_id: Some("com.rustyfiles.quicksearch".into()),
         // (opaque with "ClearType text" while the material is Solid; Windows rounds its corners)
         window_background: if bar { WindowBackgroundAppearance::Transparent } else { theme::window_material(search_background(backdrop, glassy, opaque)) },
         ..Default::default()
     };
-    match cx.open_window_sync(opts, move |window, cx| {
-        let hwnd = if bar {
-            // the card draws its own corners and edge: the system's would be around the transparent margin
-            let hwnd = crate::look::window::hwnd_of(window);
-            #[cfg(windows)]
-            rf_win::window::set_no_system_frame(hwnd);
-            hwnd
-        } else {
-            theme::style_popup(window, cx, Palette::for_window(window).dark, false)
-        };
-        if opaque {
-            rf_win::window::set_rounded_no_border(hwnd);
-            if black {
-                // black on black needs an edge: the palette's border (white at 14%) over black
-                rf_win::window::set_border_color(hwnd, 0x0024_2424);
-            }
-        }
-        crate::glass::keep_out_of_capture(hwnd);
-        // (the dock is another process: it finds the open search by this, issue 5321)
-        #[cfg(windows)]
-        rf_win::dock::searchmark::mark(hwnd);
-        // summoned from another app: take the keyboard (the hotkey press allows it)
-        if drawn_first {
-            // A hidden window draws its first frame as it is shown, before it is on the screen, but only while the app is free. From
-            // here it is not, and the window stood there as an outline or an empty box for a few frames. Cloaked meanwhile, not even
-            // one empty frame gets through.
-            let handle = window.window_handle();
-            cx.spawn(async move |cx| {
-                if handle.update(cx, |_, _, _| ()).is_ok() {
-                    rf_win::window::set_cloaked(hwnd, true);
-                    rf_win::window::bring_to_front(hwnd);
-                    rf_win::window::set_cloaked(hwnd, false);
+    let build = {
+        let images = images.clone();
+        let ready = std::rc::Rc::new(std::cell::RefCell::new(ready));
+        let here = std::rc::Rc::new(std::cell::RefCell::new(here));
+        let outside = std::rc::Rc::new(std::cell::RefCell::new(outside));
+        move |window: &mut Window, cx: &mut App| {
+            let hwnd = if bar {
+                // the card draws its own corners and edge: the system's would be around the transparent margin
+                let hwnd = crate::look::window::hwnd_of(window);
+                #[cfg(windows)]
+                rf_win::window::set_no_system_frame(hwnd);
+                hwnd
+            } else {
+                theme::style_popup(window, cx, Palette::for_window(window).dark, false)
+            };
+            if opaque {
+                rf_win::window::set_rounded_no_border(hwnd);
+                if black {
+                    // black on black needs an edge: the palette's border (white at 14%) over black
+                    rf_win::window::set_border_color(hwnd, 0x0024_2424);
                 }
-            })
-            .detach();
-        } else if !test {
-            rf_win::window::bring_to_front(hwnd);
+            }
+            crate::glass::keep_out_of_capture(hwnd);
+            // (the dock is another process: it finds the open search by this, issue 5321)
+            #[cfg(windows)]
+            rf_win::dock::searchmark::mark(hwnd);
+            // summoned from another app: take the keyboard (the hotkey press allows it)
+            if drawn_first {
+                // A hidden window draws its first frame as it is shown, before it is on the screen, but only while the app is free. From
+                // here it is not, and the window stood there as an outline or an empty box for a few frames. Cloaked meanwhile, not even
+                // one empty frame gets through.
+                let handle = window.window_handle();
+                cx.spawn(async move |cx| {
+                    if handle.update(cx, |_, _, _| ()).is_ok() {
+                        rf_win::window::set_cloaked(hwnd, true);
+                        rf_win::window::bring_to_front(hwnd);
+                        rf_win::window::set_cloaked(hwnd, false);
+                    }
+                })
+                .detach();
+            } else if !test {
+                rf_win::window::bring_to_front(hwnd);
+            }
+            let ready = ready.borrow_mut().take();
+            let here = here.borrow_mut().take();
+            let outside = outside.borrow_mut().take();
+            cx.new(|cx| QuickSearch::new(images.clone(), ready, max_h, glassy, bar, origin, here, outside, window, cx))
         }
-        cx.new(|cx| QuickSearch::new(images, ready, max_h, glassy, bar, origin, here, outside, window, cx))
-    }) {
+    };
+    #[cfg(target_os = "linux")]
+    let opened = {
+        let layer_opts = make_opts(WindowKind::LayerShell(gpui::layer_shell::LayerShellOptions {
+            namespace: "rustyfiles-quick-search".into(),
+            layer: gpui::layer_shell::Layer::Overlay,
+            anchor: gpui::layer_shell::Anchor::TOP,
+            margin: Some((px((work[3] * 0.22).round()), px(0.), px(0.), px(0.))),
+            keyboard_interactivity: if test {
+                gpui::layer_shell::KeyboardInteractivity::OnDemand
+            } else {
+                gpui::layer_shell::KeyboardInteractivity::Exclusive
+            },
+            ..Default::default()
+        }));
+        cx.open_window_sync(layer_opts, build.clone()).or_else(|_| cx.open_window_sync(make_opts(WindowKind::Floating), build))
+    };
+    #[cfg(not(target_os = "linux"))]
+    let opened = cx.open_window_sync(make_opts(WindowKind::PopUp), build);
+    match opened {
         Ok(w) => host(cx).window = Some(w),
         Err(e) => log::warn!("quick search window: {e:#}"),
     }
@@ -2751,7 +2797,9 @@ impl Render for QuickSearch {
                         #[cfg(target_os = "linux")]
                         let d = d.when_some(result_drag_files(&item.target), |row, files| {
                             row.on_drag(files, |_, _, _, cx| cx.new(|_| Empty))
-                                .external_drag_payload(|files: &FileDragPaths, _, _| Some(ExternalDragPayload::Files(files.clone())))
+                                .external_drag_payload(|files: &FileDragPaths, window, _| {
+                                    crate::folder_view::build_file_drag_payload(files.entries().to_vec(), Palette::for_window(window).dark)
+                                })
                         });
                         #[cfg(not(target_os = "linux"))]
                         let d = d.on_mouse_down(MouseButton::Left, cx.listener(move |this, ev: &MouseDownEvent, _, _| {
