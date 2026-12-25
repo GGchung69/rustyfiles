@@ -782,7 +782,21 @@ pub mod media {
 }
 
 pub mod network {
+    use std::net::Ipv4Addr;
+    use std::path::Path;
+    use std::sync::Mutex;
+    use std::time::Duration;
+
     use super::Subscription;
+
+    static SNAPSHOT: Mutex<Option<NetworkSnapshot>> = Mutex::new(None);
+    const POLL: Duration = Duration::from_secs(2);
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct DefaultRoute {
+        iface: String,
+        gateway: Option<String>,
+    }
 
     /// What the machine is connected through.
     #[derive(Clone, Debug, PartialEq, Eq, Default)]
@@ -934,15 +948,199 @@ pub mod network {
         links.iter().position(|(l, internet)| *internet && real(l)).or_else(|| links.iter().position(|(l, _)| real(l)))
     }
 
-    pub fn subscribe(_callback: impl Fn(&NetworkSnapshot) + Send + Sync + 'static) -> Subscription {
-        Subscription::none()
-    }
-    pub fn snapshot() -> Option<NetworkSnapshot> {
+    fn parse_default_route(text: &str) -> Option<DefaultRoute> {
+        for line in text.lines().skip(1) {
+            let fields: Vec<&str> = line.split_whitespace().collect();
+            if fields.len() < 8 || fields[1] != "00000000" || fields[7] != "00000000" {
+                continue;
+            }
+            let Ok(flags) = u32::from_str_radix(fields[3], 16) else { continue };
+            if flags & 1 == 0 {
+                continue;
+            }
+            let gateway = u32::from_str_radix(fields[2], 16).ok().filter(|g| *g != 0).map(|g| Ipv4Addr::from(g.to_le_bytes()).to_string());
+            return Some(DefaultRoute { iface: fields[0].to_string(), gateway });
+        }
         None
     }
-    pub fn refresh() {}
+
+    fn parse_resolv(text: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        for line in text.lines() {
+            let mut words = line.split_whitespace();
+            if words.next() != Some("nameserver") {
+                continue;
+            }
+            let Some(server) = words.next() else { continue };
+            if server.parse::<std::net::IpAddr>().is_ok() && !out.iter().any(|s| s == server) {
+                out.push(server.to_string());
+            }
+        }
+        out
+    }
+
+    fn parse_wireless_bars(text: &str, iface: &str) -> Option<u8> {
+        let prefix = format!("{iface}:");
+        for line in text.lines() {
+            let Some(rest) = line.trim_start().strip_prefix(&prefix) else { continue };
+            let quality: f32 = rest.split_whitespace().nth(1)?.trim_end_matches('.').parse().ok()?;
+            if !quality.is_finite() {
+                return None;
+            }
+            return Some((quality.clamp(0.0, 70.0) / 70.0 * 5.0).round() as u8);
+        }
+        None
+    }
+
+    fn parse_iw_link(text: &str) -> Option<String> {
+        for line in text.lines() {
+            if let Some(rest) = line.trim().strip_prefix("SSID:") {
+                let name = rest.trim();
+                if !name.is_empty() {
+                    return Some(name.to_string());
+                }
+            }
+        }
+        None
+    }
+
+    fn parse_nmcli_connection(text: &str) -> Option<String> {
+        let line = text.lines().next()?.trim();
+        let name = line.strip_prefix("GENERAL.CONNECTION:")?.trim();
+        (!name.is_empty()).then(|| name.replace("\\:", ":"))
+    }
+
+    fn query_wifi_name(iface: &str) -> Option<String> {
+        if let Some(text) = super::output_of(&["iw", "dev", iface, "link"])
+            && let Some(name) = parse_iw_link(&text)
+        {
+            return Some(name);
+        }
+        super::output_of(&["nmcli", "-t", "-f", "GENERAL.CONNECTION", "dev", "show", iface]).and_then(|text| parse_nmcli_connection(&text))
+    }
+
+    /// Reads `/proc`, `/sys` and `/etc/resolv.conf` under the given roots; `wifi_name` names the connected Wi-Fi network.
+    fn read_from(proc_root: &Path, sys_root: &Path, resolv: &Path, wifi_name: &mut dyn FnMut(&str) -> Option<String>) -> NetworkSnapshot {
+        let Ok(route_text) = std::fs::read_to_string(proc_root.join("net/route")) else { return NetworkSnapshot::default() };
+        let Some(route) = parse_default_route(&route_text) else {
+            return NetworkSnapshot { available: true, link: Link::Disconnected, reach: Reach::None, ..Default::default() };
+        };
+        let dns = std::fs::read_to_string(resolv).map(|t| parse_resolv(&t)).unwrap_or_default();
+        let net_dir = sys_root.join("class/net").join(&route.iface);
+        let speed_mbps = std::fs::read_to_string(net_dir.join("speed")).ok().and_then(|t| t.trim().parse::<u64>().ok()).filter(|s| *s > 0);
+        let wireless = net_dir.join("wireless").exists() || route.iface.starts_with("wl") || route.iface.starts_with("wlan");
+        let link = if wireless {
+            let bars = std::fs::read_to_string(proc_root.join("net/wireless"))
+                .ok()
+                .and_then(|t| parse_wireless_bars(&t, &route.iface))
+                .unwrap_or(3);
+            let name = wifi_name(&route.iface).unwrap_or_default();
+            Link::WiFi { name, bars }
+        } else {
+            Link::Ethernet
+        };
+        NetworkSnapshot { available: true, link, reach: Reach::Internet, address: None, gateway: route.gateway, dns, speed_mbps }
+    }
+
+    pub fn subscribe(callback: impl Fn(&NetworkSnapshot) + Send + Sync + 'static) -> Subscription {
+        Subscription::poll(POLL, read_once, callback)
+    }
+    pub fn snapshot() -> Option<NetworkSnapshot> {
+        SNAPSHOT.lock().unwrap_or_else(|p| p.into_inner()).clone()
+    }
+    pub fn refresh() {
+        // The watcher already reads every two seconds; forcing a read here would block its caller (the control centre opens on the UI thread).
+    }
     pub fn read_once() -> NetworkSnapshot {
-        NetworkSnapshot::default()
+        let snap = read_from(Path::new("/proc"), Path::new("/sys"), Path::new("/etc/resolv.conf"), &mut |iface| query_wifi_name(iface));
+        *SNAPSHOT.lock().unwrap_or_else(|p| p.into_inner()) = Some(snap.clone());
+        snap
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::path::{Path, PathBuf};
+
+        fn scratch(name: &str) -> PathBuf {
+            let dir = std::env::temp_dir().join(format!("rf-sysstatus-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            dir
+        }
+
+        fn write(path: &Path, text: &str) {
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).unwrap();
+            }
+            std::fs::write(path, text).unwrap();
+        }
+
+        fn route_with(iface: &str, gateway: &str, flags: &str) -> String {
+            format!(
+                "Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\tMTU\tWindow\tIRTT\n{iface}\t00000000\t{gateway}\t{flags}\t0\t0\t600\t00000000\t0\t0\t0\n"
+            )
+        }
+
+        #[test]
+        fn default_routes_resolvers_and_wifi_text_are_parsed() {
+            let r = parse_default_route(&route_with("eth0", "0101A8C0", "0003")).unwrap();
+            assert_eq!(r.iface, "eth0");
+            assert_eq!(r.gateway.as_deref(), Some("192.168.1.1"));
+            assert!(parse_default_route(&route_with("eth0", "0101A8C0", "0002")).is_none());
+            assert!(parse_default_route(&route_with("eth0", "0101A8C0", "0003").replace("\t600\t00000000\t", "\t600\t00FFFFFF\t")).is_none());
+            assert_eq!(
+                parse_resolv("# comment\nnameserver 1.1.1.1\nsearch lan\nnameserver 1.1.1.1\nnameserver bogus\nnameserver 2606:4700:4700::1111\n"),
+                vec!["1.1.1.1", "2606:4700:4700::1111"]
+            );
+            let wireless = "Inter-| sta-| Quality\n face | tus | link level noise\n wlan0: 0000   42.  -55.  -256        0      0      0      0      0        0\n";
+            assert_eq!(parse_wireless_bars(wireless, "wlan0"), Some(3));
+            let full = " wlan0: 0000   70.  -30.  -256        0      0      0      0      0        0\n";
+            assert_eq!(parse_wireless_bars(full, "wlan0"), Some(5));
+            assert_eq!(parse_wireless_bars(wireless, "eth0"), None);
+            assert_eq!(parse_iw_link("\tSSID: Home Wi-Fi\n\tfreq: 5180\n"), Some("Home Wi-Fi".into()));
+            assert_eq!(parse_nmcli_connection("GENERAL.CONNECTION:Home Wi-Fi\n"), Some("Home Wi-Fi".into()));
+            assert_eq!(parse_nmcli_connection("GENERAL.CONNECTION:\n"), None);
+        }
+
+        #[test]
+        fn an_ethernet_route_reads_its_gateway_dns_and_speed() {
+            let root = scratch("network-ethernet");
+            let proc = root.join("proc");
+            let sys = root.join("sys");
+            let resolv = root.join("resolv.conf");
+            write(&proc.join("net/route"), &route_with("eth0", "0101A8C0", "0003"));
+            write(&sys.join("class/net/eth0/speed"), "1000\n");
+            write(&resolv, "nameserver 1.1.1.1\nnameserver 9.9.9.9\n");
+            let got = read_from(&proc, &sys, &resolv, &mut |_| None);
+            assert!(got.available);
+            assert_eq!(got.link, Link::Ethernet);
+            assert_eq!(got.reach, Reach::Internet);
+            assert_eq!(got.gateway.as_deref(), Some("192.168.1.1"));
+            assert_eq!(got.dns, ["1.1.1.1", "9.9.9.9"]);
+            assert_eq!(got.speed_mbps, Some(1000));
+            let _ = std::fs::remove_dir_all(&root);
+        }
+
+        #[test]
+        fn a_wireless_route_uses_its_name_and_bars_and_bad_roots_are_not_invented() {
+            let root = scratch("network-wifi");
+            let proc = root.join("proc");
+            let sys = root.join("sys");
+            let resolv = root.join("resolv.conf");
+            write(&proc.join("net/route"), &route_with("wlan0", "0101A8C0", "0003"));
+            write(&proc.join("net/wireless"), " face | tus | link level noise\n wlan0: 0000   70.  -30.  -256        0      0\n");
+            std::fs::create_dir_all(sys.join("class/net/wlan0/wireless")).unwrap();
+            let got = read_from(&proc, &sys, &resolv, &mut |_| Some("Home Wi-Fi".into()));
+            assert_eq!(got.link, Link::WiFi { name: "Home Wi-Fi".into(), bars: 5 });
+            let got = read_from(&proc, &sys, &resolv, &mut |_| None);
+            assert_eq!(got.link, Link::WiFi { name: String::new(), bars: 5 });
+            std::fs::remove_file(proc.join("net/route")).unwrap();
+            let missing = read_from(&proc, &sys, &resolv, &mut |_| None);
+            assert!(!missing.available);
+            assert_eq!(missing.link, Link::Disconnected);
+            let _ = std::fs::remove_dir_all(&root);
+        }
     }
 }
 
