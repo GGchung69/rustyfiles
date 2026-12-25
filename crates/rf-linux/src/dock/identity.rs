@@ -1,8 +1,77 @@
-//! Process identity and task grouping arrive with Linux window tracking (stage 2); safe stubs for now.
+//! Which installed application a Linux window belongs to, and the dock's groups of running windows.
+//!
+//! X11 windows carry `WM_CLASS` (instance, class), Wayland surfaces carry an `app_id`, and both have the process's executable:
+//! an entry's `StartupWMClass=` (or its `.desktop` id/stem) names the window first, then the executable's name meets the
+//! program its `Exec=` line starts. The installed entries are cached for a minute so the listing thread does not read the
+//! applications' folders on every refresh.
 
 use std::path::Path;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
+use crate::platform::apps::{self, AppDetails};
 use crate::tasklist::Task;
+
+/// What a window tells the dock about itself when matching it to an installed desktop entry.
+pub struct WindowIdentity<'a> {
+    pub wm_instance: Option<&'a str>,
+    pub wm_class: Option<&'a str>,
+    pub app_id: Option<&'a str>,
+    pub exe: Option<&'a Path>,
+}
+
+/// The `.desktop` id of the entry with no `.desktop` suffix, lowered for case-insensitive comparison.
+fn id_stem(id: &str) -> &str {
+    id.strip_suffix(".desktop").unwrap_or(id)
+}
+
+fn exec_basename(exec: &str) -> Option<&str> {
+    let first = exec.split_whitespace().next()?.trim_matches(|c| c == '"' || c == '\'');
+    Path::new(first).file_name().and_then(|n| n.to_str())
+}
+
+/// The installed application a window belongs to, when one matches: first by `StartupWMClass=` against the window's class,
+/// then by the entry's id or id stem against the window's class or Wayland `app_id`, then by the executable's name against
+/// the name of the program the entry's `Exec=` line starts.
+pub fn match_desktop<'a>(details: &'a [AppDetails], info: &WindowIdentity<'_>) -> Option<&'a AppDetails> {
+    let class_names: Vec<&str> = [info.wm_class, info.wm_instance].into_iter().flatten().filter(|s| !s.is_empty()).collect();
+    if let Some(found) = details.iter().find(|d| {
+        d.wm_class.as_deref().is_some_and(|wm| !wm.is_empty() && class_names.iter().any(|c| c.eq_ignore_ascii_case(wm)))
+    }) {
+        return Some(found);
+    }
+    let window_names: Vec<&str> = class_names
+        .iter()
+        .copied()
+        .chain(info.app_id.filter(|s| !s.is_empty()))
+        .collect();
+    if let Some(found) = details.iter().find(|d| {
+        window_names.iter().any(|name| {
+            d.id.eq_ignore_ascii_case(name) || id_stem(&d.id).eq_ignore_ascii_case(name) || id_stem(name).eq_ignore_ascii_case(&d.id)
+        })
+    }) {
+        return Some(found);
+    }
+    let exe_name = info.exe.and_then(|p| p.file_name()).and_then(|n| n.to_str()).filter(|s| !s.is_empty());
+    let exe_name = exe_name?;
+    details.iter().find(|d| exec_basename(&d.exec).is_some_and(|n| n.eq_ignore_ascii_case(exe_name)))
+}
+
+static DETAILS: OnceLock<Mutex<Option<(Instant, Vec<AppDetails>)>>> = OnceLock::new();
+
+/// The installed desktop entries, held for a minute so one refresh of the task list does not read every `.desktop` file.
+fn cached_details() -> Vec<AppDetails> {
+    let cell = DETAILS.get_or_init(|| Mutex::new(None));
+    let mut guard = cell.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some((at, list)) = guard.as_ref()
+        && at.elapsed() < Duration::from_secs(60)
+    {
+        return list.clone();
+    }
+    let list = apps::details().unwrap_or_default();
+    *guard = Some((Instant::now(), list.clone()));
+    list
+}
 
 pub(super) fn store_id(_exe: &Path) -> Option<String> {
     None
@@ -13,9 +82,63 @@ pub fn process_aumid(_pid: u32) -> Option<String> {
 }
 
 pub fn running_groups() -> Vec<(String, Vec<Task>)> {
-    Vec::new()
+    running_groups_on(false)
 }
 
-pub fn running_groups_on(_all_desktops: bool) -> Vec<(String, Vec<Task>)> {
-    Vec::new()
+/// The running windows grouped the way the dock shows them: each window first matched to an installed `.desktop` entry (its
+/// lowercase entry id becomes the `app_id`, so X11 windows group by their application rather than by executable path), then
+/// grouped by `Task::group`.
+pub fn running_groups_on(all_desktops: bool) -> Vec<(String, Vec<Task>)> {
+    let mut tasks = crate::tasklist::tasks_on(all_desktops);
+    let details = cached_details();
+    for task in &mut tasks {
+        let class = crate::tasklist::window_class(task.hwnd);
+        let (wm_instance, wm_class) = match class {
+            Some((i, c)) => (Some(i), Some(c)),
+            None => (None, None),
+        };
+        let info = WindowIdentity {
+            wm_instance: wm_instance.as_deref(),
+            wm_class: wm_class.as_deref(),
+            app_id: task.app_id.as_deref(),
+            exe: task.exe.as_deref(),
+        };
+        if let Some(app) = match_desktop(&details, &info) {
+            task.app_id = Some(app.id.to_lowercase());
+        }
+    }
+    crate::tasklist::grouped(tasks)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::platform::apps::AppDetails;
+    use std::path::Path;
+
+    fn app(id: &str, exec: &str, wm: Option<&str>) -> AppDetails {
+        AppDetails { id: id.into(), name: id.trim_end_matches(".desktop").into(), exec: exec.into(), icon: String::new(), wm_class: wm.map(str::to_string) }
+    }
+
+    fn info<'a>(wm_class: Option<&'a str>, app_id: Option<&'a str>, exe: Option<&'a str>) -> WindowIdentity<'a> {
+        WindowIdentity { wm_instance: None, wm_class, app_id, exe: exe.map(Path::new) }
+    }
+
+    #[test]
+    fn startup_wm_class_and_window_class_match_before_the_program_name() {
+        let apps = [app("bar.desktop", "/usr/bin/bar", None), app("foo.desktop", "/usr/bin/bar", Some("Foo"))];
+        let found = match_desktop(&apps, &info(Some("foo"), None, Some("/usr/bin/bar"))).unwrap();
+        assert_eq!(found.id, "foo.desktop");
+        let by_stem = [app("org.gnome.Terminal.desktop", "/usr/bin/gnome-terminal", None)];
+        assert_eq!(match_desktop(&by_stem, &info(Some("org.gnome.Terminal"), None, None)).unwrap().id, "org.gnome.Terminal.desktop");
+    }
+
+    #[test]
+    fn wayland_app_id_exec_path_and_exec_basename_match_desktop_entries() {
+        let apps = [app("org.gnome.Terminal.desktop", "/usr/bin/gnome-terminal-server", None), app("firefox.desktop", "/usr/bin/firefox %u", None)];
+        assert_eq!(match_desktop(&apps, &info(None, Some("org.gnome.Terminal"), None)).unwrap().id, "org.gnome.Terminal.desktop");
+        assert_eq!(match_desktop(&apps, &info(None, None, Some("/usr/bin/firefox"))).unwrap().id, "firefox.desktop");
+        assert_eq!(match_desktop(&apps, &info(None, None, Some("/opt/firefox/firefox"))).unwrap().id, "firefox.desktop");
+        assert_eq!(match_desktop(&apps, &info(Some("unknown"), Some("other.app"), Some("/usr/bin/other"))), None);
+    }
 }

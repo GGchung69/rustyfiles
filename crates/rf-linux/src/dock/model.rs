@@ -184,6 +184,24 @@ pub fn pin_matches(pin: &PinnedApp, group: &str, tasks: &[Task]) -> bool {
     {
         return true;
     }
+    // A Linux pin is a `.desktop` id, either as a Packaged id or as the path of Launch::Exe: it meets the running group
+    // or window whose app_id is that entry.
+    let desktop_id = match &pin.launch {
+        Launch::Exe { path, .. } => {
+            let id = path.to_string_lossy().to_lowercase();
+            id.ends_with(".desktop").then_some(id)
+        }
+        Launch::Packaged(id) => {
+            let id = id.to_lowercase();
+            id.ends_with(".desktop").then_some(id)
+        }
+        Launch::Link(_) => None,
+    };
+    if let Some(id) = desktop_id
+        && group.to_lowercase() == id
+    {
+        return true;
+    }
     let pin_publisher = pin.aumid.as_deref().and_then(|id| id.split_once('!').and_then(|(family, _)| family.rsplit_once('_').map(|(_, pubid)| pubid)));
     let group_publisher = group.split_once('!').and_then(|(family, _)| family.rsplit_once('_').map(|(_, pubid)| pubid));
     let same_publisher = pin_publisher.is_some()
@@ -262,6 +280,13 @@ pub fn fallback_name(tasks: &[Task]) -> String {
     if let Some(name) = t.and_then(|t| t.relaunch.as_ref()).and_then(|r| r.name.clone()) {
         return name;
     }
+    if let Some(name) = t
+        .and_then(|t| t.app_id.as_deref())
+        .filter(|id| id.to_lowercase().ends_with(".desktop"))
+        .and_then(super::pins::packaged_name)
+    {
+        return name;
+    }
     let program = t.and_then(|t| t.relaunch.as_ref().map(|r| &r.program).or(t.exe.as_ref()));
     if let Some(stem) = program.and_then(|p| p.file_stem()).map(|s| s.to_string_lossy().into_owned()) {
         let mut c = stem.chars();
@@ -296,17 +321,20 @@ fn running_app_with(group: &str, tasks: &[Task], foreground: isize) -> DockApp {
     let first = &tasks[0];
     let active = foreground != 0 && tasks.iter().any(|t| t.hwnd == foreground && !t.minimized);
     let windows: Vec<isize> = tasks.iter().map(|t| t.hwnd).collect();
+    let desktop_id = first.app_id.as_deref().filter(|id| id.to_lowercase().ends_with(".desktop")).map(str::to_string);
     let by_id = first.app_id.as_deref().filter(|id| looks_packaged(id) || is_web_app(&id.to_lowercase()));
     let again = first.relaunch.as_ref();
-    let launch = match (by_id, again, &first.exe) {
-        (Some(id), _, _) => Some(Launch::Packaged(id.to_string())),
-        (None, Some(r), _) => Some(Launch::Exe { path: r.program.clone(), args: r.args.clone() }),
-        (None, None, Some(exe)) => Some(Launch::Exe { path: exe.clone(), args: String::new() }),
-        (None, None, None) => None,
+    let launch = match (&desktop_id, by_id, again, &first.exe) {
+        (Some(id), _, _, _) => Some(Launch::Exe { path: PathBuf::from(id), args: String::new() }),
+        (None, Some(id), _, _) => Some(Launch::Packaged(id.to_string())),
+        (None, None, Some(r), _) => Some(Launch::Exe { path: r.program.clone(), args: r.args.clone() }),
+        (None, None, None, Some(exe)) => Some(Launch::Exe { path: exe.clone(), args: String::new() }),
+        (None, None, None, None) => None,
     };
-    let icon = match by_id {
-        Some(id) => IconSource::Packaged(id.to_string()),
-        None => running_icon(again, first.exe.as_ref(), first.hwnd),
+    let icon = match (&desktop_id, by_id) {
+        (Some(id), _) => IconSource::Packaged(id.clone()),
+        (None, Some(id)) => IconSource::Packaged(id.to_string()),
+        (None, None) => running_icon(again, first.exe.as_ref(), first.hwnd),
     };
     DockApp { key: group.to_string(), name: fallback_name(tasks), pinned: false, launch, icon, active, windows }
 }
@@ -469,6 +497,36 @@ mod tests {
         let items = vec![DockItem::Separator, DockItem::Place(Place::RecycleBin), DockItem::Place(Place::Downloads)];
         let hidden = HiddenPlaces { recycle_bin: true, ..HiddenPlaces::default() };
         assert_eq!(shape(items, hidden, "", false, false), vec![DockItem::Place(Place::Downloads)]);
+    }
+
+    #[test]
+    fn a_desktop_id_pin_meets_the_running_group_of_its_windows() {
+        let task = Task { hwnd: 7, title: "RF Dock Test".into(), pid: 10, exe: None, app_id: Some("rf-dock-test.desktop".into()), minimized: false, relaunch: None };
+        let pin = PinnedApp {
+            name: "RF Dock Test".into(),
+            aumid: None,
+            exe: None,
+            launch: Launch::Exe { path: PathBuf::from("rf-dock-test.desktop"), args: String::new() },
+            icon: IconSource::Packaged("rf-dock-test.desktop".into()),
+        };
+        assert!(pin_matches(&pin, "rf-dock-test.desktop", std::slice::from_ref(&task)));
+        assert!(!pin_matches(&pin, "other.desktop", std::slice::from_ref(&task)));
+        let items = merge(&[pin.clone()], vec![("rf-dock-test.desktop".into(), vec![task.clone()])], 7);
+        let DockItem::App(app) = &items[0] else { panic!() };
+        assert!(app.pinned && app.active);
+        assert_eq!(app.windows, vec![7]);
+        assert_eq!(app.name, "RF Dock Test");
+        assert_eq!(app.launch.as_ref(), Some(&pin.launch));
+        assert_eq!(app.icon, pin.icon);
+    }
+
+    #[test]
+    fn an_unpinned_desktop_window_starts_and_icons_from_its_desktop_id() {
+        let task = Task { hwnd: 9, title: "Test Window".into(), pid: 10, exe: None, app_id: Some("rf-dock-test.desktop".into()), minimized: false, relaunch: None };
+        let items = merge(&[], vec![("rf-dock-test.desktop".into(), vec![task])], 0);
+        let DockItem::App(app) = &items[0] else { panic!() };
+        assert_eq!(app.launch, Some(Launch::Exe { path: PathBuf::from("rf-dock-test.desktop"), args: String::new() }));
+        assert_eq!(app.icon, IconSource::Packaged("rf-dock-test.desktop".into()));
     }
 
     #[test]

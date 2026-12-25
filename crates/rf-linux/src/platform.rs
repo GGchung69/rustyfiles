@@ -297,6 +297,19 @@ pub mod apps {
         name: String,
         exec: String,
         icon: String,
+        /// `StartupWMClass=`, when the entry names the window class its windows use.
+        wm_class: Option<String>,
+    }
+
+    /// What the dock needs from an installed application to identify its windows and start it: the entry's id as the
+    /// desktop knows it, its shown name, its `Exec=` line, its icon name and `StartupWMClass=`.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct AppDetails {
+        pub id: String,
+        pub name: String,
+        pub exec: String,
+        pub icon: String,
+        pub wm_class: Option<String>,
     }
 
     /// The entry a `.desktop` file's text holds, when it is one to show: a program with a name and a command, neither hidden
@@ -304,7 +317,7 @@ pub mod apps {
     fn entry_of(id: &str, text: &str) -> Option<Entry> {
         let mut section = false;
         let (mut name, mut exec, mut icon, mut kind) = (String::new(), String::new(), String::new(), String::new());
-        let (mut try_exec, mut hidden, mut no_display) = (None, false, false);
+        let (mut try_exec, mut hidden, mut no_display, mut wm_class) = (None, false, false, None);
         for line in text.lines() {
             let line = line.trim();
             if line.starts_with('[') {
@@ -321,6 +334,7 @@ pub mod apps {
                 "Exec" => exec = v.to_string(),
                 "Icon" => icon = v.to_string(),
                 "TryExec" => try_exec = Some(v.to_string()),
+                "StartupWMClass" => wm_class = (!v.is_empty()).then(|| v.to_string()),
                 "Type" => kind = v.to_string(),
                 "NoDisplay" => no_display = v.eq_ignore_ascii_case("true"),
                 "Hidden" => hidden = v.eq_ignore_ascii_case("true"),
@@ -336,7 +350,7 @@ pub mod apps {
                 return None;
             }
         }
-        Some(Entry { id: id.to_string(), name, exec, icon })
+        Some(Entry { id: id.to_string(), name, exec, icon, wm_class })
     }
 
     /// The applications of these data folders, each `.desktop` id once (the first folder keeps one it shares with a later
@@ -368,6 +382,19 @@ pub mod apps {
     /// The installed applications of the desktop: what "All apps" lists and what the default-app chooser offers.
     pub fn list() -> anyhow::Result<Vec<App>> {
         Ok(entries_in(&data_dirs()).into_iter().map(|e| App { name: e.name, id: e.id }).collect())
+    }
+
+    /// The application entries of these data folders with the details the dock needs to identify their windows.
+    fn details_in(dirs: &[PathBuf]) -> Vec<AppDetails> {
+        entries_in(dirs)
+            .into_iter()
+            .map(|e| AppDetails { id: e.id, name: e.name, exec: e.exec, icon: e.icon, wm_class: e.wm_class })
+            .collect()
+    }
+
+    /// The installed applications with their `Exec=`, icon and `StartupWMClass=` details.
+    pub fn details() -> anyhow::Result<Vec<AppDetails>> {
+        Ok(details_in(&data_dirs()))
     }
 
     /// An `Exec=` line as a program and its arguments, with the field codes the spec gives: `%f %F %u %U` are the file (none
@@ -523,6 +550,26 @@ pub mod apps {
             );
             assert_eq!(argv("app %%f", "", "", ""), ["app", "%f"], "%% is a percent, not a code");
             assert_eq!(argv("app --icon=%i", "appicon", "", ""), ["app", "--icon=%i"], "a two-argument code only whole");
+        }
+
+        #[test]
+        fn app_details_carry_the_exec_icon_and_window_class() {
+            let d = scratch("details");
+            let apps = d.join("applications");
+            std::fs::create_dir_all(&apps).unwrap();
+            std::fs::write(
+                apps.join("firefox.desktop"),
+                "[Desktop Entry]\nType=Application\nName=Firefox\nExec=/usr/bin/firefox %u\nIcon=firefox\nStartupWMClass=Firefox\n",
+            )
+            .unwrap();
+            let got = details_in(&[d.clone()]);
+            assert_eq!(got.len(), 1);
+            assert_eq!(got[0].id, "firefox.desktop");
+            assert_eq!(got[0].name, "Firefox");
+            assert_eq!(got[0].exec, "/usr/bin/firefox %u");
+            assert_eq!(got[0].icon, "firefox");
+            assert_eq!(got[0].wm_class.as_deref(), Some("Firefox"));
+            let _ = std::fs::remove_dir_all(&d);
         }
 
         /// A program of the list really starts, detached, with the arguments its entry asks for.
