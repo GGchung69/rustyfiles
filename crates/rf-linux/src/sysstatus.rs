@@ -54,6 +54,30 @@ impl Subscription {
     }
 }
 
+/// Runs a command with silent stdio and returns its stdout when it exits successfully.
+fn output_of(args: &[&str]) -> Option<String> {
+    let (program, rest) = args.split_first()?;
+    let out = std::process::Command::new(program)
+        .args(rest)
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    out.status.success().then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// Runs a command for its success only, never waiting on its output.
+fn run_silent(args: &[&str]) -> bool {
+    let Some((program, rest)) = args.split_first() else { return false };
+    std::process::Command::new(program)
+        .args(rest)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
 pub mod radio {
     /// A radio the machine can switch.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -91,6 +115,9 @@ pub mod radio {
 }
 
 pub mod audio {
+    use std::sync::Mutex;
+    use std::time::Duration;
+
     use super::Subscription;
 
     /// One output device.
@@ -158,33 +185,195 @@ pub mod audio {
         }
     }
 
-    pub fn subscribe(_callback: impl Fn(&AudioSnapshot) + Send + Sync + 'static) -> Subscription {
-        Subscription::none()
+    const POLL: Duration = Duration::from_secs(1);
+
+    static OUTPUT: Mutex<Option<AudioSnapshot>> = Mutex::new(None);
+    static INPUT: Mutex<Option<AudioSnapshot>> = Mutex::new(None);
+
+    fn parse_wpctl_volume(text: &str) -> Option<(f32, bool)> {
+        let line = text.lines().next()?.trim();
+        let rest = line.strip_prefix("Volume:")?.trim();
+        let volume: f32 = rest.split_whitespace().next()?.parse().ok()?;
+        if !volume.is_finite() {
+            return None;
+        }
+        let muted = rest.to_ascii_lowercase().contains("[muted]");
+        Some((clamp01(volume), muted))
     }
-    pub fn subscribe_input(_callback: impl Fn(&AudioSnapshot) + Send + Sync + 'static) -> Subscription {
-        Subscription::none()
+
+    fn parse_pactl_volume(text: &str) -> Option<f32> {
+        let after = text.split_once('/')?.1.trim_start();
+        let percent = after.split_once('%')?.0.trim().parse::<f32>().ok()?;
+        percent.is_finite().then(|| clamp01(percent / 100.0))
+    }
+
+    fn parse_pactl_mute(text: &str) -> bool {
+        text.to_ascii_lowercase().contains("mute: yes")
+    }
+
+    fn read_channel_with(output: bool, run: &dyn Fn(&[&str]) -> Option<String>) -> AudioSnapshot {
+        let (wpctl_entity, pactl_kind, pactl_entity) = if output {
+            ("@DEFAULT_AUDIO_SINK@", "sink", "@DEFAULT_SINK@")
+        } else {
+            ("@DEFAULT_AUDIO_SOURCE@", "source", "@DEFAULT_SOURCE@")
+        };
+        if let Some(text) = run(&["wpctl", "get-volume", wpctl_entity])
+            && let Some((volume, muted)) = parse_wpctl_volume(&text)
+        {
+            return AudioSnapshot { available: true, volume, muted, steps: 100, ..Default::default() };
+        }
+        let volume_arg = format!("get-{pactl_kind}-volume");
+        let mute_arg = format!("get-{pactl_kind}-mute");
+        if let Some(text) = run(&["pactl", volume_arg.as_str(), pactl_entity])
+            && let Some(volume) = parse_pactl_volume(&text)
+        {
+            let muted = run(&["pactl", mute_arg.as_str(), pactl_entity]).is_some_and(|m| parse_pactl_mute(&m));
+            return AudioSnapshot { available: true, volume, muted, steps: 100, ..Default::default() };
+        }
+        AudioSnapshot::default()
+    }
+
+    fn read_output_with(run: &dyn Fn(&[&str]) -> Option<String>) -> AudioSnapshot {
+        read_channel_with(true, run)
+    }
+
+    fn read_input_with(run: &dyn Fn(&[&str]) -> Option<String>) -> AudioSnapshot {
+        read_channel_with(false, run)
+    }
+
+    fn set_channel(output: bool, volume: Option<f32>, muted: Option<bool>) {
+        let cache = if output { &OUTPUT } else { &INPUT };
+        {
+            let mut slot = cache.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(s) = slot.as_mut() {
+                if let Some(v) = volume {
+                    s.volume = clamp01(v);
+                }
+                if let Some(m) = muted {
+                    s.muted = m;
+                }
+            }
+        }
+        let (wpctl_entity, pactl_entity, set_volume, set_mute) = if output {
+            ("@DEFAULT_AUDIO_SINK@", "@DEFAULT_SINK@", "set-sink-volume", "set-sink-mute")
+        } else {
+            ("@DEFAULT_AUDIO_SOURCE@", "@DEFAULT_SOURCE@", "set-source-volume", "set-source-mute")
+        };
+        let volume = volume.map(clamp01);
+        let spawned = std::thread::Builder::new().name("rf-audio-set".into()).spawn(move || match (volume, muted) {
+            (Some(v), _) => {
+                let percent = format!("{:.0}%", v * 100.0);
+                let ok = super::run_silent(&["wpctl", "set-volume", wpctl_entity, &percent])
+                    || super::run_silent(&["pactl", set_volume, pactl_entity, &percent]);
+                if !ok {
+                    log::debug!("audio: neither wpctl nor pactl took the volume change");
+                }
+            }
+            (None, Some(m)) => {
+                let flag = if m { "1" } else { "0" };
+                let ok = super::run_silent(&["wpctl", "set-mute", wpctl_entity, flag])
+                    || super::run_silent(&["pactl", set_mute, pactl_entity, flag]);
+                if !ok {
+                    log::debug!("audio: neither wpctl nor pactl took the mute change");
+                }
+            }
+            _ => {}
+        });
+        if let Err(e) = spawned {
+            log::debug!("audio: the volume command thread could not start: {e}");
+        }
+    }
+
+    pub fn subscribe(callback: impl Fn(&AudioSnapshot) + Send + Sync + 'static) -> Subscription {
+        Subscription::poll(POLL, read_once, callback)
+    }
+    pub fn subscribe_input(callback: impl Fn(&AudioSnapshot) + Send + Sync + 'static) -> Subscription {
+        Subscription::poll(POLL, read_input_once, callback)
     }
     pub fn snapshot() -> Option<AudioSnapshot> {
-        None
+        OUTPUT.lock().unwrap_or_else(|p| p.into_inner()).clone()
     }
     pub fn input_snapshot() -> Option<AudioSnapshot> {
-        None
+        INPUT.lock().unwrap_or_else(|p| p.into_inner()).clone()
     }
     pub fn read_once() -> AudioSnapshot {
-        AudioSnapshot::default()
+        let snap = read_output_with(&super::output_of);
+        *OUTPUT.lock().unwrap_or_else(|p| p.into_inner()) = Some(snap.clone());
+        snap
     }
     pub fn read_input_once() -> AudioSnapshot {
-        AudioSnapshot::default()
+        let snap = read_input_with(&super::output_of);
+        *INPUT.lock().unwrap_or_else(|p| p.into_inner()) = Some(snap.clone());
+        snap
     }
-    pub fn set_volume(_fraction: f32) {}
-    pub fn set_muted(_muted: bool) {}
-    pub fn set_input_volume(_fraction: f32) {}
-    pub fn set_input_muted(_muted: bool) {}
+    pub fn set_volume(fraction: f32) {
+        set_channel(true, Some(fraction), None);
+    }
+    pub fn set_muted(muted: bool) {
+        set_channel(true, None, Some(muted));
+    }
+    pub fn set_input_volume(fraction: f32) {
+        set_channel(false, Some(fraction), None);
+    }
+    pub fn set_input_muted(muted: bool) {
+        set_channel(false, None, Some(muted));
+    }
     pub fn play_volume_feedback() {}
     pub fn set_default_output(_id: &str) {}
     pub fn set_default_input(_id: &str) {}
     pub fn can_switch_to(_s: &AudioSnapshot, _id: &str) -> bool {
         true
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn fake<'a>(outputs: &'a [(&'a str, &'a str)]) -> impl Fn(&[&str]) -> Option<String> + 'a {
+            move |args| {
+                let key = args.join(" ");
+                outputs.iter().find(|(k, _)| *k == key).map(|(_, v)| (*v).to_string())
+            }
+        }
+
+        #[test]
+        fn wpctl_and_pactl_volume_lines_are_read() {
+            assert_eq!(parse_wpctl_volume("Volume: 0.42\n"), Some((0.42, false)));
+            assert_eq!(parse_wpctl_volume("Volume: 0.42 [MUTED]\n"), Some((0.42, true)));
+            assert_eq!(parse_wpctl_volume("Volume: 1.50\n"), Some((1.0, false)));
+            assert_eq!(parse_wpctl_volume("not a volume"), None);
+            assert_eq!(
+                parse_pactl_volume("Volume: front-left: 32768 /  50% / -18.06 dB,   front-right: 32768 /  50% / -18.06 dB\n"),
+                Some(0.5)
+            );
+            assert!(parse_pactl_mute("Mute: yes\n"));
+            assert!(!parse_pactl_mute("Mute: no\n"));
+        }
+
+        #[test]
+        fn output_and_input_volume_come_from_whichever_backend_answers() {
+            let wp = [("wpctl get-volume @DEFAULT_AUDIO_SINK@", "Volume: 0.42 [MUTED]\n")];
+            let got = read_output_with(&fake(&wp));
+            assert!(got.available);
+            assert_eq!((got.volume, got.muted, got.steps), (0.42, true, 100));
+
+            let pa = [
+                ("pactl get-sink-volume @DEFAULT_SINK@", "Volume: mono: 16384 /  25% / -36.12 dB\n"),
+                ("pactl get-sink-mute @DEFAULT_SINK@", "Mute: yes\n"),
+            ];
+            let got = read_output_with(&fake(&pa));
+            assert!(got.available);
+            assert!((got.volume - 0.25).abs() < 1e-6);
+            assert!(got.muted);
+
+            let mic = [("wpctl get-volume @DEFAULT_AUDIO_SOURCE@", "Volume: 0.75\n")];
+            let got = read_input_with(&fake(&mic));
+            assert!(got.available);
+            assert_eq!((got.volume, got.muted, got.steps), (0.75, false, 100));
+
+            assert_eq!(read_output_with(&fake(&[])), AudioSnapshot::default());
+            assert_eq!(read_input_with(&fake(&[])), AudioSnapshot::default());
+        }
     }
 }
 
