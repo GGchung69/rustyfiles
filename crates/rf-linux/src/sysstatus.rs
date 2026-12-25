@@ -10,14 +10,47 @@ pub use self::radio::{Kind as RadioKind, Power as RadioPower};
 pub use self::toggles::PowerMode;
 pub use self::wifi::{Listing, Network as WifiNetwork, Standard as WifiStandard, Wifi, WifiSnapshot};
 
-/// A stand-in for a subscription to a system source. Dropping it stops the source on Windows; here there is nothing to stop.
+/// A watcher thread started by a subscription; dropping it stops the thread at its next wait.
 pub struct Subscription {
-    _private: (),
+    _stop: Option<crossbeam_channel::Sender<()>>,
 }
 
 impl Subscription {
     pub(crate) fn none() -> Subscription {
-        Subscription { _private: () }
+        Subscription { _stop: None }
+    }
+
+    /// Polls `read` on a thread of its own, calls `callback` at once and whenever the value changes, and stops when the
+    /// subscription is dropped. Nothing runs on the caller's thread.
+    fn poll<T, F, C>(every: std::time::Duration, mut read: F, callback: C) -> Subscription
+    where
+        T: PartialEq + Send + 'static,
+        F: FnMut() -> T + Send + 'static,
+        C: Fn(&T) + Send + Sync + 'static,
+    {
+        let (stop, stopped) = crossbeam_channel::bounded::<()>(0);
+        let spawned = std::thread::Builder::new().name("rf-sysstatus".into()).spawn(move || {
+            let mut last = read();
+            callback(&last);
+            loop {
+                match stopped.recv_timeout(every) {
+                    Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
+                    _ => break,
+                }
+                let next = read();
+                if next != last {
+                    last = next;
+                    callback(&last);
+                }
+            }
+        });
+        match spawned {
+            Ok(_) => Subscription { _stop: Some(stop) },
+            Err(e) => {
+                log::debug!("sysstatus: the watcher thread could not start: {e}");
+                Subscription::none()
+            }
+        }
     }
 }
 
@@ -725,6 +758,9 @@ pub mod network {
 }
 
 pub mod power {
+    use std::path::Path;
+    use std::time::Duration;
+
     use super::Subscription;
 
     /// What the interface draws the battery from.
@@ -754,11 +790,153 @@ pub mod power {
         }
     }
 
-    pub fn read() -> BatterySnapshot {
-        BatterySnapshot::default()
+    fn read_num(path: &Path) -> Option<u64> {
+        std::fs::read_to_string(path).ok()?.trim().parse().ok()
     }
-    pub fn subscribe(_callback: impl Fn(BatterySnapshot) + Send + Sync + 'static) -> Subscription {
-        Subscription::none()
+
+    fn read_word(path: &Path) -> Option<String> {
+        let text = std::fs::read_to_string(path).ok()?;
+        let word = text.trim();
+        (!word.is_empty()).then(|| word.to_string())
+    }
+
+    fn percent_of(now: u64, full: u64) -> Option<u8> {
+        (full > 0).then(|| ((now.min(full) as f64 / full as f64 * 100.0).round() as u8).min(100))
+    }
+
+    /// Reads `/sys/class/power_supply` under `root`. No battery: an empty snapshot; bad files are skipped, not panics.
+    pub fn read_battery_in(root: &Path) -> BatterySnapshot {
+        let Ok(entries) = std::fs::read_dir(root) else { return BatterySnapshot::default() };
+        let mut battery: Option<BatterySnapshot> = None;
+        let mut on_ac = false;
+        for entry in entries.flatten() {
+            let dir = entry.path();
+            let kind = read_word(&dir.join("type")).unwrap_or_default();
+            if matches!(kind.as_str(), "Mains" | "USB") {
+                if read_num(&dir.join("online")) == Some(1) {
+                    on_ac = true;
+                }
+                continue;
+            }
+            if kind != "Battery" || battery.is_some() {
+                continue;
+            }
+            let status = read_word(&dir.join("status")).unwrap_or_default();
+            let charging = status.eq_ignore_ascii_case("Charging");
+            let (energy_now, energy_full) = (read_num(&dir.join("energy_now")), read_num(&dir.join("energy_full")));
+            let (charge_now, charge_full) = (read_num(&dir.join("charge_now")), read_num(&dir.join("charge_full")));
+            let percent = read_num(&dir.join("capacity"))
+                .and_then(|v| (v <= 100).then_some(v as u8))
+                .or_else(|| energy_now.zip(energy_full).and_then(|(n, f)| percent_of(n, f)))
+                .or_else(|| charge_now.zip(charge_full).and_then(|(n, f)| percent_of(n, f)));
+            let power = read_num(&dir.join("power_now"));
+            let current = read_num(&dir.join("current_now"));
+            let (stored, rate) = match (energy_now, power) {
+                (Some(n), Some(r)) => (Some(n), Some(r)),
+                _ => (charge_now, current),
+            };
+            let minutes_left = if charging {
+                read_num(&dir.join("time_to_full_now")).map(|s| (s / 60).min(u64::from(u32::MAX)) as u32)
+            } else if let Some(seconds) = read_num(&dir.join("time_to_empty_now")).filter(|s| *s > 0) {
+                Some((seconds / 60).min(u64::from(u32::MAX)) as u32)
+            } else if let (Some(n), Some(r)) = (stored, rate)
+                && r > 0
+            {
+                Some((n as f64 / r as f64 * 60.0).round().min(u64::from(u32::MAX) as f64) as u32)
+            } else {
+                None
+            };
+            battery = Some(BatterySnapshot { present: true, percent, charging, on_ac, saver: false, minutes_left });
+        }
+        match battery {
+            Some(mut b) => {
+                b.on_ac = on_ac;
+                b
+            }
+            None => BatterySnapshot::default(),
+        }
+    }
+
+    pub fn read() -> BatterySnapshot {
+        read_battery_in(Path::new("/sys/class/power_supply"))
+    }
+
+    pub fn subscribe(callback: impl Fn(BatterySnapshot) + Send + Sync + 'static) -> Subscription {
+        Subscription::poll(Duration::from_secs(30), read, move |b| callback(*b))
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn scratch(name: &str) -> std::path::PathBuf {
+            let dir = std::env::temp_dir().join(format!("rf-sysstatus-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            dir
+        }
+
+        fn write(path: &std::path::Path, text: &str) {
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).unwrap();
+            }
+            std::fs::write(path, text).unwrap();
+        }
+
+        #[test]
+        fn a_battery_is_read_from_sysfs() {
+            let root = scratch("battery-charging");
+            write(&root.join("BAT0/type"), "Battery\n");
+            write(&root.join("BAT0/capacity"), "80\n");
+            write(&root.join("BAT0/status"), "Charging\n");
+            write(&root.join("AC/type"), "Mains\n");
+            write(&root.join("AC/online"), "1\n");
+            assert_eq!(
+                read_battery_in(&root),
+                BatterySnapshot { present: true, percent: Some(80), charging: true, on_ac: true, saver: false, minutes_left: None }
+            );
+            let _ = std::fs::remove_dir_all(&root);
+        }
+
+        #[test]
+        fn a_discharging_battery_gets_its_time_and_energy_or_charge_ratio() {
+            let root = scratch("battery-energy");
+            write(&root.join("BAT0/type"), "Battery\n");
+            write(&root.join("BAT0/energy_now"), "40000000\n");
+            write(&root.join("BAT0/energy_full"), "100000000\n");
+            write(&root.join("BAT0/power_now"), "10000000\n");
+            write(&root.join("BAT0/status"), "Discharging\n");
+            write(&root.join("AC/type"), "Mains\n");
+            write(&root.join("AC/online"), "0\n");
+            assert_eq!(
+                read_battery_in(&root),
+                BatterySnapshot { present: true, percent: Some(40), charging: false, on_ac: false, saver: false, minutes_left: Some(240) }
+            );
+            let _ = std::fs::remove_dir_all(&root);
+
+            let root = scratch("battery-charge");
+            write(&root.join("BAT0/type"), "Battery\n");
+            write(&root.join("BAT0/charge_now"), "2000000\n");
+            write(&root.join("BAT0/charge_full"), "5000000\n");
+            write(&root.join("BAT0/current_now"), "500000\n");
+            write(&root.join("BAT0/status"), "Discharging\n");
+            assert_eq!(read_battery_in(&root).minutes_left, Some(240));
+            assert_eq!(read_battery_in(&root).percent, Some(40));
+            let _ = std::fs::remove_dir_all(&root);
+        }
+
+        #[test]
+        fn bad_or_missing_battery_data_is_not_panicking_or_invented() {
+            let root = scratch("battery-empty");
+            assert_eq!(read_battery_in(&root), BatterySnapshot::default());
+            write(&root.join("BAT0/type"), "Battery\n");
+            write(&root.join("BAT0/capacity"), "not a number\n");
+            let b = read_battery_in(&root);
+            assert!(b.present);
+            assert_eq!(b.percent, None);
+            assert_eq!(b.minutes_left, None);
+            let _ = std::fs::remove_dir_all(&root);
+        }
     }
 }
 
