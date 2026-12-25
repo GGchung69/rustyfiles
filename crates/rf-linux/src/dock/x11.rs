@@ -58,7 +58,7 @@ pub fn get_property_u32s(win: u32, property: u32) -> anyhow::Result<Option<Vec<u
     if bytes.len() % 4 != 0 {
         return Ok(None);
     }
-    Ok(Some(bytes.chunks_exact(4).map(|c| u32::from_ne_bytes([c[0], c[1], c[2], c[3]])).collect()))
+    Ok(Some(bytes.as_chunks::<4>().0.iter().map(|c| u32::from_ne_bytes(*c)).collect()))
 }
 
 /// A text property (UTF8_STRING or STRING) decoded as UTF-8 lossily and cut at its first NUL.

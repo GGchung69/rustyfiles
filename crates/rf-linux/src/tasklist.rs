@@ -56,7 +56,9 @@ pub(crate) struct CachedWindow {
     pub pid: u32,
     pub title: String,
     pub minimized: bool,
+    #[allow(dead_code)]
     pub app_id: Option<String>,
+    #[allow(dead_code)]
     pub exe: Option<PathBuf>,
     pub wm_class: Option<(String, String)>,
 }

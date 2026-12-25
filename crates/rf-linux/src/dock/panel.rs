@@ -151,10 +151,30 @@ pub fn frame(elapsed_ms: u32, opening: bool, animate: bool) -> Frame {
     }
 }
 
-// Safe Linux stand-ins for the pointer/window calls; the window layer replaces them in Task 2/6.
-pub fn any_button_down() -> bool { false }
-pub fn cursor() -> Option<(i32, i32)> { None }
-pub fn exists(_hwnd: isize) -> bool { false }
+// The pointer and window calls the panels use, through the dock's shared X11 connection.
+/// Whether a mouse button (1 to 5) is held now, as X11's pointer mask says. Use this while a panel or menu is open.
+pub fn any_button_down() -> bool {
+    let Ok(conn) = super::x11::conn() else { return false };
+    let Ok(root) = super::x11::root_window() else { return false };
+    let Some(reply) = x11rb::protocol::xproto::query_pointer(conn, root).ok().and_then(|c| c.reply().ok()) else { return false };
+    reply.mask.bits() & 0x1F00 != 0
+}
+
+/// The pointer on screen in device pixels, from X11; none on Wayland or when X11 cannot be read.
+pub fn cursor() -> Option<(i32, i32)> {
+    let conn = super::x11::conn().ok()?;
+    let root = super::x11::root_window().ok()?;
+    let reply = x11rb::protocol::xproto::query_pointer(conn, root).ok()?.reply().ok()?;
+    Some((i32::from(reply.root_x), i32::from(reply.root_y)))
+}
+
+/// Whether `hwnd` is an X11 window that still exists. Wayland window handles are 0 here.
+pub fn exists(hwnd: isize) -> bool {
+    use x11rb::protocol::xproto::ConnectionExt as _;
+    let Some(win) = x11_window(hwnd) else { return false };
+    let Ok(conn) = super::x11::conn() else { return false };
+    conn.get_window_attributes(win).ok().and_then(|c| c.reply().ok()).is_some()
+}
 pub fn menu_like_styles(style: u32, ex_style: u32) -> bool {
     const WS_POPUP: u32 = 0x8000_0000;
     const WS_CAPTION: u32 = 0x00C0_0000;
@@ -194,11 +214,77 @@ pub fn insets_from(_window: Rect, _client_origin: (i32, i32), _client_size: (i32
 pub fn outer_for_client(client: Rect, _insets: [i32; 4]) -> Rect { client }
 pub fn frame_insets(_hwnd: isize) -> [i32; 4] { [0; 4] }
 pub fn client_origin_in_window(_hwnd: isize) -> (i32, i32) { (0, 0) }
-pub fn show_at(_hwnd: isize, _r: Rect) -> bool { false }
-pub fn reposition(_hwnd: isize, _r: Rect) -> bool { false }
+fn x11_window(hwnd: isize) -> Option<u32> {
+    (hwnd > 0 && hwnd <= u32::MAX as isize).then_some(hwnd as u32)
+}
+
+/// Moves and sizes an X11 panel window, optionally mapping it and raising it above the islands; flushes without waiting.
+fn place_x11(hwnd: isize, r: Rect, map: bool, raise: bool) -> bool {
+    let Some(win) = x11_window(hwnd) else { return false };
+    let result = (|| -> anyhow::Result<()> {
+        use x11rb::connection::Connection;
+        use x11rb::protocol::xproto::{ConfigureWindowAux, ConnectionExt as _, StackMode};
+        let conn = super::x11::conn()?;
+        let aux = ConfigureWindowAux {
+            x: Some(r.left),
+            y: Some(r.top),
+            width: Some(r.width().max(1) as u32),
+            height: Some(r.height().max(1) as u32),
+            stack_mode: raise.then_some(StackMode::ABOVE),
+            ..Default::default()
+        };
+        conn.configure_window(win, &aux)?;
+        if map {
+            conn.map_window(win)?;
+        }
+        conn.flush()?;
+        Ok(())
+    })();
+    match result {
+        Ok(()) => true,
+        Err(e) => {
+            log::debug!("dock: cannot place panel X11 window {hwnd:#x}: {e:#}");
+            false
+        }
+    }
+}
+
+/// Shows an X11 panel window at `r` above the dock. On Wayland the surface has no X11 window here (false).
+pub fn show_at(hwnd: isize, r: Rect) -> bool {
+    super::island::remember(hwnd, r);
+    place_x11(hwnd, r, true, true)
+}
+
+/// Moves and sizes an existing panel without revealing or raising it.
+pub fn reposition(hwnd: isize, r: Rect) -> bool {
+    super::island::remember(hwnd, r);
+    place_x11(hwnd, r, false, false)
+}
+
 pub fn prepare_panel_window(_hwnd: isize) {}
-pub fn give_back(_hwnd: isize) {}
-pub fn hide(_hwnd: isize) {}
+
+/// Gives the foreground back to the window that had it before the panel opened.
+pub fn give_back(hwnd: isize) {
+    if exists(hwnd) {
+        crate::tasklist::activate_window(hwnd);
+    }
+}
+
+/// Hides an X11 panel window. On Wayland the surface has no X11 window here (no-op).
+pub fn hide(hwnd: isize) {
+    let Some(win) = x11_window(hwnd) else { return };
+    let result = (|| -> anyhow::Result<()> {
+        use x11rb::connection::Connection;
+        use x11rb::protocol::xproto::ConnectionExt as _;
+        let conn = super::x11::conn()?;
+        conn.unmap_window(win)?;
+        conn.flush()?;
+        Ok(())
+    })();
+    if let Err(e) = result {
+        log::debug!("dock: cannot hide panel X11 window {hwnd:#x}: {e:#}");
+    }
+}
 pub const MENU_FRONT_GRACE_MS: u64 = 700;
 pub fn menu_orphaned(outside: bool, front_is_ours: bool, open_ms: u64) -> bool {
     !front_is_ours && (outside || open_ms >= MENU_FRONT_GRACE_MS)

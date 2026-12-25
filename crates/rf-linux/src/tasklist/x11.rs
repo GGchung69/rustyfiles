@@ -96,10 +96,10 @@ fn top_level_of(conn: &x11rb::rust_connection::RustConnection, root: u32, focus:
 }
 
 fn active_window(conn: &x11rb::rust_connection::RustConnection, root: u32, active_atom: u32, tasks: &[u32]) -> isize {
-    if let Ok(Some(values)) = crate::dock::x11::get_property_u32s(root, active_atom) {
-        if let Some(&w) = values.first() {
-            return w as isize;
-        }
+    if let Ok(Some(values)) = crate::dock::x11::get_property_u32s(root, active_atom)
+        && let Some(&w) = values.first()
+    {
+        return w as isize;
     }
     let focus = x11rb::protocol::xproto::get_input_focus(conn)
         .ok()

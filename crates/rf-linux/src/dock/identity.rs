@@ -57,7 +57,8 @@ pub fn match_desktop<'a>(details: &'a [AppDetails], info: &WindowIdentity<'_>) -
     details.iter().find(|d| exec_basename(&d.exec).is_some_and(|n| n.eq_ignore_ascii_case(exe_name)))
 }
 
-static DETAILS: OnceLock<Mutex<Option<(Instant, Vec<AppDetails>)>>> = OnceLock::new();
+type DetailsCache = Mutex<Option<(Instant, Vec<AppDetails>)>>;
+static DETAILS: OnceLock<DetailsCache> = OnceLock::new();
 
 /// The installed desktop entries, held for a minute so one refresh of the task list does not read every `.desktop` file.
 fn cached_details() -> Vec<AppDetails> {
