@@ -122,5 +122,65 @@ pub fn gather(links: &[(i64, PathBuf)], batch: usize, want: usize, mut resolve_b
 }
 
 pub fn recent_candidates() -> Vec<Candidate> {
-    Vec::new()
+    candidates_from_items(crate::recent::items(SCAN))
+}
+
+fn candidates_from_items(items: Vec<(PathBuf, i64)>) -> Vec<Candidate> {
+    items
+        .into_iter()
+        .filter_map(|(path, at_ms)| {
+            if at_ms <= 0 {
+                return None;
+            }
+            let name = path.file_name()?.to_string_lossy().into_owned();
+            if name.trim().is_empty() {
+                return None;
+            }
+            Some(Candidate { name, source: Source::File(path), at_ms })
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recent_items_become_recommended_file_candidates() {
+        let items = vec![
+            (PathBuf::from("/home/u/Report.pdf"), 200),
+            (PathBuf::from("/"), 300),
+            (PathBuf::from("/home/u/zero.txt"), 0),
+        ];
+        assert_eq!(
+            candidates_from_items(items),
+            vec![Candidate {
+                name: "Report.pdf".into(),
+                source: Source::File(PathBuf::from("/home/u/Report.pdf")),
+                at_ms: 200,
+            }]
+        );
+    }
+
+    #[test]
+    fn recent_candidates_from_an_xbel_file_are_ready_for_choose() {
+        let d = std::env::temp_dir().join(format!("rf-startrecent-xbel-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let file = d.join("recently-used.xbel");
+        std::fs::write(
+            &file,
+            r#"<?xml version="1.0"?><xbel version="1.0">
+  <bookmark href="file:///tmp/report.pdf" modified="2025-01-02T00:00:00Z"/>
+  <bookmark href="sftp://host/x.txt" modified="2025-01-03T00:00:00Z"/>
+</xbel>"#,
+        )
+        .unwrap();
+        let got = candidates_from_items(crate::recent::items_at(&file, SCAN));
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].name, "report.pdf");
+        assert_eq!(got[0].source, Source::File(PathBuf::from("/tmp/report.pdf")));
+        assert!(crate::recent::items_at(&d.join("missing.xbel"), SCAN).is_empty());
+        let _ = std::fs::remove_dir_all(&d);
+    }
 }
