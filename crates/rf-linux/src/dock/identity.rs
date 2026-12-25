@@ -2,7 +2,7 @@
 
 use std::path::Path;
 
-use crate::stubs::tasklist::Task;
+use crate::tasklist::Task;
 
 pub(super) fn store_id(_exe: &Path) -> Option<String> {
     None

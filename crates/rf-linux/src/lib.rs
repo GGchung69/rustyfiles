@@ -24,6 +24,7 @@ pub mod sftp;
 #[path = "../../rf-win/src/tr.rs"]
 pub mod tr;
 pub mod sysstatus;
+pub mod tasklist;
 pub mod toasts;
 pub mod weather;
 pub mod weather_location;

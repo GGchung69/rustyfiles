@@ -1,0 +1,267 @@
+//! The open windows the dock shows on Linux (X11 EWMH now, Wayland wlr-foreign-toplevel in Task 5), and their change watch.
+//! The public shape is the same as `rf-win::tasklist`.
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::{Mutex, OnceLock};
+use std::time::Duration;
+
+use crossbeam_channel::{RecvTimeoutError, Sender};
+
+mod x11;
+
+/// One taskbar button's window, as the dock sees it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Task {
+    pub hwnd: isize,
+    pub title: String,
+    pub pid: u32,
+    pub exe: Option<PathBuf>,
+    pub app_id: Option<String>,
+    pub minimized: bool,
+    pub relaunch: Option<Relaunch>,
+}
+
+/// What a window asks the taskbar to start for it instead of its own program.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Relaunch {
+    pub program: PathBuf,
+    pub args: String,
+    pub name: Option<String>,
+    pub icon: Option<(PathBuf, i32)>,
+}
+
+impl Task {
+    pub fn group(&self) -> String {
+        match (&self.app_id, &self.exe) {
+            (Some(id), _) => id.to_lowercase(),
+            (None, Some(exe)) => exe.to_string_lossy().to_lowercase(),
+            (None, None) => format!("pid:{}", self.pid),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Changes {
+    pub list: bool,
+    pub titles: bool,
+    pub active: bool,
+}
+
+/// A window as the last snapshot saw it: what the menus and previews read without asking X11 on the UI thread.
+#[derive(Clone, Debug)]
+pub(crate) struct CachedWindow {
+    pub pid: u32,
+    pub title: String,
+    pub minimized: bool,
+    pub app_id: Option<String>,
+    pub exe: Option<PathBuf>,
+    pub wm_class: Option<(String, String)>,
+}
+
+/// The window the dock last saw in front (0 when none).
+static FOREGROUND: AtomicIsize = AtomicIsize::new(0);
+static CACHE: OnceLock<Mutex<HashMap<isize, CachedWindow>>> = OnceLock::new();
+
+fn cache() -> &'static Mutex<HashMap<isize, CachedWindow>> {
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn publish(tasks: &[Task], classes: &HashMap<isize, (String, String)>, foreground: isize) {
+    let mut map = HashMap::with_capacity(tasks.len());
+    for t in tasks {
+        map.insert(
+            t.hwnd,
+            CachedWindow {
+                pid: t.pid,
+                title: t.title.clone(),
+                minimized: t.minimized,
+                app_id: t.app_id.clone(),
+                exe: t.exe.clone(),
+                wm_class: classes.get(&t.hwnd).cloned(),
+            },
+        );
+    }
+    *cache().lock().unwrap_or_else(|p| p.into_inner()) = map;
+    FOREGROUND.store(foreground, Ordering::Relaxed);
+}
+
+/// The cached state of a window the task list last showed.
+pub(crate) fn cached_window(hwnd: isize) -> Option<CachedWindow> {
+    cache().lock().unwrap_or_else(|p| p.into_inner()).get(&hwnd).cloned()
+}
+
+/// The `WM_CLASS` (instance, class) of a task window, when the last snapshot saw one.
+pub(crate) fn window_class(hwnd: isize) -> Option<(String, String)> {
+    cached_window(hwnd).and_then(|w| w.wm_class)
+}
+
+/// The window in front (opaque id, 0 when none), from the last snapshot.
+pub(crate) fn foreground_window() -> isize {
+    FOREGROUND.load(Ordering::Relaxed)
+}
+
+/// Whether two snapshots differ, and in which of the three ways the UI reacts to.
+fn changes_between(prev: &[Task], next: &[Task], prev_foreground: isize, next_foreground: isize) -> Changes {
+    let same_ids = prev.len() == next.len()
+        && prev.iter().zip(next).all(|(a, b)| a.hwnd == b.hwnd && a.pid == b.pid && a.exe == b.exe && a.app_id == b.app_id);
+    let titles = prev.iter().zip(next).any(|(a, b)| a.title != b.title);
+    let minimized = prev.iter().zip(next).any(|(a, b)| a.minimized != b.minimized);
+    Changes { list: !same_ids, titles, active: minimized || prev_foreground != next_foreground }
+}
+
+pub struct TaskWatch {
+    stop: Option<Sender<()>>,
+    join: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for TaskWatch {
+    fn drop(&mut self) {
+        if let Some(tx) = self.stop.take() {
+            let _ = tx.send(());
+        }
+        if let Some(join) = self.join.take()
+            && join.thread().id() != std::thread::current().id()
+        {
+            let _ = join.join();
+        }
+    }
+}
+
+pub fn tasks() -> Vec<Task> {
+    tasks_on(false)
+}
+
+pub fn tasks_on(all_desktops: bool) -> Vec<Task> {
+    let snap = x11::snapshot(all_desktops);
+    publish(&snap.tasks, &snap.classes, snap.foreground);
+    snap.tasks
+}
+
+pub fn grouped(tasks: Vec<Task>) -> Vec<(String, Vec<Task>)> {
+    let mut out: Vec<(String, Vec<Task>)> = Vec::new();
+    for t in tasks {
+        let key = t.group();
+        match out.iter_mut().find(|(k, _)| *k == key) {
+            Some((_, v)) => v.push(t),
+            None => out.push((key, vec![t])),
+        }
+    }
+    out
+}
+
+/// The executable of a process (`/proc/<pid>/exe`), with the kernel's `" (deleted)"` suffix removed.
+pub fn process_exe_path(pid: u32) -> Option<PathBuf> {
+    if pid == 0 {
+        return None;
+    }
+    let path = std::fs::read_link(format!("/proc/{pid}/exe")).ok()?;
+    let text = path.to_string_lossy();
+    if let Some(stripped) = text.strip_suffix(" (deleted)") {
+        return Some(PathBuf::from(stripped));
+    }
+    Some(path)
+}
+
+pub fn icon_resource(_text: &str) -> Option<(PathBuf, i32)> {
+    None
+}
+
+pub fn style_is_task(has_owner: bool, ex_style: u32) -> bool {
+    const WS_EX_TOOLWINDOW: u32 = 0x0000_0080;
+    const WS_EX_APPWINDOW: u32 = 0x0004_0000;
+    const WS_EX_NOACTIVATE: u32 = 0x0800_0000;
+    let tool = ex_style & WS_EX_TOOLWINDOW != 0;
+    let no_activate = ex_style & WS_EX_NOACTIVATE != 0;
+    if tool && no_activate {
+        return false;
+    }
+    if ex_style & WS_EX_APPWINDOW != 0 {
+        return true;
+    }
+    !has_owner && !tool && !no_activate
+}
+
+pub fn relaunch_of(_command: &str, _name: Option<String>) -> Option<Relaunch> {
+    None
+}
+
+/// Watches the task list on a background thread and calls `on_change` when the window set, titles or active state change.
+pub fn watch(on_change: impl Fn(Changes) + Send + 'static) -> anyhow::Result<TaskWatch> {
+    let (tx, rx) = crossbeam_channel::bounded::<()>(1);
+    let thread = std::thread::Builder::new().name("rf-linux-taskwatch".into()).spawn(move || {
+        let mut prev: Vec<Task> = Vec::new();
+        let mut prev_foreground = 0isize;
+        loop {
+            match rx.recv_timeout(Duration::from_millis(200)) {
+                Ok(()) | Err(RecvTimeoutError::Disconnected) => break,
+                Err(RecvTimeoutError::Timeout) => {}
+            }
+            // (all desktops, so another workspace's change wakes the docks too; the setting filters the listing itself)
+            let snap = x11::snapshot(true);
+            publish(&snap.tasks, &snap.classes, snap.foreground);
+            let changes = changes_between(&prev, &snap.tasks, prev_foreground, snap.foreground);
+            prev = snap.tasks;
+            prev_foreground = snap.foreground;
+            if changes.list || changes.titles || changes.active {
+                on_change(changes);
+            }
+        }
+    })?;
+    Ok(TaskWatch { stop: Some(tx), join: Some(thread) })
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    fn task(hwnd: isize, title: &str, app: Option<&str>, exe: Option<&str>, minimized: bool) -> Task {
+        Task {
+            hwnd,
+            title: title.into(),
+            pid: 10,
+            exe: exe.map(PathBuf::from),
+            app_id: app.map(str::to_string),
+            minimized,
+            relaunch: None,
+        }
+    }
+
+    #[test]
+    fn changes_tell_the_list_titles_and_active_state_apart() {
+        let base = vec![task(1, "A", Some("a.desktop"), Some("/usr/bin/a"), false)];
+        assert_eq!(changes_between(&base, &base, 1, 1), Changes::default());
+        let title = vec![task(1, "B", Some("a.desktop"), Some("/usr/bin/a"), false)];
+        assert_eq!(changes_between(&base, &title, 1, 1), Changes { list: false, titles: true, active: false });
+        let minimized = vec![task(1, "A", Some("a.desktop"), Some("/usr/bin/a"), true)];
+        assert_eq!(changes_between(&base, &minimized, 1, 1), Changes { list: false, titles: false, active: true });
+        assert_eq!(changes_between(&base, &base, 1, 2), Changes { list: false, titles: false, active: true });
+        let added = vec![base[0].clone(), task(2, "C", None, None, false)];
+        assert_eq!(changes_between(&base, &added, 1, 1), Changes { list: true, titles: false, active: false });
+        let other_app = vec![task(1, "A", Some("b.desktop"), Some("/usr/bin/a"), false)];
+        assert_eq!(changes_between(&base, &other_app, 1, 1), Changes { list: true, titles: false, active: false });
+    }
+
+    #[test]
+    fn a_process_executable_comes_from_proc_and_a_missing_one_is_none() {
+        assert_eq!(process_exe_path(0), None);
+        assert_eq!(process_exe_path(u32::MAX), None);
+        let me = process_exe_path(std::process::id()).expect("the test's own executable");
+        assert!(me.is_absolute() || Path::new(&me).exists(), "{me:?}");
+    }
+
+    #[test]
+    fn groups_use_the_app_id_then_the_executable_then_the_pid() {
+        let g = grouped(vec![
+            task(1, "A", Some("Firefox.Desktop"), Some("/usr/bin/firefox"), false),
+            task(2, "B", None, Some("/usr/bin/firefox"), false),
+            task(3, "C", None, None, false),
+        ]);
+        assert_eq!(g[0].0, "firefox.desktop");
+        assert_eq!(g[1].0, "/usr/bin/firefox");
+        assert_eq!(g[2].0, "pid:10");
+    }
+}
