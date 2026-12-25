@@ -271,9 +271,16 @@ impl RightIsland {
     }
 
     #[cfg(target_os = "linux")]
-    fn status_buttons(&self, _cx: &App) -> Vec<Status> {
-        // Stage 1 has no sound, network or security source on Linux: showing the default symbols would claim states nobody read.
-        Vec::new()
+    fn status_buttons(&self, cx: &App) -> Vec<Status> {
+        if !self.mon.is_home() {
+            return Vec::new();
+        }
+        let removable = !super::eject_view::drives(cx).is_empty();
+        let battery = super::sysstate::has_battery(cx);
+        match cx.try_global::<crate::settings::Settings>() {
+            Some(s) => linux_status_buttons(&s.dock_status_order, &s.dock_status_hidden, removable, battery),
+            None => linux_status_buttons(&[], &[], removable, battery),
+        }
     }
 
     /// The island's own buttons to draw now, in the user's order and without the ones the user hid (the settings `dock_status_order`
@@ -1487,6 +1494,32 @@ fn classify_home_hit(hit: usize, visible_tray: usize, has_chevron: bool, buttons
         Some(i) if i == buttons.len() + 1 => Some(Spot::Bell),
         // (the "Show desktop" strip)
         Some(_) => for_menu.then_some(Spot::Glass),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn linux_status_buttons(order: &[String], hidden: &[String], removable: bool, battery: bool) -> Vec<Status> {
+    // Windows Security and the input language have no source on Linux; safe removal stays while a removable drive is present.
+    status_order::drawn(order, hidden, removable, false, false, battery)
+        .into_iter()
+        .filter(|s| !matches!(s, Status::Security | Status::Language | Status::ImeMode))
+        .collect()
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod linux_status_tests {
+    use super::linux_status_buttons;
+    use rf_win::dock::status_order::Status;
+
+    #[test]
+    fn linux_status_buttons_show_network_volume_battery_and_eject_only_when_present() {
+        assert_eq!(linux_status_buttons(&[], &[], true, true), [Status::Eject, Status::Network, Status::Volume, Status::Battery]);
+        assert_eq!(linux_status_buttons(&[], &[], false, false), [Status::Network, Status::Volume]);
+        let hidden = ["volume".to_string()];
+        assert!(!linux_status_buttons(&[], &hidden, false, true).contains(&Status::Volume));
+        for s in linux_status_buttons(&[], &[], true, true) {
+            assert!(!matches!(s, Status::Security | Status::Language | Status::ImeMode));
+        }
     }
 }
 
