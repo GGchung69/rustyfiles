@@ -47,6 +47,7 @@ struct Run<'a> {
     done_bytes: u64,
     total_bytes: u64,
     last_report: Option<std::time::Instant>,
+    buf: Vec<u8>,
     errors: Vec<String>,
 }
 
@@ -59,10 +60,13 @@ impl Run<'_> {
         self.tracker.cancel.load(Ordering::Relaxed)
     }
     fn step(&mut self, name: &Path) {
-        self.done_items = (self.done_items + 1).min(self.total_items.max(1));
-        self.last_report = Some(std::time::Instant::now());
-        let label = name.file_name().map(|n| n.to_string_lossy().into_owned());
-        (self.tracker.on_progress)(self.total_items.max(1), self.done_items, label);
+        let total = self.total_items.max(1);
+        self.done_items = (self.done_items + 1).min(total);
+        if self.done_items >= total || self.last_report.is_none_or(|t| t.elapsed() >= Duration::from_millis(50)) {
+            self.last_report = Some(std::time::Instant::now());
+            let label = name.file_name().map(|n| n.to_string_lossy().into_owned());
+            (self.tracker.on_progress)(total, self.done_items, label);
+        }
     }
     fn add_bytes(&mut self, n: u64) {
         self.done_bytes += n;
@@ -159,39 +163,58 @@ fn copy_file(src: &Path, dst: &Path, run: &mut Run) -> std::io::Result<bool> {
     let mut from = std::fs::File::open(src)?;
     let tmp = dst.with_file_name(format!(".{}.rf-part", dst.file_name().unwrap_or_default().to_string_lossy()));
     let mut to = std::fs::OpenOptions::new().write(true).create(true).truncate(true).open(&tmp)?;
-    let mut buf = vec![0u8; 1 << 20];
+    let mut buf = std::mem::take(&mut run.buf);
+    if buf.is_empty() {
+        buf.resize(1 << 20, 0);
+    }
     let limit = run.tracker.limit.load(Ordering::Relaxed);
     let started = std::time::Instant::now();
-    let mut copied: u64 = 0;
-    loop {
-        if run.cancelled() {
-            drop(to);
-            let _ = std::fs::remove_file(&tmp);
-            return Ok(false);
-        }
-        let n = from.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        to.write_all(&buf[..n])?;
-        copied += n as u64;
-        run.add_chunk(n as u64, src);
-        // the speed limit from Settings (bytes per second, 0 = none)
-        if limit > 0 {
-            let should = Duration::from_secs_f64(copied as f64 / limit as f64);
-            if let Some(wait) = should.checked_sub(started.elapsed()) {
-                std::thread::sleep(wait);
+    let res = (|| -> std::io::Result<bool> {
+        let mut copied: u64 = 0;
+        loop {
+            if run.cancelled() {
+                return Ok(false);
+            }
+            let n = from.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            to.write_all(&buf[..n])?;
+            copied += n as u64;
+            run.add_chunk(n as u64, src);
+            // the speed limit from Settings (bytes per second, 0 = none)
+            if limit > 0 {
+                let should = Duration::from_secs_f64(copied as f64 / limit as f64);
+                if let Some(wait) = should.checked_sub(started.elapsed()) {
+                    std::thread::sleep(wait);
+                }
             }
         }
-    }
-    to.set_permissions(std::fs::Permissions::from_mode(md.mode() & 0o7777))?;
-    if let (Ok(a), Ok(m)) = (md.accessed(), md.modified()) {
-        let _ = to.set_times(std::fs::FileTimes::new().set_accessed(a).set_modified(m));
-    }
-    to.sync_all().ok();
+        to.set_permissions(std::fs::Permissions::from_mode(md.mode() & 0o7777))?;
+        if let (Ok(a), Ok(m)) = (md.accessed(), md.modified()) {
+            let _ = to.set_times(std::fs::FileTimes::new().set_accessed(a).set_modified(m));
+        }
+        Ok(true)
+    })();
+    run.buf = buf;
     drop(to);
-    std::fs::rename(&tmp, dst)?;
-    Ok(true)
+    match res {
+        Ok(true) => {
+            if let Err(e) = std::fs::rename(&tmp, dst) {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(e);
+            }
+            Ok(true)
+        }
+        Ok(false) => {
+            let _ = std::fs::remove_file(&tmp);
+            Ok(false)
+        }
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp);
+            Err(e)
+        }
+    }
 }
 
 /// Copies `src` (file or folder) to `dst`, merging into a folder that is there. `Ok(false)`: cancelled.
@@ -391,7 +414,7 @@ pub fn transfer(kind: Transfer, sources: &[PathBuf], dest_dir: &Path, tracker: &
     for (src, _) in &plan {
         measure(src, &mut totals);
     }
-    let mut run = Run { tracker, done_items: 0, total_items: totals.items, done_bytes: 0, total_bytes: totals.bytes, last_report: None, errors: Vec::new() };
+    let mut run = Run { tracker, done_items: 0, total_items: totals.items, done_bytes: 0, total_bytes: totals.bytes, last_report: None, buf: Vec::new(), errors: Vec::new() };
     tracker.bytes.set(0, totals.bytes);
     (tracker.on_progress)(totals.items.max(1), 0, None);
 
@@ -495,7 +518,7 @@ pub fn delete_permanent(paths: &[PathBuf], tracker: &Tracker) -> anyhow::Result<
     for p in paths {
         measure(p, &mut totals);
     }
-    let mut run = Run { tracker, done_items: 0, total_items: totals.items, done_bytes: 0, total_bytes: totals.bytes, last_report: None, errors: Vec::new() };
+    let mut run = Run { tracker, done_items: 0, total_items: totals.items, done_bytes: 0, total_bytes: totals.bytes, last_report: None, buf: Vec::new(), errors: Vec::new() };
     for p in paths {
         if !delete_tree(p, &mut run) {
             return Ok(false);
@@ -514,7 +537,7 @@ fn trash_into(trash: &rf_core::freedesktop_trash::Trash, paths: &[PathBuf], trac
     for p in paths {
         measure(p, &mut totals);
     }
-    let mut run = Run { tracker, done_items: 0, total_items: totals.items, done_bytes: 0, total_bytes: totals.bytes, last_report: None, errors: Vec::new() };
+    let mut run = Run { tracker, done_items: 0, total_items: totals.items, done_bytes: 0, total_bytes: totals.bytes, last_report: None, buf: Vec::new(), errors: Vec::new() };
     tracker.bytes.set(0, totals.bytes);
     (tracker.on_progress)(totals.items.max(1), 0, None);
     for p in paths {
@@ -953,6 +976,71 @@ mod tests {
             "expected a mid-file progress report with partial bytes: {chunk_reports:?}"
         );
         assert_eq!(chunk_reports.last().map(|(total, done, _, b)| (*total, *done, *b)), Some((1, 1, (size, size))));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn small_file_batch_copies_and_cleans_up_on_cancel() {
+        let d = scratch("small-batch-and-stage");
+        let src_dir = d.join("src");
+        let out = d.join("out");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        std::fs::create_dir_all(&out).unwrap();
+
+        let count = 64usize;
+        let mut sources = Vec::with_capacity(count);
+        let mut total_bytes = 0u64;
+        for i in 0..count {
+            let p = src_dir.join(format!("file-{i:02}.bin"));
+            let data = vec![i as u8; i + 1];
+            total_bytes += data.len() as u64;
+            std::fs::write(&p, data).unwrap();
+            sources.push(p);
+        }
+        let reports = Arc::new(std::sync::Mutex::new(Vec::<(u32, u32)>::new()));
+        let seen = reports.clone();
+        let bytes = Arc::new(crate::fileops::ByteProgress::default());
+        let mut t = Tracker::new(
+            Box::new(move |total, done, _| {
+                seen.lock().unwrap().push((total, done));
+            }),
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        );
+        t.bytes = bytes.clone();
+        assert!(transfer(Transfer::Copy, &sources, &out, &t).unwrap());
+        let reports = reports.lock().unwrap();
+        assert_eq!(reports.first().copied(), Some((count as u32, 0)));
+        assert_eq!(reports.last().copied(), Some((count as u32, count as u32)));
+        drop(reports);
+        assert_eq!(bytes.get(), (total_bytes, total_bytes));
+        for i in 0..count {
+            assert_eq!(std::fs::read(out.join(format!("file-{i:02}.bin"))).unwrap(), vec![i as u8; i + 1]);
+        }
+        let has_part = |dir: &Path| {
+            std::fs::read_dir(dir).unwrap().flatten().any(|e| e.file_name().to_string_lossy().ends_with(".rf-part"))
+        };
+        assert!(!has_part(&out), "no .rf-part files should remain after copy");
+
+        // Cancelling a replace leaves the original file intact and cleans up `.rf-part`.
+        let big = d.join("existing.bin");
+        let target = out.join("existing.bin");
+        std::fs::write(&big, vec![0xCC; 2 << 20]).unwrap();
+        std::fs::write(&target, b"original").unwrap();
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let cancel_on_chunk = cancel.clone();
+        let mut t_replace = Tracker::new(
+            Box::new(move |_, _, name| {
+                if name.as_deref() == Some("existing.bin") {
+                    cancel_on_chunk.store(true, Ordering::Relaxed);
+                }
+            }),
+            cancel,
+        );
+        t_replace.ask = Some(Box::new(|_| Some(vec![Resolve::Replace])));
+        assert!(!transfer(Transfer::Copy, std::slice::from_ref(&big), &out, &t_replace).unwrap());
+        assert_eq!(std::fs::read(&target).unwrap(), b"original");
+        assert!(!has_part(&out), "cancelled replace must remove .rf-part");
+
         let _ = std::fs::remove_dir_all(&d);
     }
 }
