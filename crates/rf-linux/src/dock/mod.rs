@@ -38,6 +38,7 @@ pub mod toastpos;
 pub mod triggers;
 pub mod winmove;
 pub mod winops;
+pub mod x11;
 pub mod zoomwatch;
 
 #[path = "../../../rf-win/src/dock/appmenu.rs"]

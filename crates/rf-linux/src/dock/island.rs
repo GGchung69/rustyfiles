@@ -3,7 +3,7 @@
 //! On Wayland the surface is a layer-shell surface made by the app; its window handle is 0 here and the calls are safe no-ops.
 
 use std::collections::HashMap;
-use std::sync::{Mutex, OnceLock};
+use std::sync::Mutex;
 
 use anyhow::Context as _;
 use x11rb::connection::Connection;
@@ -80,33 +80,14 @@ fn x11_window(hwnd: isize) -> Option<u32> {
     (hwnd > 0 && hwnd <= u32::MAX as isize).then_some(hwnd as u32)
 }
 
-static X11: OnceLock<Mutex<Option<RustConnection>>> = OnceLock::new();
-
-/// Runs `f` on the shared X11 connection (opened lazily on first use). A failed request drops the connection so the next call
-/// reconnects instead of using a half-dead socket.
+/// Runs `f` on the dock's shared X11 connection (opened lazily on first use).
 fn with_x11<T>(f: impl FnOnce(&RustConnection) -> anyhow::Result<T>) -> anyhow::Result<T> {
-    if std::env::var_os("DISPLAY").is_none_or(|v| v.is_empty()) {
-        anyhow::bail!("no X11 display");
-    }
-    let cell = X11.get_or_init(|| Mutex::new(None));
-    let mut guard = cell.lock().unwrap_or_else(|p| p.into_inner());
-    if guard.is_none() {
-        let (conn, _) = x11rb::connect(None).context("cannot connect to the X11 display")?;
-        *guard = Some(conn);
-    }
-    let result = {
-        let conn = guard.as_ref().expect("just connected");
-        f(conn)
-    };
-    if result.is_err() {
-        *guard = None;
-    }
-    result
+    f(super::x11::conn()?)
 }
 
-fn atom(conn: &RustConnection, name: &[u8]) -> anyhow::Result<u32> {
-    let cookie = x11rb::protocol::xproto::intern_atom(conn, false, name).context("X11 intern_atom request")?;
-    Ok(cookie.reply().context("X11 intern_atom reply")?.atom)
+fn atom(_conn: &RustConnection, name: &[u8]) -> anyhow::Result<u32> {
+    let name = std::str::from_utf8(name).context("X11 atom name")?;
+    super::x11::atom(name)
 }
 
 /// Writes the dock's current reservation to the X11 strut properties of `win` (zeros when no band is wanted).
