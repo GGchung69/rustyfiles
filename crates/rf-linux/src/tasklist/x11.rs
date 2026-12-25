@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 
 use x11rb::connection::Connection;
-use x11rb::protocol::xproto::{AtomEnum, MapState};
+use x11rb::protocol::xproto::{AtomEnum, ClientMessageEvent, ConfigureWindowAux, ConnectionExt as _, EventMask, InputFocus, MapState, StackMode};
 
 use super::{process_exe_path, Task};
 
@@ -72,8 +72,13 @@ fn get_text(win: u32, property: u32) -> Option<String> {
     crate::dock::x11::get_property_text(win, property).ok().flatten().filter(|s| !s.is_empty())
 }
 
+/// Whether an input focus names a real window rather than `None`, `PointerRoot` or the root window itself.
+pub(super) fn focus_is_window(focus: u32, root: u32) -> bool {
+    focus != 0 && focus != 1 && focus != root
+}
+
 fn top_level_of(conn: &x11rb::rust_connection::RustConnection, root: u32, focus: u32, tasks: &[u32]) -> Option<u32> {
-    if focus == 0 || focus == 1 || focus == root {
+    if !focus_is_window(focus, root) {
         return None;
     }
     let mut at = focus;
@@ -105,7 +110,6 @@ fn active_window(conn: &x11rb::rust_connection::RustConnection, root: u32, activ
 }
 
 fn snapshot_inner(all_desktops: bool) -> anyhow::Result<Snap> {
-    use x11rb::protocol::xproto::ConnectionExt as _;
     let conn = crate::dock::x11::conn()?;
     let root = crate::dock::x11::root_window()?;
     let atom = crate::dock::x11::atom;
@@ -185,6 +189,100 @@ fn snapshot_inner(all_desktops: bool) -> anyhow::Result<Snap> {
     Ok(Snap { tasks, classes, foreground })
 }
 
+
+fn valid_xid(hwnd: isize) -> Option<u32> {
+    if hwnd <= 0 { return None }
+    u32::try_from(hwnd).ok().filter(|&id| id != 0)
+}
+
+fn window_alive(conn: &x11rb::rust_connection::RustConnection, win: u32) -> bool {
+    conn.get_window_attributes(win).ok().and_then(|c| c.reply().ok()).is_some()
+}
+
+/// Whether a window manager that speaks EWMH is managing this screen.
+fn ewmh_present(root: u32) -> bool {
+    let check = crate::dock::x11::atom("_NET_SUPPORTING_WM_CHECK").ok();
+    if let Some(atom) = check
+        && crate::dock::x11::get_property_u32s(root, atom).ok().flatten().is_some_and(|v| !v.is_empty())
+    {
+        return true;
+    }
+    let list = crate::dock::x11::atom("_NET_CLIENT_LIST").ok();
+    list.is_some_and(|atom| crate::dock::x11::get_property_bytes(root, atom, u32::from(AtomEnum::ANY)).ok().flatten().is_some())
+}
+
+/// Brings an X11 window to the front: asks an EWMH window manager, else maps, raises and focuses it directly.
+pub(super) fn activate_window(hwnd: isize) -> bool {
+    let Some(win) = valid_xid(hwnd) else { return false };
+    let Ok(conn) = crate::dock::x11::conn() else { return false };
+    let Ok(root) = crate::dock::x11::root_window() else { return false };
+    if !window_alive(conn, win) {
+        return false;
+    }
+    if ewmh_present(root) {
+        let Ok(kind) = crate::dock::x11::atom("_NET_ACTIVE_WINDOW") else { return false };
+        return crate::dock::x11::send_root_message(win, kind, [2, 0, 0, 0, 0]).is_ok();
+    }
+    let aux = ConfigureWindowAux::new().stack_mode(StackMode::ABOVE);
+    let ok = x11rb::protocol::xproto::map_window(conn, win).is_ok()
+        && x11rb::protocol::xproto::configure_window(conn, win, &aux).is_ok()
+        && x11rb::protocol::xproto::set_input_focus(conn, InputFocus::POINTER_ROOT, win, x11rb::CURRENT_TIME).is_ok();
+    if ok {
+        let _ = conn.flush();
+    }
+    ok
+}
+
+/// Minimises an X11 window: asks an EWMH window manager (`WM_CHANGE_STATE` IconicState), else unmaps it.
+pub(super) fn minimize_window(hwnd: isize) -> bool {
+    let Some(win) = valid_xid(hwnd) else { return false };
+    let Ok(conn) = crate::dock::x11::conn() else { return false };
+    let Ok(root) = crate::dock::x11::root_window() else { return false };
+    if !window_alive(conn, win) {
+        return false;
+    }
+    if ewmh_present(root) {
+        let Ok(kind) = crate::dock::x11::atom("WM_CHANGE_STATE") else { return false };
+        return crate::dock::x11::send_root_message(win, kind, [3, 0, 0, 0, 0]).is_ok();
+    }
+    let ok = x11rb::protocol::xproto::unmap_window(conn, win).is_ok();
+    if ok {
+        let _ = conn.flush();
+    }
+    ok
+}
+
+/// Asks an X11 window to close: an EWMH window manager gets `_NET_CLOSE_WINDOW`, else the window gets `WM_DELETE_WINDOW`
+/// when it says it handles it. Never kills the client behind its back, and only acts on a window the task list saw.
+pub(super) fn close_window(hwnd: isize) -> bool {
+    let Some(win) = valid_xid(hwnd) else { return false };
+    if super::cached_window(hwnd).is_none() {
+        return false;
+    }
+    let Ok(conn) = crate::dock::x11::conn() else { return false };
+    let Ok(root) = crate::dock::x11::root_window() else { return false };
+    if !window_alive(conn, win) {
+        return false;
+    }
+    if ewmh_present(root) {
+        let Ok(kind) = crate::dock::x11::atom("_NET_CLOSE_WINDOW") else { return false };
+        return crate::dock::x11::send_root_message(win, kind, [0, 2, 0, 0, 0]).is_ok();
+    }
+    let (Ok(protocols_atom), Ok(delete_atom)) = (crate::dock::x11::atom("WM_PROTOCOLS"), crate::dock::x11::atom("WM_DELETE_WINDOW")) else {
+        return false;
+    };
+    let protocols = crate::dock::x11::get_property_u32s(win, protocols_atom).ok().flatten().unwrap_or_default();
+    if !protocols.contains(&delete_atom) {
+        return false;
+    }
+    let event = ClientMessageEvent::new(32, win, protocols_atom, [delete_atom, x11rb::CURRENT_TIME, 0, 0, 0]);
+    let ok = x11rb::protocol::xproto::send_event(conn, false, win, EventMask::NO_EVENT, event).is_ok();
+    if ok {
+        let _ = conn.flush();
+    }
+    ok
+}
+
 /// Reads the X11 task list, returning an empty snapshot (and logging at debug) when X11 cannot be read.
 pub(super) fn snapshot(all_desktops: bool) -> Snap {
     match snapshot_inner(all_desktops) {
@@ -211,6 +309,14 @@ mod tests {
             window_types: types.into_iter().map(str::to_string).collect(),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn focus_fallback_ignores_root_and_pointer_root() {
+        assert!(!focus_is_window(0, 0x100));
+        assert!(!focus_is_window(1, 0x100));
+        assert!(!focus_is_window(0x100, 0x100));
+        assert!(focus_is_window(0x200, 0x100));
     }
 
     #[test]

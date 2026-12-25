@@ -1886,7 +1886,19 @@ pub mod switcher {
         pub enum Outcome { Done, Gone, Flashed }
         pub struct Win32Ops;
         impl ActivateOps for Win32Ops {}
-        pub fn activate(_ops: &mut dyn ActivateOps, _hwnd: isize) -> Outcome { Outcome::Gone }
+        pub fn activate(_ops: &mut dyn ActivateOps, hwnd: isize) -> Outcome {
+            if crate::tasklist::activate_window(hwnd) { Outcome::Done } else { Outcome::Gone }
+        }
+        #[cfg(test)]
+        mod tests {
+            use super::*;
+            #[test]
+            fn activating_a_gone_window_reports_gone() {
+                let mut ops = Win32Ops;
+                assert_eq!(activate(&mut ops, 0), Outcome::Gone);
+                assert_eq!(activate(&mut ops, 0x7FFF_FFF1), Outcome::Gone);
+            }
+        }
     }
     pub mod source {
         use std::path::PathBuf;

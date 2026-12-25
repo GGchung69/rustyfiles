@@ -32,8 +32,8 @@ pub fn window_title(hwnd: isize) -> String {
     if n <= 0 { String::new() } else { String::from_utf16_lossy(&buf[..n as usize]) }
 }
 #[cfg(not(windows))]
-pub fn window_title(_hwnd: isize) -> String {
-    String::new()
+pub fn window_title(hwnd: isize) -> String {
+    crate::tasklist::cached_window(hwnd).map(|w| w.title).unwrap_or_default()
 }
 
 /// Whether the window is minimised.
@@ -42,8 +42,8 @@ pub fn is_minimized(hwnd: isize) -> bool {
     hwnd != 0 && unsafe { IsIconic(h(hwnd)).as_bool() }
 }
 #[cfg(not(windows))]
-pub fn is_minimized(_hwnd: isize) -> bool {
-    false
+pub fn is_minimized(hwnd: isize) -> bool {
+    crate::tasklist::cached_window(hwnd).is_some_and(|w| w.minimized)
 }
 
 /// A window as the dock saw it: its handle and the process it belonged to then.
@@ -86,22 +86,22 @@ impl WinApi for Win32 {
     }
 }
 
-/// The real windows. None on Linux in stage 1: no window lookup or close requests yet.
+/// The real windows, as the Linux task list last saw them: the window list is the source of what exists and who owns it.
 #[cfg(not(windows))]
 pub struct Win32;
 
 #[cfg(not(windows))]
 impl WinApi for Win32 {
-    fn owner(&self, _hwnd: isize) -> Option<u32> {
-        None
+    fn owner(&self, hwnd: isize) -> Option<u32> {
+        crate::tasklist::cached_window(hwnd).map(|w| w.pid)
     }
 
-    fn visible(&self, _hwnd: isize) -> bool {
-        false
+    fn visible(&self, hwnd: isize) -> bool {
+        crate::tasklist::cached_window(hwnd).is_some()
     }
 
-    fn post_close(&self, _hwnd: isize) -> bool {
-        false
+    fn post_close(&self, hwnd: isize) -> bool {
+        crate::tasklist::close_window(hwnd)
     }
 }
 

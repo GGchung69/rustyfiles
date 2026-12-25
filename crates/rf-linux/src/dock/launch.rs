@@ -111,11 +111,19 @@ pub fn restore_without_animation(_shell: bool, _win11: bool) -> bool {
     false
 }
 
-/// Brings a window forward. No-op on Linux until window tracking arrives.
-pub fn activate(_hwnd: isize) {}
+/// Brings a window forward; a window that is gone or cannot be reached is only noted in the debug log.
+pub fn activate(hwnd: isize) {
+    if !crate::tasklist::activate_window(hwnd) {
+        log::debug!("launch: cannot activate window {hwnd}");
+    }
+}
 
-/// Minimizes a window. No-op on Linux until window tracking arrives.
-pub fn minimize(_hwnd: isize) {}
+/// Minimizes a window; a window that is gone or cannot be reached is only noted in the debug log.
+pub fn minimize(hwnd: isize) {
+    if !crate::tasklist::minimize_window(hwnd) {
+        log::debug!("launch: cannot minimize window {hwnd}");
+    }
+}
 
 /// What a click on an app does, once decided by [`super::model::click_action`]. `launch` is the app's way to start (needed for
 /// [`ClickAction::Start`]; an app that cannot be started again just does nothing).

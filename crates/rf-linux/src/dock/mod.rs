@@ -97,7 +97,7 @@ pub use layout::{Islands, Rect, Widths};
 pub use model::{ClickAction, DockApp, DockItem, HiddenPlaces, IconMiddleClick, IconSource, Launch, PinnedApp, Place};
 pub use system::{DockSystem, MonitorInfo, SystemEvent, primary_monitor};
 
-/// The foreground window; none on Linux until window tracking arrives.
+/// The window in front as the Linux task list last saw it (0 when none).
 pub fn foreground_root() -> isize {
-    0
+    crate::tasklist::foreground_window()
 }

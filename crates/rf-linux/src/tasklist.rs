@@ -139,6 +139,21 @@ pub fn tasks_on(all_desktops: bool) -> Vec<Task> {
     snap.tasks
 }
 
+/// Brings a window to the front. False when it is gone or no window manager can be asked.
+pub fn activate_window(hwnd: isize) -> bool {
+    x11::activate_window(hwnd)
+}
+
+/// Minimises a window. False when it is gone or no window manager can be asked.
+pub fn minimize_window(hwnd: isize) -> bool {
+    x11::minimize_window(hwnd)
+}
+
+/// Asks a window the task list saw to close. False when it is gone or cannot be asked.
+pub fn close_window(hwnd: isize) -> bool {
+    x11::close_window(hwnd)
+}
+
 pub fn grouped(tasks: Vec<Task>) -> Vec<(String, Vec<Task>)> {
     let mut out: Vec<(String, Vec<Task>)> = Vec::new();
     for t in tasks {
@@ -228,6 +243,13 @@ mod tests {
             minimized,
             relaunch: None,
         }
+    }
+
+    #[test]
+    fn window_actions_on_no_window_are_refused() {
+        assert!(!activate_window(0));
+        assert!(!minimize_window(0));
+        assert!(!close_window(0));
     }
 
     #[test]

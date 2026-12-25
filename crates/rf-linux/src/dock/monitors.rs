@@ -61,8 +61,8 @@ pub fn displays() -> Vec<Display> {
 /// The monitor (its handle) a window is on. A minimised window is on the monitor it will be restored to (its rectangle while minimised
 /// is far off the screen). `None` when the window is gone or no monitor can be told. Cheap (one or two window calls): the dock asks it
 /// of every window of the task list, off the UI thread, and only when apps are shown where their windows are.
-pub fn monitor_of_window(_hwnd: isize) -> Option<isize> {
-    None
+pub fn monitor_of_window(hwnd: isize) -> Option<isize> {
+    super::system::primary_monitor().filter(|_| crate::tasklist::cached_window(hwnd).is_some()).map(|m| m.handle)
 }
 
 /// The primary monitor first, the others left to right and then top to bottom (ties by name).
