@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use crossbeam_channel::{RecvTimeoutError, Sender};
 
+mod wayland;
 mod x11;
 
 /// One taskbar button's window, as the dock sees it.
@@ -133,25 +134,40 @@ pub fn tasks() -> Vec<Task> {
     tasks_on(false)
 }
 
+fn wayland_session() -> bool {
+    wayland::uses_wayland(std::env::var_os("WAYLAND_DISPLAY").as_deref())
+}
+
+/// One read of the current backend's window list: tasks, their X11 `WM_CLASS` map (empty on Wayland) and the foreground id.
+fn snapshot_on(all_desktops: bool) -> (Vec<Task>, HashMap<isize, (String, String)>, isize) {
+    if wayland_session() {
+        let (tasks, foreground) = wayland::snapshot();
+        (tasks, HashMap::new(), foreground)
+    } else {
+        let snap = x11::snapshot(all_desktops);
+        (snap.tasks, snap.classes, snap.foreground)
+    }
+}
+
 pub fn tasks_on(all_desktops: bool) -> Vec<Task> {
-    let snap = x11::snapshot(all_desktops);
-    publish(&snap.tasks, &snap.classes, snap.foreground);
-    snap.tasks
+    let (tasks, classes, foreground) = snapshot_on(all_desktops);
+    publish(&tasks, &classes, foreground);
+    tasks
 }
 
 /// Brings a window to the front. False when it is gone or no window manager can be asked.
 pub fn activate_window(hwnd: isize) -> bool {
-    x11::activate_window(hwnd)
+    if wayland_session() { wayland::activate_window(hwnd) } else { x11::activate_window(hwnd) }
 }
 
 /// Minimises a window. False when it is gone or no window manager can be asked.
 pub fn minimize_window(hwnd: isize) -> bool {
-    x11::minimize_window(hwnd)
+    if wayland_session() { wayland::minimize_window(hwnd) } else { x11::minimize_window(hwnd) }
 }
 
 /// Asks a window the task list saw to close. False when it is gone or cannot be asked.
 pub fn close_window(hwnd: isize) -> bool {
-    x11::close_window(hwnd)
+    if wayland_session() { wayland::close_window(hwnd) } else { x11::close_window(hwnd) }
 }
 
 pub fn grouped(tasks: Vec<Task>) -> Vec<(String, Vec<Task>)> {
@@ -205,20 +221,21 @@ pub fn relaunch_of(_command: &str, _name: Option<String>) -> Option<Relaunch> {
 /// Watches the task list on a background thread and calls `on_change` when the window set, titles or active state change.
 pub fn watch(on_change: impl Fn(Changes) + Send + 'static) -> anyhow::Result<TaskWatch> {
     let (tx, rx) = crossbeam_channel::bounded::<()>(1);
+    let tick = if wayland_session() { Duration::from_millis(100) } else { Duration::from_millis(200) };
     let thread = std::thread::Builder::new().name("rf-linux-taskwatch".into()).spawn(move || {
         let mut prev: Vec<Task> = Vec::new();
         let mut prev_foreground = 0isize;
         loop {
-            match rx.recv_timeout(Duration::from_millis(200)) {
+            match rx.recv_timeout(tick) {
                 Ok(()) | Err(RecvTimeoutError::Disconnected) => break,
                 Err(RecvTimeoutError::Timeout) => {}
             }
             // (all desktops, so another workspace's change wakes the docks too; the setting filters the listing itself)
-            let snap = x11::snapshot(true);
-            publish(&snap.tasks, &snap.classes, snap.foreground);
-            let changes = changes_between(&prev, &snap.tasks, prev_foreground, snap.foreground);
-            prev = snap.tasks;
-            prev_foreground = snap.foreground;
+            let (tasks, classes, foreground) = snapshot_on(true);
+            publish(&tasks, &classes, foreground);
+            let changes = changes_between(&prev, &tasks, prev_foreground, foreground);
+            prev = tasks;
+            prev_foreground = foreground;
             if changes.list || changes.titles || changes.active {
                 on_change(changes);
             }

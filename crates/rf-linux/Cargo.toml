@@ -26,6 +26,9 @@ serde_json.workspace = true
 libc.workspace = true
 # X11 dock window properties, struts and monitor geometry (already in the tree through rf-gpui)
 x11rb = { version = "0.13", features = ["randr"] }
+# Wayland open windows and their actions (already in the tree through rf-gpui)
+wayland-client = "0.31"
+wayland-protocols-wlr = { version = "0.3", default-features = false, features = ["client"] }
 # the document previews (docs), shared with rf-win
 zip.workspace = true
 roxmltree = "0.20"
