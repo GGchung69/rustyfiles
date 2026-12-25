@@ -457,14 +457,49 @@ pub mod apps {
         Ok(())
     }
 
-    /// Starts one application of the list.
-    pub fn launch(app: &App) -> anyhow::Result<()> {
-        let dirs = data_dirs();
-        let entry = entries_in(&dirs).into_iter().find(|e| e.id == app.id).ok_or_else(|| anyhow::anyhow!("{}: no application entry", app.id))?;
-        let file = dirs.iter().map(|d| d.join("applications").join(&entry.id)).find(|p| p.is_file()).unwrap_or_default();
+    /// The `.desktop` file of an application id in these data folders, the user's folder winning over the system ones.
+    /// The name is compared without case; an id with a path separator or no `.desktop` suffix cannot name an entry.
+    fn entry_path_in(dirs: &[PathBuf], id: &str) -> Option<PathBuf> {
+        if id.is_empty() || id.contains(['/', '\\']) || !id.to_ascii_lowercase().ends_with(".desktop") {
+            return None;
+        }
+        for d in dirs {
+            let dir = d.join("applications");
+            let exact = dir.join(id);
+            if exact.is_file() {
+                return Some(exact);
+            }
+            let Ok(rd) = std::fs::read_dir(&dir) else { continue };
+            for e in rd.flatten() {
+                let path = e.path();
+                if path.is_file() && path.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.eq_ignore_ascii_case(id)) {
+                    return Some(path);
+                }
+            }
+        }
+        None
+    }
+
+    /// The `.desktop` file of an installed application id (for "open file location" in Start).
+    pub fn entry_path(id: &str) -> Option<PathBuf> {
+        entry_path_in(&data_dirs(), id)
+    }
+
+    /// Starts one application from these data folders.
+    fn launch_in(dirs: &[PathBuf], app: &App) -> anyhow::Result<()> {
+        let entry = entries_in(dirs)
+            .into_iter()
+            .find(|e| e.id.eq_ignore_ascii_case(&app.id))
+            .ok_or_else(|| anyhow::anyhow!("{}: no application entry", app.id))?;
+        let file = entry_path_in(dirs, &entry.id).unwrap_or_default();
         let argv = exec_argv(&entry.exec, &entry.icon, &entry.name, &file.to_string_lossy())
             .ok_or_else(|| anyhow::anyhow!("{}: empty Exec=", entry.id))?;
         spawn(&argv)
+    }
+
+    /// Starts one application of the list.
+    pub fn launch(app: &App) -> anyhow::Result<()> {
+        launch_in(&data_dirs(), app)
     }
 
     #[cfg(test)]
@@ -569,6 +604,40 @@ pub mod apps {
             assert_eq!(got[0].exec, "/usr/bin/firefox %u");
             assert_eq!(got[0].icon, "firefox");
             assert_eq!(got[0].wm_class.as_deref(), Some("Firefox"));
+            let _ = std::fs::remove_dir_all(&d);
+        }
+
+        #[test]
+        fn a_desktop_entry_path_prefers_the_users_folder_and_matches_case_insensitively() {
+            let d = scratch("entry-path");
+            let (user, system) = (d.join("user").join("applications"), d.join("system").join("applications"));
+            std::fs::create_dir_all(&user).unwrap();
+            std::fs::create_dir_all(&system).unwrap();
+            std::fs::write(user.join("Firefox.Desktop"), desktop("Firefox", "/usr/bin/firefox")).unwrap();
+            std::fs::write(system.join("firefox.desktop"), desktop("Firefox system", "/usr/bin/firefox")).unwrap();
+            assert_eq!(entry_path_in(&[d.join("user"), d.join("system")], "firefox.desktop"), Some(user.join("Firefox.Desktop")));
+            assert_eq!(entry_path_in(&[d.join("system")], "FIREFOX.DESKTOP"), Some(system.join("firefox.desktop")));
+            assert_eq!(entry_path_in(&[d.join("user"), d.join("system")], "missing.desktop"), None);
+            assert_eq!(entry_path_in(&[d.join("user")], "../firefox.desktop"), None);
+            let _ = std::fs::remove_dir_all(&d);
+        }
+
+        #[test]
+        fn launch_in_starts_the_program_of_the_desktop_entry() {
+            let d = scratch("launch-in");
+            let apps = d.join("applications");
+            std::fs::create_dir_all(&apps).unwrap();
+            let mark = d.join("started");
+            std::fs::write(apps.join("probe.desktop"), desktop("Probe", &format!("/bin/sh -c \"echo hi > {}\" %U", mark.display()))).unwrap();
+            launch_in(&[d.clone()], &App { name: "Probe".into(), id: "PROBE.desktop".into() }).unwrap();
+            for _ in 0..100 {
+                if std::fs::read_to_string(&mark).is_ok_and(|s| s == "hi\n") {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            assert_eq!(std::fs::read_to_string(&mark).unwrap(), "hi\n");
+            assert!(launch_in(&[d.clone()], &App { name: "No".into(), id: "no.desktop".into() }).is_err());
             let _ = std::fs::remove_dir_all(&d);
         }
 

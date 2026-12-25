@@ -1,15 +1,15 @@
-//! Starting apps from the Start panel on Linux: the real launcher arrives with the desktop-entry work; these are safe stubs.
+//! Starting apps from the Start panel on Linux: the application's `.desktop` entry starts it and names its file.
 
 use std::path::{Path, PathBuf};
 
 use crate::apps::App;
 
-pub fn launch(_app: &App) -> anyhow::Result<()> {
-    anyhow::bail!("not supported on Linux yet")
+pub fn launch(app: &App) -> anyhow::Result<()> {
+    crate::apps::launch(app)
 }
 
-pub fn location(_app: &App) -> Option<PathBuf> {
-    None
+pub fn location(app: &App) -> Option<PathBuf> {
+    crate::apps::entry_path(&app.id)
 }
 
 pub fn launch_as_admin(_app: &App) -> anyhow::Result<()> {
