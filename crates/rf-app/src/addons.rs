@@ -109,7 +109,15 @@ pub struct Installed {
 
 /// This machine's processor as the list names it.
 pub fn arch() -> &'static str {
-    if cfg!(target_arch = "aarch64") { "arm64" } else { "x64" }
+    if cfg!(target_os = "linux") {
+        if cfg!(target_arch = "aarch64") { "linux-arm64" } else { "linux-x64" }
+    } else if cfg!(target_os = "macos") {
+        if cfg!(target_arch = "aarch64") { "macos-arm64" } else { "macos-x64" }
+    } else if cfg!(target_arch = "aarch64") {
+        "arm64"
+    } else {
+        "x64"
+    }
 }
 
 impl AddonInfo {
@@ -855,7 +863,8 @@ fn package_layout(staging: &Path, id: &str, version: &str, arch: &str) -> (PathB
         let cpu = if arch == "x64" { "amd64" } else { arch };
         (staging.join(format!("rclone-v{version}-windows-{cpu}")), "rclone.exe".into())
     } else {
-        (staging.to_owned(), format!("{id}.exe"))
+        let exe = if arch.starts_with("linux-") || arch.starts_with("macos-") { id.to_string() } else { format!("{id}.exe") };
+        (staging.to_owned(), exe)
     }
 }
 
@@ -1467,7 +1476,7 @@ mod tests {
     fn a_list_is_read_and_the_machines_file_is_picked() {
         let m: Manifest = serde_json::from_str(
             r#"{"addons":[{"id":"hyperdownload","name":"HyperDownload","version":"0.1.0","license":"MIT","source":"https://github.com/gelenmedya/hyperdownload",
-               "files":{"x64":{"url":"https://x/a-x64.zip","sha256":"ab","size":10},"arm64":{"url":"https://x/a-arm64.zip","sha256":"cd"}}}]}"#,
+               "files":{"x64":{"url":"https://x/a-x64.zip","sha256":"ab","size":10},"arm64":{"url":"https://x/a-arm64.zip","sha256":"cd"},"linux-x64":{"url":"https://x/a-linux-x64.zip","sha256":"ef"},"linux-arm64":{"url":"https://x/a-linux-arm64.zip","sha256":"01"},"macos-x64":{"url":"https://x/a-macos-x64.zip","sha256":"23"},"macos-arm64":{"url":"https://x/a-macos-arm64.zip","sha256":"45"}}}]}"#,
         )
         .unwrap();
         let a = &m.addons[0];
@@ -1490,9 +1499,10 @@ mod tests {
         // a zip with the program in it
         let src = tmp.join("src");
         std::fs::create_dir_all(&src).unwrap();
-        std::fs::write(src.join("demo.exe"), b"MZ demo").unwrap();
+        let bin = if cfg!(windows) { "demo.exe" } else { "demo" };
+        std::fs::write(src.join(bin), b"MZ demo").unwrap();
         let zip = tmp.join("demo.zip");
-        rf_archive::compress(&[src.join("demo.exe")], &zip, rf_archive::Format::Zip, 5, &mut |_| {}, &|| false).unwrap();
+        rf_archive::compress(&[src.join(bin)], &zip, rf_archive::Format::Zip, 5, &mut |_| {}, &|| false).unwrap();
         let sha: String = Sha256::digest(std::fs::read(&zip).unwrap()).iter().map(|b| format!("{b:02x}")).collect();
         let mut info = AddonInfo { id: "demo".into(), name: "Demo".into(), version: "0.1.0".into(), license: "MIT".into(), source: String::new(), extension: None, files: Default::default(), experimental: false, by: None, author: None, icon: None, summary: None, description: None, usage: None, screenshots: Vec::new(), uninstall: None };
         info.files.insert(arch().into(), FileRef { url: zip.display().to_string(), sha256: "00".into(), size: 0 });
@@ -1502,7 +1512,7 @@ mod tests {
         info.files.get_mut(arch()).unwrap().sha256 = sha.to_uppercase();
         let got = install(&info, &|_, _| {}, &|| false).unwrap();
         assert_eq!(installed("demo"), Some(got));
-        assert!(program("demo").unwrap().ends_with("0.1.0/demo.exe") || program("demo").unwrap().ends_with(r"0.1.0\demo.exe"));
+        assert!(program("demo").unwrap().ends_with(format!("0.1.0/{bin}")) || program("demo").unwrap().ends_with(format!(r"0.1.0\{bin}")));
         // an update replaces it and the old version's folder goes
         info.version = "0.2.0".into();
         install(&info, &|_, _| {}, &|| false).unwrap();
@@ -1530,7 +1540,7 @@ mod tests {
         let files: Vec<PathBuf> = ["rclone.exe", "README.txt"].iter().map(|n| folder.join(n)).collect();
         rf_archive::compress(&files, &zip, rf_archive::Format::Zip, 5, &mut |_| {}, &|| false).unwrap();
         let bytes = std::fs::read(&zip).unwrap();
-        let file = info.files.get_mut(arch()).unwrap();
+        let file = info.files.entry(arch().into()).or_insert_with(|| FileRef { url: String::new(), sha256: String::new(), size: 0 });
         file.url = zip.display().to_string();
         file.size = bytes.len() as u64;
         file.sha256 = sha_of(&bytes);

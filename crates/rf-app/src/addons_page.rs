@@ -2364,7 +2364,7 @@ mod tests {
         assert_eq!(info.license, "MIT");
         // (rustyfiles' own add-on: rclone is the program it downloads and runs)
         assert_eq!(info.maker(), crate::addons::Maker::Rustyfiles);
-        assert!(info.file().is_some());
+        assert_eq!(info.file().is_some(), cfg!(windows));
         // (rclone.org's own zip: 1.3.4-beta.2 reads this list too and knows only that layout, see addons::package_layout)
         for (arch, cpu) in [("x64", "amd64"), ("arm64", "arm64")] {
             let file = &info.files[arch];
