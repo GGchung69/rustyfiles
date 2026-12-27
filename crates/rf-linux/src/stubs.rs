@@ -1777,6 +1777,7 @@ pub mod shell_window {
 }
 
 pub mod shellfolder {
+    use std::collections::HashSet;
     use std::path::PathBuf;
     pub const THIS_PC: &str = "::{20D04FE0-3AEA-1069-A2D8-08002B30309D}";
     pub const NETWORK: &str = "::{F02C1A0D-BE21-4350-88B0-7367FC96EF3C}";
@@ -1806,17 +1807,238 @@ pub mod shellfolder {
     }
     pub fn parent(_parsing: &str) -> Option<Place> { None }
     pub fn devices() -> Vec<ShellChild> { Vec::new() }
-    /// Linux has one shell folder: Network, the computers that announce themselves (discovery.rs). A computer's `parsing`
-    /// is its `smb://` address, which the app connects when it is opened.
+    fn push_unique(out: &mut Vec<ShellChild>, seen: &mut HashSet<String>, child: ShellChild) {
+        let key = child.parsing.to_ascii_lowercase();
+        if seen.insert(key) {
+            out.push(child);
+        }
+    }
+
+    pub(crate) fn parse_ssh_config(text: &str) -> Vec<(String, String)> {
+        let mut hosts: Vec<(Vec<String>, Option<String>, Option<String>, Option<u16>)> = Vec::new();
+        let mut cur: Option<(Vec<String>, Option<String>, Option<String>, Option<u16>)> = None;
+        for raw in text.lines() {
+            let line = raw.split('#').next().unwrap_or("").trim();
+            if line.is_empty() {
+                continue;
+            }
+            let (key, val) = match line.split_once(|c: char| c.is_whitespace() || c == '=') {
+                Some((k, v)) => (k.trim(), v.trim().trim_start_matches('=').trim()),
+                None => continue,
+            };
+            if key.eq_ignore_ascii_case("Host") {
+                if let Some(prev) = cur.take() {
+                    hosts.push(prev);
+                }
+                let names: Vec<String> = val
+                    .split_whitespace()
+                    .filter(|h| !h.contains('*') && !h.contains('?') && !h.starts_with('!'))
+                    .map(str::to_string)
+                    .collect();
+                cur = (!names.is_empty()).then_some((names, None, None, None));
+            } else if let Some((_, ref mut hostname, ref mut user, ref mut port)) = cur {
+                if key.eq_ignore_ascii_case("HostName") && hostname.is_none() && !val.is_empty() {
+                    *hostname = Some(val.to_string());
+                } else if key.eq_ignore_ascii_case("User") && user.is_none() && !val.is_empty() {
+                    *user = Some(val.to_string());
+                } else if key.eq_ignore_ascii_case("Port") && port.is_none() {
+                    *port = val.parse::<u16>().ok();
+                }
+            }
+        }
+        if let Some(last) = cur {
+            hosts.push(last);
+        }
+        let mut out = Vec::new();
+        for (names, hostname, user, port) in hosts {
+            let display = names.join(" / ");
+            let target_host = hostname.unwrap_or_else(|| names[0].clone());
+            let mut uri = String::from("sftp://");
+            if let Some(u) = user {
+                uri.push_str(&u);
+                uri.push('@');
+            }
+            uri.push_str(&target_host);
+            if let Some(p) = port.filter(|&p| p != 22) {
+                uri.push(':');
+                uri.push_str(&p.to_string());
+            }
+            out.push((display, uri));
+        }
+        out
+    }
+
+    fn recent_sftp_roots() -> Vec<(String, String)> {
+        let Some(data_dir) = std::env::var_os("XDG_DATA_HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))
+        else {
+            return Vec::new();
+        };
+        let Ok(text) = std::fs::read_to_string(data_dir.join("rustyfiles/folder_history.json")) else {
+            return Vec::new();
+        };
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(&text) else {
+            return Vec::new();
+        };
+        let Some(arr) = val.as_array() else { return Vec::new() };
+        let mut out = Vec::new();
+        for item in arr {
+            let Some(p) = item.get("path").and_then(|v| v.as_str()) else { continue };
+            let Some(url) = crate::sftp::SftpUrl::parse(p) else { continue };
+            let mut root = String::from("sftp://");
+            if let Some(ref u) = url.user {
+                root.push_str(u);
+                root.push('@');
+            }
+            root.push_str(&url.host);
+            if url.port != 22 {
+                root.push(':');
+                root.push_str(&url.port.to_string());
+            }
+            let host_label = if url.port != 22 { format!("{}:{}", url.host, url.port) } else { url.host.clone() };
+            let label = match &url.user {
+                Some(u) => format!("{u}@{host_label} (SFTP)"),
+                None => format!("{host_label} (SFTP)"),
+            };
+            out.push((label, root));
+        }
+        out
+    }
+
+    /// Linux Network folder: immediately lists active GVfs/kernel network mounts, recently visited SFTP servers, and
+    /// `~/.ssh/config` hosts, then streams LAN SMB computers from `discovery::computers`.
     pub fn list(parsing: &str, cancel: &dyn Fn() -> bool, on_batch: &mut dyn FnMut(Vec<ShellChild>)) -> anyhow::Result<usize> {
         if !parsing.eq_ignore_ascii_case(NETWORK) {
             return Ok(0);
         }
-        let child = |c: crate::discovery::Computer| ShellChild { name: c.name, parsing: c.uri, is_folder: true, fs_path: None, size: None, modified_ms: None, created_ms: None };
-        crate::discovery::computers(cancel, &mut |found| on_batch(found.into_iter().map(child).collect()))
+        let mut seen = HashSet::new();
+        let mut immediate = Vec::new();
+
+        for (name, path) in crate::gvfs::mounts() {
+            push_unique(&mut immediate, &mut seen, ShellChild {
+                name,
+                parsing: path.to_string_lossy().into_owned(),
+                is_folder: true,
+                fs_path: Some(path),
+                size: None,
+                modified_ms: None,
+                created_ms: None,
+            });
+        }
+        for v in crate::devices::scan().into_iter().filter(|v| v.network) {
+            if let Some(m) = v.mount {
+                let name = m.file_name().map(|n| n.to_string_lossy().into_owned()).filter(|n| !n.is_empty()).unwrap_or_else(|| v.source.clone());
+                push_unique(&mut immediate, &mut seen, ShellChild {
+                    name,
+                    parsing: m.to_string_lossy().into_owned(),
+                    is_folder: true,
+                    fs_path: Some(m),
+                    size: None,
+                    modified_ms: None,
+                    created_ms: None,
+                });
+            }
+        }
+        for (name, uri) in recent_sftp_roots() {
+            push_unique(&mut immediate, &mut seen, ShellChild {
+                name,
+                parsing: uri.clone(),
+                is_folder: true,
+                fs_path: Some(PathBuf::from(uri)),
+                size: None,
+                modified_ms: None,
+                created_ms: None,
+            });
+        }
+        if let Some(home) = std::env::var_os("HOME")
+            && let Ok(cfg) = std::fs::read_to_string(PathBuf::from(home).join(".ssh/config"))
+        {
+            for (host, uri) in parse_ssh_config(&cfg) {
+                push_unique(&mut immediate, &mut seen, ShellChild {
+                    name: format!("{host} (SSH)"),
+                    parsing: uri.clone(),
+                    is_folder: true,
+                    fs_path: Some(PathBuf::from(uri)),
+                    size: None,
+                    modified_ms: None,
+                    created_ms: None,
+                });
+            }
+        }
+
+        let mut total = 0usize;
+        if !immediate.is_empty() {
+            total += immediate.len();
+            on_batch(immediate);
+        }
+        if cancel() {
+            return Ok(total);
+        }
+
+        let res = crate::discovery::computers(cancel, &mut |found| {
+            let mut batch = Vec::new();
+            for c in found {
+                push_unique(&mut batch, &mut seen, ShellChild {
+                    name: c.name,
+                    parsing: c.uri,
+                    is_folder: true,
+                    fs_path: None,
+                    size: None,
+                    modified_ms: None,
+                    created_ms: None,
+                });
+            }
+            if !batch.is_empty() {
+                total += batch.len();
+                on_batch(batch);
+            }
+        });
+        match res {
+            Ok(_) => Ok(total),
+            Err(_) if total > 0 => Ok(total),
+            Err(e) => Err(e),
+        }
     }
-    pub fn to_lines(_children: &[ShellChild]) -> String { String::new() }
-    pub fn from_lines(_s: &str) -> Vec<ShellChild> { Vec::new() }
+
+    pub fn to_lines(children: &[ShellChild]) -> String {
+        let mut out = String::new();
+        for c in children {
+            let fs = c.fs_path.as_ref().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
+            let clean = |s: &str| s.replace(['\t', '\r', '\n'], " ");
+            out.push_str(&clean(&c.name));
+            out.push('\t');
+            out.push_str(&clean(&c.parsing));
+            out.push('\t');
+            out.push_str(&clean(&fs));
+            out.push('\n');
+        }
+        out
+    }
+
+    pub fn from_lines(s: &str) -> Vec<ShellChild> {
+        s.lines()
+            .filter_map(|line| {
+                let mut parts = line.splitn(3, '\t');
+                let name = parts.next()?.trim();
+                let parsing = parts.next()?.trim();
+                let fs = parts.next().unwrap_or("").trim();
+                if name.is_empty() || parsing.is_empty() {
+                    return None;
+                }
+                Some(ShellChild {
+                    name: name.to_string(),
+                    parsing: parsing.to_string(),
+                    is_folder: true,
+                    fs_path: (!fs.is_empty()).then(|| PathBuf::from(fs)),
+                    size: None,
+                    modified_ms: None,
+                    created_ms: None,
+                })
+            })
+            .collect()
+    }
     pub fn copy_out(_sources: &[String], _dest: &std::path::Path) -> anyhow::Result<bool> { Ok(false) }
     pub fn open(_parsing: &str) -> anyhow::Result<()> { Ok(()) }
     pub fn last_segment(parsing: &str) -> &str { parsing.rsplit('/').next().unwrap_or(parsing) }
