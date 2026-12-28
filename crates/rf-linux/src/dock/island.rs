@@ -7,7 +7,7 @@ use std::sync::Mutex;
 
 use anyhow::Context as _;
 use x11rb::connection::Connection;
-use x11rb::protocol::xproto::{AtomEnum, ConfigureWindowAux, ConnectionExt as _, PropMode, StackMode};
+use x11rb::protocol::xproto::{AtomEnum, ClientMessageEvent, ConfigureWindowAux, ConnectionExt as _, EventMask, PropMode, StackMode};
 use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as _;
 
@@ -37,6 +37,8 @@ pub fn layer_shell_anchor(edge: DockEdge) -> u32 {
     match edge {
         DockEdge::Bottom => BOTTOM | LEFT,
         DockEdge::Right => RIGHT | TOP,
+        DockEdge::Top => TOP | LEFT,
+        DockEdge::Left => LEFT | TOP,
     }
 }
 
@@ -45,6 +47,8 @@ pub fn layer_shell_margins(glass: Rect, monitor: Rect, edge: DockEdge) -> (i32, 
     match edge {
         DockEdge::Bottom => (0, 0, monitor.bottom - glass.bottom, glass.left - monitor.left),
         DockEdge::Right => (glass.top - monitor.top, monitor.right - glass.right, 0, 0),
+        DockEdge::Top => (glass.top - monitor.top, 0, 0, glass.left - monitor.left),
+        DockEdge::Left => (glass.top - monitor.top, 0, 0, glass.left - monitor.left),
     }
 }
 
@@ -109,6 +113,16 @@ fn apply_struts(conn: &RustConnection, win: u32) -> anyhow::Result<()> {
                     values[6] = m.top.max(0) as u32;
                     values[7] = (m.bottom - 1).max(m.top).max(0) as u32;
                 }
+                DockEdge::Top => {
+                    values[2] = thickness.max(0) as u32;
+                    values[8] = m.left.max(0) as u32;
+                    values[9] = (m.right - 1).max(m.left).max(0) as u32;
+                }
+                DockEdge::Left => {
+                    values[0] = thickness.max(0) as u32;
+                    values[4] = m.top.max(0) as u32;
+                    values[5] = (m.bottom - 1).max(m.top).max(0) as u32;
+                }
             }
             (Struts { left: values[0], right: values[1], top: values[2], bottom: values[3] }, values)
         }
@@ -125,6 +139,10 @@ fn apply_struts(conn: &RustConnection, win: u32) -> anyhow::Result<()> {
 pub fn make_island(hwnd: isize) -> anyhow::Result<()> {
     let Some(win) = x11_window(hwnd) else { return Ok(()) };
     with_x11(|conn| {
+        // GPUI maps the X11 window before we can set its dock type. Openbox has already added
+        // a title bar at that point, pushing the bottom of the island off screen (#4875).
+        let hints = atom(conn, b"_MOTIF_WM_HINTS")?;
+        conn.change_property32(PropMode::REPLACE, win, hints, hints, &[1 << 1, 0, 0, 0, 0]).context("X11 no decorations")?;
         let wm_type = atom(conn, b"_NET_WM_WINDOW_TYPE")?;
         let dock = atom(conn, b"_NET_WM_WINDOW_TYPE_DOCK")?;
         conn.change_property32(PropMode::REPLACE, win, wm_type, AtomEnum::ATOM, &[dock]).context("X11 _NET_WM_WINDOW_TYPE")?;
@@ -138,6 +156,16 @@ pub fn make_island(hwnd: isize) -> anyhow::Result<()> {
         conn.change_property8(PropMode::REPLACE, win, AtomEnum::WM_CLASS, AtomEnum::STRING, b"rustyfiles\0RustyFiles\0").context("X11 WM_CLASS")?;
         let desktop = atom(conn, b"_NET_WM_DESKTOP")?;
         conn.change_property32(PropMode::REPLACE, win, desktop, AtomEnum::CARDINAL, &[0xFFFF_FFFF]).context("X11 _NET_WM_DESKTOP")?;
+        // After mapping, the window manager owns these properties. Ask it to apply the same
+        // state on all workspaces, including the reserved band.
+        let root = conn.setup().roots.first().context("X11 screen 0")?.root;
+        let mask = EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY;
+        let request = |property, data: [u32; 5]| {
+            conn.send_event(false, root, mask, ClientMessageEvent::new(32, win, property, data))
+        };
+        request(desktop, [u32::MAX, 1, 0, 0, 0])?;
+        request(state, [1, states[0], states[1], 1, 0])?;
+        request(state, [1, states[2], 0, 1, 0])?;
         conn.flush().context("X11 flush")?;
         Ok(())
     })

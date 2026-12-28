@@ -459,7 +459,6 @@ pub mod btaudio {
 }
 
 pub mod brightness {
-    use super::Subscription;
 
     /// What the slider draws the brightness from.
     #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -597,7 +596,6 @@ pub mod media {
     use std::sync::Arc;
     use std::time::Instant;
 
-    use super::Subscription;
 
     /// The side of the square the artwork is cut down to, in px.
     pub const ART_PX: u32 = 128;
@@ -778,6 +776,19 @@ pub mod media {
 
     pub fn app_name(aumid: &str) -> String {
         aumid.rsplit(['\\', '/']).next().unwrap_or(aumid).to_string()
+    }
+
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct PreviewMedia {
+        pub source: String,
+        pub playing: bool,
+        pub actions: Vec<Transport>,
+    }
+
+    /// The preview controls of a window's media session. Linux has no media session binding yet.
+    pub fn preview_media(_win: crate::dock::winops::WinRef, _key: &str, _action: Option<(&PreviewMedia, Transport)>) -> Option<PreviewMedia> {
+        None
     }
 }
 
@@ -1360,7 +1371,6 @@ pub mod toggles {
 
 pub mod wifi {
     use super::radio::Power;
-    use super::Subscription;
 
     /// How a secured network lets a device in, as far as connecting from here goes.
     #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -1530,4 +1540,30 @@ pub mod wifi {
     pub fn connect(_ssid: &str) {}
     pub fn disconnect() {}
     pub fn connect_with_password(_ssid: &str, _password: &str, _auto: bool) {}
+}
+
+
+pub mod netspeed {
+    /// One reading of the network counters.
+    #[derive(Clone, Debug)]
+    pub struct Counters {
+        _private: (),
+    }
+
+    /// Bytes a second.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+    pub struct Rate {
+        pub down: u64,
+        pub up: u64,
+    }
+
+    /// Reads the counters now. Linux has no network-speed reader in stage 1.
+    pub fn read() -> Option<Counters> {
+        None
+    }
+
+    /// The speed between two readings. Linux has no readings yet.
+    pub fn rate(_before: &Counters, _now: &Counters) -> Option<Rate> {
+        None
+    }
 }

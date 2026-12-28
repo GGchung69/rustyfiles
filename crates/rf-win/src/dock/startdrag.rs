@@ -29,10 +29,15 @@ use crate::apps::App;
 
 /// How far the pointer must move from the press before it is a drag: Windows' own drag distance (`SM_CXDRAG`, `SM_CYDRAG`, 4 px by
 /// default, in device px), at least 1.
+#[cfg(windows)]
 pub fn drag_distance() -> (i32, i32) {
     use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXDRAG, SM_CYDRAG};
     let (x, y) = unsafe { (GetSystemMetrics(SM_CXDRAG), GetSystemMetrics(SM_CYDRAG)) };
     (x.max(1), y.max(1))
+}
+#[cfg(not(windows))]
+pub fn drag_distance() -> (i32, i32) {
+    (4, 4)
 }
 
 /// Whether a press that has moved by (`dx`, `dy`) is a drag and not a click. `limit` is the drag distance in the same unit as the
@@ -105,6 +110,9 @@ pub enum Item {
     Recommended,
     /// A folder of the pinned grid (issue 88): it moves in the grid and goes nowhere else.
     Folder,
+    /// An app inside an open folder of the pinned grid (issue 3990): it reorders inside the folder and leaves it when dropped outside
+    /// the folder's card.
+    FolderApp,
 }
 
 /// The pinned grid as it stands on the screen: the cells of the page that is shown. Panel pixels.
@@ -203,11 +211,23 @@ pub fn where_is(panel: (f32, f32), screen: (i32, i32), scene: &Scene) -> Where {
     Where::Outside
 }
 
+/// Where the pointer is during a drag of an app inside an open folder (issue 3990): over a cell of the folder's grid, elsewhere inside
+/// the folder's card (`card` is `(x, y, width, height)` in panel pixels), or outside the card (letting go there takes the app out).
+pub fn where_in_folder(panel: (f32, f32), card: (f32, f32, f32, f32), grid: Option<Grid>) -> Where {
+    if let Some(slot) = grid.and_then(|g| g.slot_at(panel)) {
+        return Where::Grid(slot);
+    }
+    let in_card = panel.0 >= card.0 && panel.1 >= card.1 && panel.0 < card.0 + card.2 && panel.1 < card.1 + card.3;
+    if in_card { Where::Panel } else { Where::Outside }
+}
+
 /// What letting go does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Drop {
     /// The pin goes to this slot of the grid.
     Reorder { to: usize },
+    /// The app is taken out of its open folder (issue 3990).
+    TakeOutOfFolder,
     /// The app is added to the dock's own pins (at the end of the pinned part).
     PinToDock,
     /// The app becomes a launcher of the dock's left island (at the end of that island's own list).
@@ -227,6 +247,9 @@ pub fn drop_for(item: Item, at: Where, from: Option<usize>, system_ok: bool) -> 
         // a file is a real drag from the first moment
         (Item::Recommended, _) => Drop::HandToSystem,
         (Item::Pinned | Item::Folder, Where::Grid(slot)) => if from == Some(slot) { Drop::Nothing } else { Drop::Reorder { to: slot } },
+        (Item::FolderApp, Where::Grid(slot)) => if from == Some(slot) { Drop::Nothing } else { Drop::Reorder { to: slot } },
+        (Item::FolderApp, Where::Panel) => Drop::Nothing,
+        (Item::FolderApp, Where::Island | Where::LeftIsland | Where::Outside) => Drop::TakeOutOfFolder,
         (Item::Folder, Where::Island | Where::LeftIsland | Where::Outside) => Drop::NotAllowed,
         (Item::Listed, Where::Grid(_)) | (_, Where::Panel) => Drop::Nothing,
         (_, Where::Island) => Drop::PinToDock,
@@ -385,6 +408,16 @@ pub fn apply_tile_move(file_len: usize, tiles: &[Vec<usize>], from: usize, to: u
         }
     }
     out
+}
+
+/// The new order of the pin FILE after app `from` inside folder tile `folder_tile` is dropped at slot `to` of that folder (issue
+/// 3990). The folder's shown pins trade places among the file positions they already occupy, so the folder stays in its grid slot and
+/// uninstalled pins or other tiles stay untouched.
+pub fn apply_folder_move(file_len: usize, tiles: &[Vec<usize>], folder_tile: usize, from: usize, to: usize) -> Vec<usize> {
+    let Some(members) = tiles.get(folder_tile) else {
+        return (0..file_len).collect();
+    };
+    apply_move(file_len, members, from, to)
 }
 
 /// A folder name not taken by any pin: "Klasör" ("Folder"), then "Klasör 2", "Klasör 3" ... (`base` is the word in the user's language).
@@ -679,6 +712,7 @@ fn ini_text(bytes: &[u8]) -> String {
 }
 
 /// A resource string reference (`@file,-id`) as text, by the shell's own loader. No COM, any thread.
+#[cfg(windows)]
 fn resolve_resource(reference: &str) -> Option<String> {
     use windows::Win32::UI::Shell::SHLoadIndirectString;
     use windows::core::PCWSTR;
@@ -686,6 +720,10 @@ fn resolve_resource(reference: &str) -> Option<String> {
     let mut buf = [0u16; 260];
     unsafe { SHLoadIndirectString(PCWSTR(from.as_ptr()), &mut buf, None).ok()? };
     Some(crate::wide::from_wide(&buf)).filter(|s| !s.is_empty())
+}
+#[cfg(not(windows))]
+fn resolve_resource(_reference: &str) -> Option<String> {
+    None
 }
 
 fn collect_shortcuts(dir: &Path, depth: u32, out: &mut Vec<Listed>) {
@@ -899,10 +937,11 @@ fn find_on_dock(file: &PinFile, p: &PinnedApp) -> Option<(bool, usize)> {
             if pin.aumid.is_some() {
                 return false;
             }
-            match &pin.exe {
+            let program = match &pin.exe {
                 Some(e) => e.to_lowercase() == exe,
                 None => matches!(&pin.launch, super::ownpins::LaunchRec::Exe { path, .. } if path.to_string_lossy().to_lowercase() == exe),
-            }
+            };
+            program && !super::ownpins::other_arguments(pin, &p.launch)
         };
         if let Some(i) = file.pins.iter().position(same_exe) {
             return Some((false, i));
@@ -1074,6 +1113,45 @@ mod folder_tests {
         assert!(!rename_folder(&mut pins, "Folder", "  "), "empty");
         assert!(rename_folder(&mut pins, "Folder", "Games"));
         assert_eq!(pins[0].folder.as_deref(), Some("Games"));
+    }
+
+    #[test]
+    fn an_app_in_an_open_folder_reorders_within_it_and_leaves_when_dropped_outside_the_card() {
+        let pins = vec![
+            pin("x", None),
+            pin("a", Some("Tools")),
+            pin("gone", Some("Tools")),
+            pin("b", Some("Tools")),
+            pin("y", None),
+            pin("c", Some("Tools")),
+        ];
+        // "gone" is not installed: shown positions of "Tools" are [1, 3, 5]
+        let shown = vec![0, 1, 3, 4, 5];
+        let t = tiles(&pins, &shown);
+        assert_eq!(t[1], vec![1, 3, 5]);
+        // move "c" (slot 2) to the front (slot 0) of "Tools"
+        let moved = permuted(&pins, &apply_folder_move(pins.len(), &t, 1, 2, 0));
+        assert_eq!(
+            moved.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(),
+            ["x", "c", "gone", "a", "y", "b"],
+            "only the shown apps of the folder trade places; uninstalled and other pins stay put"
+        );
+        // the folder keeps its place in the grid and now starts with "c"
+        let t2 = tiles(&moved, &shown);
+        assert_eq!(t2[1], vec![1, 3, 5]);
+
+        let grid = Grid { origin: (100.0, 100.0), cell: (80.0, 80.0), cols: 4, rows: 1, first: 0, count: 3 };
+        let card = (84.0, 40.0, 352.0, 156.0);
+        assert_eq!(where_in_folder((110.0, 110.0), card, Some(grid)), Where::Grid(0));
+        assert_eq!(where_in_folder((270.0, 110.0), card, Some(grid)), Where::Grid(2));
+        // on the card's title bar (inside card, outside grid): nothing happens
+        assert_eq!(where_in_folder((150.0, 60.0), card, Some(grid)), Where::Panel);
+        assert_eq!(drop_for(Item::FolderApp, Where::Panel, Some(0), true), Drop::Nothing);
+        assert_eq!(drop_for(Item::FolderApp, Where::Grid(0), Some(0), true), Drop::Nothing);
+        assert_eq!(drop_for(Item::FolderApp, Where::Grid(2), Some(0), true), Drop::Reorder { to: 2 });
+        // outside the card: taken out of the folder
+        assert_eq!(where_in_folder((20.0, 20.0), card, Some(grid)), Where::Outside);
+        assert_eq!(drop_for(Item::FolderApp, Where::Outside, Some(0), true), Drop::TakeOutOfFolder);
     }
 }
 
@@ -1403,6 +1481,7 @@ mod tests {
         Listed { path: PathBuf::from(path), shown: shown.map(str::to_string) }
     }
 
+    #[cfg(windows)]
     #[test]
     fn a_shortcut_is_found_by_the_apps_name_without_regard_to_case_and_the_users_own_wins() {
         let files = vec![
@@ -1422,6 +1501,7 @@ mod tests {
         assert_eq!(pick_shortcut(&[], "Paint"), None);
     }
 
+    #[cfg(windows)]
     #[test]
     fn a_shared_shortcut_name_is_settled_by_the_target_it_starts() {
         // Issue 2889 has two vendors each shipping a Configurator shortcut for a different program.
@@ -1459,6 +1539,7 @@ mod tests {
         assert_eq!(ini_text(b"[LocalizedFileNames]"), "[LocalizedFileNames]");
     }
 
+    #[cfg(windows)]
     #[test]
     fn a_resource_name_is_loaded_from_windows_own_files() {
         // a reference into Windows' own resources gives some text; a reference to nothing gives none

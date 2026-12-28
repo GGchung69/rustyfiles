@@ -140,6 +140,69 @@ pub fn wait_for_new_window(program: &Path, known: &HashSet<isize>, limit: Durati
     }
 }
 
+/// What a window that has just come is to a caller that moves an app's first window (issue 5627).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Opened {
+    /// Not the app's real window, which comes after it: a splash screen (a popup window with neither a title bar nor a sizing
+    /// frame; a splash that is no popup is not told from a real window), or a window that is gone again already.
+    Passing,
+    /// It stays where it is: it stands on the wished monitor, or it covers its whole monitor and is not maximised (a game, which
+    /// may have changed the screen mode).
+    Stay,
+    /// It is to go to the wished monitor, which has this number.
+    Move(u32),
+}
+
+/// [`Opened`] of this window for a caller that wants it on the monitor `wished` (its handle), by the Dock's own full-screen rule.
+/// The monitors are listed once for all of it. Not for the UI thread.
+#[cfg(windows)]
+pub fn opened(hwnd: isize, wished: isize) -> Opened {
+    let _aware = super::system::aware_thread();
+    let Some(info) = super::fullscreen::window_info(windows::Win32::Foundation::HWND(hwnd as *mut _)) else { return Opened::Passing };
+    let (all, on) = (screens(), monitors::monitor_of_window(hwnd));
+    if all.iter().any(|s| Some(s.handle) == on && super::fullscreen::is_fullscreen(Some(&info), s.rect)) {
+        Opened::Stay
+    } else if !info.caption && info.borderless_popup {
+        Opened::Passing
+    } else {
+        all.iter().find(|s| s.handle == wished && on != Some(wished)).map_or(Opened::Stay, |s| Opened::Move(s.number))
+    }
+}
+
+/// [`Opened`] on Linux: there is no window move, so a window stays where it opened.
+#[cfg(not(windows))]
+pub fn opened(_hwnd: isize, _wished: isize) -> Opened {
+    Opened::Stay
+}
+
+/// The visible top-level windows there are now, those of the other virtual desktops too: taken BEFORE an app is started, so that
+/// no window that was there is taken for its new one. Unlike [`known_windows`] it asks nothing of the windows themselves (no title,
+/// no program), so a window that does not answer cannot hold up the start (issue 1711).
+#[cfg(windows)]
+pub fn windows_before_start() -> HashSet<isize> {
+    use windows::Win32::Foundation::{HWND, LPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{EnumWindows, IsWindowVisible};
+    unsafe extern "system" fn each(h: HWND, l: LPARAM) -> windows::core::BOOL {
+        if unsafe { IsWindowVisible(h) }.as_bool() {
+            // SAFETY: `l` is the address of the set on the caller's stack, alive during EnumWindows.
+            unsafe { &mut *(l.0 as *mut HashSet<isize>) }.insert(h.0 as isize);
+        }
+        true.into()
+    }
+    let mut out = HashSet::new();
+    // SAFETY: `out` lives on this stack frame through EnumWindows, which calls back on this thread only.
+    unsafe {
+        let _ = EnumWindows(Some(each), LPARAM(&mut out as *mut HashSet<isize> as isize));
+    }
+    out
+}
+
+/// Linux has no visible-window enumeration yet: nothing is known before a start.
+#[cfg(not(windows))]
+pub fn windows_before_start() -> HashSet<isize> {
+    HashSet::new()
+}
+
 /// Converts a `WINDOWPLACEMENT::rcNormalPosition` (workspace coordinates relative to docked appbars) to screen coordinates.
 pub fn workspace_to_screen(r: Rect, monitor_rect: Rect, monitor_work: Rect) -> Rect {
     let dx = monitor_work.left - monitor_rect.left;
@@ -171,6 +234,7 @@ pub fn moved_minimized_rect(normal_wp: Rect, from_rect: Rect, from_work: Rect, t
 
 /// The window as it stands when it is neither minimized nor maximized, and whether it was maximized. It is restored for that (a
 /// minimized window first to what it was before, then, if that was maximized, to its normal place).
+#[cfg(windows)]
 fn restored(hwnd: isize) -> Option<(Rect, bool)> {
     use windows::Win32::Foundation::{HWND, RECT};
     use windows::Win32::UI::WindowsAndMessaging::{GetWindowRect, IsIconic, IsZoomed, SW_RESTORE, ShowWindow};
@@ -189,17 +253,27 @@ fn restored(hwnd: isize) -> Option<(Rect, bool)> {
         Some((Rect::new(r.left, r.top, r.right, r.bottom), was_max))
     }
 }
+#[cfg(not(windows))]
+fn restored(_hwnd: isize) -> Option<(Rect, bool)> {
+    None
+}
 
+#[cfg(windows)]
 fn place(hwnd: isize, r: Rect) -> bool {
     use windows::Win32::Foundation::HWND;
     use windows::Win32::UI::WindowsAndMessaging::{SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPos};
     // SAFETY: a plain call; it fails for a window that is gone or that Windows does not let this process move (an elevated one).
     unsafe { SetWindowPos(HWND(hwnd as *mut _), None, r.left, r.top, r.width().max(1), r.height().max(1), SWP_NOZORDER | SWP_NOACTIVATE).is_ok() }
 }
+#[cfg(not(windows))]
+fn place(_hwnd: isize, _r: Rect) -> bool {
+    false
+}
 
 /// Moves the window to the monitor of that number. False when the window is not the one that was seen any more, there is no such
 /// monitor, or Windows refused (a window of a program that runs as administrator). Not for the UI thread: the window's program is
 /// sent messages and may be slow to answer.
+#[cfg(windows)]
 pub fn move_to_screen(w: WinRef, number: u32) -> bool {
     use windows::Win32::Foundation::{HWND, RECT};
     use windows::Win32::UI::WindowsAndMessaging::{GetWindowPlacement, IsIconic, SW_MAXIMIZE, SetWindowPlacement, ShowWindow, WINDOWPLACEMENT};
@@ -233,9 +307,14 @@ pub fn move_to_screen(w: WinRef, number: u32) -> bool {
     }
     ok
 }
+#[cfg(not(windows))]
+pub fn move_to_screen(_w: WinRef, _number: u32) -> bool {
+    false
+}
 
 /// Brings the window inside the work area of the monitor it is on. A maximized window fits already and is left as it is. False as
 /// for [`move_to_screen`].
+#[cfg(windows)]
 pub fn fit_to_screen(w: WinRef) -> bool {
     use windows::Win32::Foundation::HWND;
     use windows::Win32::UI::WindowsAndMessaging::{IsIconic, IsZoomed, SW_RESTORE, ShowWindow};
@@ -258,6 +337,10 @@ pub fn fit_to_screen(w: WinRef) -> bool {
     let Some((win, _)) = restored(w.hwnd) else { return false };
     let to = fitted_rect(win, work);
     to == win || place(w.hwnd, to)
+}
+#[cfg(not(windows))]
+pub fn fit_to_screen(_w: WinRef) -> bool {
+    false
 }
 
 #[cfg(test)]

@@ -220,6 +220,20 @@ pub fn relaunch_of(_command: &str, _name: Option<String>) -> Option<Relaunch> {
     None
 }
 
+/// Tray recovery uses an exact executable match. A Wayland app id alone is not an executable path.
+pub fn window_for_program_matching(exe: &std::path::Path) -> Option<isize> {
+    let windows = cache().lock().unwrap_or_else(|p| p.into_inner());
+    windows.iter().find_map(|(&id, window)| (window.exe.as_deref() == Some(exe)).then_some(id))
+}
+
+pub fn has_running_windows_for_program(exe: &std::path::Path) -> bool {
+    window_for_program_matching(exe).is_some()
+}
+
+// Neither X11 nor Wayland provides Explorer's tray re-registration message (#4875).
+pub fn hidden_main_window_of(_exe: &std::path::Path) -> Option<isize> { None }
+pub fn request_tray_reregister_for_program(_exe: &std::path::Path) -> usize { 0 }
+
 /// Watches the task list on a background thread and calls `on_change` when the window set, titles or active state change.
 pub fn watch(on_change: impl Fn(Changes) + Send + 'static) -> anyhow::Result<TaskWatch> {
     let (tx, rx) = crossbeam_channel::bounded::<()>(1);

@@ -2,3 +2,6 @@
 
 /// Starts the worker that follows toast windows. No-op on Linux.
 pub fn start() {}
+
+/// Whether banners would be moved. Nothing moves them on Linux; kept for API parity.
+pub fn set_enabled(_on: bool) {}

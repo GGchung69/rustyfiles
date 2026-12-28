@@ -372,6 +372,7 @@ pub mod ctxmenu {
         Items(Vec<PathBuf>),
         One(PathBuf),
         Background(PathBuf),
+        Desktop(PathBuf),
     }
 
     pub fn parse_label(s: &str) -> (String, Option<String>, Option<char>) {
@@ -426,6 +427,9 @@ pub mod default_fm {
     // The default file manager on Linux is the program of `inode/directory` in mimeapps.list, set with `xdg-mime` (issue 2).
     pub const DESKTOP_ID: &str = "com.rustyfiles.linux.desktop";
 
+    /// What the entries written for one user used to say as well; see [`entry_text`].
+    const WINDOW_CLASS_LINE: &str = "StartupWMClass=com.rustyfiles.linux\n";
+
     fn query() -> Option<String> {
         let out = std::process::Command::new("xdg-mime").args(["query", "default", "inode/directory"]).output().ok()?;
         Some(String::from_utf8_lossy(&out.stdout).trim().to_string())
@@ -434,15 +438,18 @@ pub mod default_fm {
 
     fn installed_entry() -> bool {
         let mut roots = vec![dirs::data_dir().unwrap_or_default()];
-        let sys = std::env::var("XDG_DATA_DIRS").unwrap_or_else(|_| "/usr/local/share:/usr/share".into());
+        let sys = crate::openwith::xdg_list("XDG_DATA_DIRS", "/usr/local/share:/usr/share");
         roots.extend(sys.split(':').map(PathBuf::from));
         roots.iter().any(|d| d.join("applications").join(DESKTOP_ID).is_file())
     }
 
     /// The desktop entry, written for this user when no package installed one (a build run from its folder).
+    /// It names no `StartupWMClass`: the package's own `rustyfiles.desktop` names it, and with two entries claiming the window GNOME
+    /// took this one, so a pinned rustyfiles got a second icon in the dock. Alone, this entry is found by its file name, which is the
+    /// window's app id.
     pub fn entry_text(exe: &str) -> String {
         format!(
-            "[Desktop Entry]\nType=Application\nName=RustyFiles\nGenericName=File Manager\nExec=\"{exe}\" %U\nIcon=rustyfiles\nTerminal=false\nCategories=System;FileTools;FileManager;Utility;Core;\nMimeType=inode/directory;\nStartupWMClass=com.rustyfiles.linux\n"
+            "[Desktop Entry]\nType=Application\nName=RustyFiles\nGenericName=File Manager\nExec=\"{exe}\" %U\nIcon=rustyfiles\nTerminal=false\nCategories=System;FileTools;FileManager;Utility;Core;\nMimeType=inode/directory;\n"
         )
     }
 
@@ -460,6 +467,8 @@ pub mod default_fm {
             .map_err(|e| anyhow::anyhow!("xdg-mime (xdg-utils) could not be started: {e}"))?
             .success();
         anyhow::ensure!(ok, "xdg-mime could not set the default file manager");
+        let _ = crate::dbus::filemanager1::install_service(launch);
+        crate::dbus::filemanager1::sync_registration(true);
         Ok(())
     }
 
@@ -483,6 +492,8 @@ pub mod default_fm {
     }
 
     pub fn disable(_classes: &str) -> anyhow::Result<()> {
+        crate::dbus::filemanager1::remove_service();
+        crate::dbus::filemanager1::sync_registration(false);
         let Some(path) = dirs::config_dir().map(|d| d.join("mimeapps.list")) else { return Ok(()) };
         let Ok(text) = std::fs::read_to_string(&path) else { return Ok(()) };
         let new = without_us(&text);
@@ -491,8 +502,16 @@ pub mod default_fm {
         }
         Ok(())
     }
-    pub fn heal(_exe: &str, _classes: &str) -> bool { false }
+    /// At a start: an entry an older version wrote for this user still claims the window (see [`entry_text`]). Only that line goes.
+    pub fn heal(_exe: &str, _classes: &str) -> bool {
+        dirs::data_dir().is_some_and(|d| drop_window_class(&d.join("applications").join(DESKTOP_ID)))
+    }
+    pub(crate) fn drop_window_class(entry: &std::path::Path) -> bool {
+        let Ok(text) = std::fs::read_to_string(entry) else { return false };
+        text.contains(WINDOW_CLASS_LINE) && std::fs::write(entry, text.replace(WINDOW_CLASS_LINE, "")).is_ok()
+    }
     pub fn add_archives(_exe: &str, _classes: &str) -> bool { false }
+    pub fn set_app_icon(_icon: Option<&str>, _classes: &str) -> bool { false }
     pub fn forwarded_recently(_arg: &str) -> bool { false }
     pub fn note_forward(_arg: &str) {}
     pub fn other_folder_handler(_classes: &str) -> Option<OtherHandler> { None }
@@ -535,6 +554,56 @@ pub mod desktop {
         pub fn user_desktop_dir() -> Option<PathBuf> { dirs::home_dir().map(|h| h.join("Desktop")) }
         pub fn public_desktop_dir() -> Option<PathBuf> { None }
     }
+    pub mod monitors {
+        use rf_core::desktop::geom::{Rect, Size};
+        use rf_core::desktop::layout::MonitorSpec;
+
+        #[derive(Debug, Clone, PartialEq, Eq)]
+        pub struct MonitorInfo {
+            pub device_key: String,
+            pub adapter_name: String,
+            pub rect: Rect,
+            pub work: Rect,
+            pub primary: bool,
+            pub dpi: u32,
+            pub scale_percent: u32,
+        }
+
+        impl MonitorInfo {
+            pub fn spec(&self) -> MonitorSpec {
+                MonitorSpec {
+                    device: self.device_key.clone(),
+                    size: Size::new(self.rect.width().max(0) as u32, self.rect.height().max(0) as u32),
+                    scale_percent: self.scale_percent,
+                    work: self.work.offset(-self.rect.left, -self.rect.top).intersect(&Rect::from_size(0, 0, self.rect.width().max(0) as u32, self.rect.height().max(0) as u32)),
+                    primary: self.primary,
+                    rect: self.rect,
+                }
+            }
+        }
+
+        pub fn ensure_unique_keys(_monitors: &mut [MonitorInfo]) {}
+
+        /// The displays the dock knows about, primary first.
+        pub fn list() -> Vec<MonitorInfo> {
+            crate::dock::monitors::displays()
+                .into_iter()
+                .map(|d| {
+                    let r = d.info.rect;
+                    let w = d.info.work;
+                    MonitorInfo {
+                        device_key: d.name.clone(),
+                        adapter_name: d.name,
+                        rect: Rect::new(r.left, r.top, r.right, r.bottom),
+                        work: Rect::new(w.left, w.top, w.right, w.bottom),
+                        primary: d.primary,
+                        dpi: d.info.dpi,
+                        scale_percent: (d.info.dpi * 100 + 48) / 96,
+                    }
+                })
+                .collect()
+        }
+    }
 }
 
 pub mod desktop_colour {
@@ -574,14 +643,19 @@ pub mod dnd {
     pub fn drag_asked() {}
     pub fn our_drag_running() -> bool { false }
     pub fn drag_out(_owner: isize, _ui_thread: u32, _paths: &[PathBuf]) -> anyhow::Result<DropEffect> { Ok(DropEffect(0)) }
+    pub fn drag_out_with_picture(_owner: isize, _ui_thread: u32, _paths: &[PathBuf], _picture: Option<(crate::thumbs::Bgra, (i32, i32))>) -> anyhow::Result<DropEffect> { Ok(DropEffect(0)) }
     pub fn drag_out_copy_only(_owner: isize, _ui_thread: u32, _paths: &[PathBuf]) -> anyhow::Result<DropEffect> { Ok(DropEffect(0)) }
+    pub fn mark_copy_only(_items: &[PathBuf], _for_how_long: std::time::Duration) {}
     pub fn drag_out_deferred(
         _owner: isize,
         _ui_thread: u32,
+        _members: Vec<PathBuf>,
         _ready: std::thread::JoinHandle<anyhow::Result<Vec<PathBuf>>>,
+        _cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
     ) -> anyhow::Result<DropEffect> {
         Ok(DropEffect(0))
     }
+    pub fn drag_out_large(_owner: isize, _ui_thread: u32, _members: Vec<PathBuf>) -> anyhow::Result<DropEffect> { Ok(DropEffect(0)) }
     pub fn is_invalid_drop(sources: &[PathBuf], dest: &Path) -> bool {
         if sources.is_empty() {
             return true;
@@ -627,6 +701,9 @@ pub mod dock {
         #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
         #[serde(rename_all = "lowercase")]
         pub enum DockEdge { #[default] Bottom, Top, Left, Right }
+        impl DockEdge {
+            pub fn is_vertical(self) -> bool { matches!(self, DockEdge::Left | DockEdge::Right) }
+        }
         #[derive(Debug, Clone, Copy, Default)]
         pub struct Rect { pub left: i32, pub top: i32, pub right: i32, pub bottom: i32 }
         impl Rect {
@@ -642,6 +719,7 @@ pub mod dock {
         }
         pub fn set_radius(_r: f32) {}
         pub fn set_edge_gap(_g: f32) {}
+        pub fn set_icon_gap(_g: f32) {}
         pub fn margin_bottom() -> f32 { 4.0 }
     }
     pub mod magnify {
@@ -826,6 +904,8 @@ pub mod folder_custom {
     pub fn folder_icon_info(_dir: &Path) -> Option<FolderIcon> { None }
     pub fn pick_icon(_owner: isize, _file: &str, _index: i32) -> Option<(String, i32)> { None }
     pub fn set_folder_icon(_dir: &Path, _icon: Option<(&str, i32)>) -> anyhow::Result<()> { Ok(()) }
+    pub fn folder_tags(_dir: &Path) -> Vec<String> { Vec::new() }
+    pub fn set_folder_tags(_dir: &Path, _tags: &[String]) -> anyhow::Result<()> { Ok(()) }
     pub fn icon_on_another_computer(_icon: &Path, _from: Option<&Path>) -> bool { false }
 }
 
@@ -868,7 +948,7 @@ pub mod glass {
     pub enum CaptureMode { #[default] Off, Affinity, Legacy }
     #[derive(Debug, Clone, PartialEq, Eq, Default)]
     pub enum GlassState { #[default] Off, Starting, Running, Failed(String) }
-    #[derive(Debug, Clone, Copy, PartialEq)] 
+    #[derive(Debug, Clone, Copy, PartialEq)]
     pub struct LookParams {
         pub frost: f32,
         pub tint: f32,
@@ -1059,19 +1139,35 @@ pub mod internet_shortcut {
     #[derive(Debug, Clone, Default)]
     pub struct InternetShortcut {
         pub url: String,
+        pub icon: Option<(String, i32)>,
     }
     pub fn read(path: &Path) -> Result<InternetShortcut, String> {
         let txt = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
+        let mut url = String::new();
+        let mut icon_file = None;
+        let mut icon_index = 0;
         for line in txt.lines() {
-            if let Some(u) = line.trim().strip_prefix("URL=") {
-                return Ok(InternetShortcut { url: u.trim().to_string() });
+            let trimmed = line.trim();
+            if let Some(u) = trimmed.strip_prefix("URL=") {
+                url = u.trim().to_string();
+            } else if let Some(f) = trimmed.strip_prefix("IconFile=") {
+                let f = f.trim();
+                if !f.is_empty() {
+                    icon_file = Some(f.to_string());
+                }
+            } else if let Some(i) = trimmed.strip_prefix("IconIndex=") {
+                icon_index = i.trim().parse::<i32>().unwrap_or(0);
             }
         }
-        Ok(InternetShortcut::default())
+        Ok(InternetShortcut { url, icon: icon_file.map(|f| (f, icon_index)) })
     }
-    pub fn save(path: &Path, _shortcut: &InternetShortcut, url: &str) -> Result<InternetShortcut, String> {
-        std::fs::write(path, format!("[InternetShortcut]\nURL={url}\n")).map_err(|e| e.to_string())?;
-        Ok(InternetShortcut { url: url.to_string() })
+    pub fn save(path: &Path, _shortcut: &InternetShortcut, url: &str, icon: Option<(&str, i32)>) -> Result<InternetShortcut, String> {
+        let mut body = format!("[InternetShortcut]\nURL={url}\n");
+        if let Some((file, index)) = icon {
+            body.push_str(&format!("IconFile={file}\nIconIndex={index}\n"));
+        }
+        std::fs::write(path, body).map_err(|e| e.to_string())?;
+        Ok(InternetShortcut { url: url.to_string(), icon: icon.map(|(f, i)| (f.to_string(), i)) })
     }
 }
 
@@ -1192,6 +1288,7 @@ pub mod keys {
     pub fn ctrl_down() -> bool { false }
     pub fn alt_down() -> bool { false }
     pub fn left_button_down() -> bool { false }
+    pub fn let_go_of_stale_modifiers() -> bool { false }
     pub fn shifted_char(_vk: u16) -> Option<String> { None }
     pub fn unshifted_char(_vk: u16) -> Option<String> { None }
 }
@@ -1216,8 +1313,8 @@ pub mod localized {
     pub fn is_known(_p: &Path) -> bool { false }
     // (a network place GVfs connected is "docs on nas" in the breadcrumb and the tab title, not its mount folder's
     // "smb-share:server=nas,share=docs")
-    pub fn folder_label(p: &Path, _attrs: Option<u32>) -> Option<std::sync::Arc<str>> { crate::gvfs::mount_label(p).map(Into::into) }
-    pub fn label_if_known(p: &Path) -> Option<std::sync::Arc<str>> { crate::gvfs::mount_label(p).map(Into::into) }
+    pub fn folder_label(p: &Path, _attrs: Option<u32>) -> Option<std::sync::Arc<str>> { crate::gvfs::mount_label(p).or_else(|| crate::kio::mount_label(p)).map(Into::into) }
+    pub fn label_if_known(p: &Path) -> Option<std::sync::Arc<str>> { crate::gvfs::mount_label(p).or_else(|| crate::kio::mount_label(p)).map(Into::into) }
     pub fn warm<I: IntoIterator<Item = PathBuf>>(_dirs: I) -> usize { 0 }
 }
 
@@ -1233,6 +1330,9 @@ pub mod nameindex {
         &[".git", "node_modules", "target", ".cache", "__pycache__"]
     }
     pub fn set_excluded(dirs: &[PathBuf]) { crate::indexer::set_excluded(dirs); }
+    /// (none to switch off: what else is left out is KDE's setting)
+    pub fn optional_excluded_names() -> &'static [&'static str] { &[] }
+    pub fn set_let_in(_names: &[String]) {}
 }
 
 pub mod neighbours {
@@ -1256,8 +1356,11 @@ pub mod network {
         pub remark: String,
         pub printer: bool,
     }
-    pub fn server_root(_p: &Path) -> Option<String> { None }
-    pub fn shares(_server: &str) -> std::io::Result<Vec<Share>> { Ok(Vec::new()) }
+    pub fn server_root(p: &Path) -> Option<String> { crate::gvfs::server_root(p) }
+    pub fn shares(server: &str) -> std::io::Result<Vec<Share>> {
+        crate::gvfs::shares(server, None, std::time::Duration::from_secs(30))
+            .map(|shares| shares.into_iter().map(|name| Share { name, remark: String::new(), printer: false }).collect())
+    }
     /// The link toward the outside and its rate in Mbit/s, as on Windows: the interface of the default route
     /// (/proc/net/route), Wi-Fi when it has a `wireless` folder in sysfs (its transmit rate from `iw`), else Ethernet's
     /// `speed`. Issue 2: Ferry's speed estimate had no link to start from on Linux.
@@ -1293,7 +1396,7 @@ pub mod network {
         assert_eq!(wifi_rate("Not connected.\n"), None);
     }
     /// Linux: the network places GVfs has connected ("docs on nas"), in the sidebar's Network section.
-    pub fn network_shortcuts() -> Vec<(String, PathBuf)> { crate::gvfs::mounts() }
+    pub fn network_shortcuts() -> Vec<(String, PathBuf)> { [crate::gvfs::mounts(), crate::kio::mounts()].concat() }
     pub fn map_drive_dialog(_owner: isize) {}
     pub fn disconnect_drive_dialog(_owner: isize) {}
     /// The Windows windows the Network menu starts. Linux has none of them: the menu's items do nothing here.
@@ -1317,6 +1420,13 @@ pub mod overlays {
     use std::sync::atomic::AtomicBool;
     pub fn indexes(_dir: &Path, _names: Vec<String>, _cancel: Arc<AtomicBool>) -> Vec<(String, i32)> { Vec::new() }
     pub fn picture(_index: i32, _size: u32) -> Option<crate::thumbs::Bgra> { None }
+}
+
+pub mod syncstatus {
+    use std::path::Path;
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+    pub fn read(_dir: &Path, _names: Vec<String>, _cancel: Arc<AtomicBool>) -> Vec<(String, rf_core::syncstate::SyncStatus)> { Vec::new() }
 }
 
 pub mod pkgverbs {
@@ -1386,84 +1496,6 @@ pub mod preview_host {
     pub fn media_reposition(_rect: [i32; 4]) {}
     pub fn media_state() -> Option<MediaState> { None }
     pub fn media_set_sound(_volume: f32, _muted: bool) {}
-}
-
-pub mod propcols {
-    use std::path::{Path, PathBuf};
-    use std::sync::Arc;
-    use std::sync::atomic::AtomicBool;
-    use std::time::Duration;
-    use rf_core::propcols::{PropCell, PropKind};
-
-    pub const COMMENT: &str = "System.Comment";
-    pub const LINK_TARGET: &str = "System.Link.TargetParsingPath";
-
-    #[derive(Debug, Clone)]
-    pub struct PropInfo {
-        pub canonical: String,
-        pub display: String,
-        pub kind: PropKind,
-        pub default_width: u16,
-        pub multiple: bool,
-    }
-
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub enum Listing { Viewable, Column }
-
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub enum ReadFail { Timeout, Unavailable, OnlineOnly }
-
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub enum BatchEnd { Finished, Cancelled, Stalled }
-
-    pub trait PropSource: Send + Sync {
-        fn read(&self, path: &Path, names: &[Arc<str>]) -> Result<Vec<PropCell>, ReadFail>;
-    }
-
-    pub struct SystemSource;
-    impl SystemSource {
-        pub fn new(_limit: Duration) -> Self { Self }
-        pub fn with_flags(_limit: Duration, _flags: i32) -> Self { Self }
-    }
-    impl PropSource for SystemSource {
-        fn read(&self, _path: &Path, _names: &[Arc<str>]) -> Result<Vec<PropCell>, ReadFail> {
-            Err(ReadFail::Unavailable)
-        }
-    }
-
-    #[derive(Debug, Clone)]
-    pub struct QueueJob {
-        pub path: PathBuf,
-        pub size: u64,
-        pub modified_ms: i64,
-    }
-
-    pub struct Done {
-        pub job: QueueJob,
-        pub names: Arc<[Arc<str>]>,
-        pub result: Result<Vec<PropCell>, ReadFail>,
-    }
-
-    pub struct ReadQueue;
-    impl ReadQueue {
-        pub fn new(_src: Arc<dyn PropSource>, _sink: impl Fn(Done) + Send + Sync + 'static) -> Self { Self }
-        pub fn replace(&self, _names: Arc<[Arc<str>]>, _jobs: Vec<QueueJob>) {}
-        pub fn clear(&self) {}
-        pub fn waiting(&self) -> usize { 0 }
-        pub fn paused(&self) -> bool { false }
-    }
-
-    pub fn list_properties(_which: Listing) -> Vec<PropInfo> { Vec::new() }
-    pub fn describe(names: &[Arc<str>]) -> Vec<Option<PropInfo>> { vec![None; names.len()] }
-    pub fn read_batch<T>(
-        _src: &dyn PropSource,
-        _jobs: impl IntoIterator<Item = (T, PathBuf)>,
-        _names: &[Arc<str>],
-        _cancel: &AtomicBool,
-        _on_result: impl FnMut(T, Result<Vec<PropCell>, ReadFail>),
-    ) -> BatchEnd {
-        BatchEnd::Finished
-    }
 }
 
 pub mod recycle_settings {
@@ -1743,7 +1775,15 @@ pub mod shellfolder {
     pub fn display_name(_parsing: &str) -> Option<String> { None }
     pub fn parent(_parsing: &str) -> Option<Place> { None }
     pub fn devices() -> Vec<ShellChild> { Vec::new() }
-    pub fn list(_parsing: &str, _cancel: &dyn Fn() -> bool, _on_batch: &mut dyn FnMut(Vec<ShellChild>)) -> anyhow::Result<usize> { Ok(0) }
+    /// Linux has one shell folder: Network, the computers that announce themselves (discovery.rs). A computer's `parsing`
+    /// is its `smb://` address, which the app connects when it is opened.
+    pub fn list(parsing: &str, cancel: &dyn Fn() -> bool, on_batch: &mut dyn FnMut(Vec<ShellChild>)) -> anyhow::Result<usize> {
+        if !parsing.eq_ignore_ascii_case(NETWORK) {
+            return Ok(0);
+        }
+        let child = |c: crate::discovery::Computer| ShellChild { name: c.name, parsing: c.uri, is_folder: true, fs_path: None, size: None, modified_ms: None, created_ms: None };
+        crate::discovery::computers(cancel, &mut |found| on_batch(found.into_iter().map(child).collect()))
+    }
     pub fn to_lines(_children: &[ShellChild]) -> String { String::new() }
     pub fn from_lines(_s: &str) -> Vec<ShellChild> { Vec::new() }
     pub fn copy_out(_sources: &[String], _dest: &std::path::Path) -> anyhow::Result<bool> { Ok(false) }
@@ -1869,17 +1909,12 @@ pub mod stayup {
     pub fn forget(_hwnd: isize) {}
 }
 
+// The dock and the switcher order the same windows and fit the same previews (#4875).
+#[path = "../../rf-win/src/switcher"]
 pub mod switcher {
-    pub mod layout {
-        pub fn fit_picture(src: (i32, i32), boxr: crate::dock::layout::Rect) -> crate::dock::layout::Rect {
-            if src.0 <= 0 || src.1 <= 0 {
-                return boxr;
-            }
-            let k = (boxr.width() as f32 / src.0 as f32).min(boxr.height() as f32 / src.1 as f32).min(1.0);
-            let (w, h) = (((src.0 as f32 * k).round() as i32).max(1), ((src.1 as f32 * k).round() as i32).max(1));
-            crate::dock::layout::Rect::from_xywh(boxr.left + (boxr.width() - w) / 2, boxr.top + (boxr.height() - h) / 2, w, h)
-        }
-    }
+    pub mod mru;
+    pub mod rules;
+    pub mod layout;
     pub mod activate {
         pub trait ActivateOps {}
         #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1903,7 +1938,7 @@ pub mod switcher {
     pub mod source {
         use std::path::PathBuf;
         pub fn exe_of(_pid: u32) -> Option<PathBuf> { None }
-        pub fn is_on_current_virtual_desktop(_h: isize) -> bool { true }
+        pub fn launch_may_use(_h: isize) -> bool { true }
     }
     pub mod thumbs {
         use crate::dock::layout::Rect;
@@ -1989,6 +2024,7 @@ pub mod sysparams {
 
 pub mod taskbar_autohide {
     pub const NOTE_FILE: &str = "taskbar-autohide-before";
+    pub const RELEASE_ARG: &str = "--release-taskbar-autohide";
 }
 pub mod taskbar_hide {
     use std::path::{Path, PathBuf};
@@ -2003,11 +2039,7 @@ pub mod taskbar_hide {
     pub fn stale_record_present(_state_dir: &Path) -> bool { false }
 }
 
-pub mod taskbar_progress {
-    #[derive(Debug, Clone, Copy, PartialEq)]
-    pub enum State { None, Busy, Normal(f32), Paused(f32), Error(f32) }
-    pub fn set(_hwnd: isize, _state: State) {}
-}
+pub use crate::dbus::taskbar_progress;
 
 pub mod tray {
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2023,569 +2055,11 @@ pub mod tray {
     pub fn set_handler(_f: impl Fn(TrayEvent) + Send + 'static) {}
     pub fn show(_labels: Labels) {}
     pub fn hide() {}
+    pub fn leave() {}
     pub fn set_icon_file(_file: Option<&str>) {}
     pub fn set_icon_resource(_id: u16) {}
     pub fn notify(title: &str, body: &str) {
         let _ = std::process::Command::new("notify-send").args(["--app-name=RustyFiles", title, body]).spawn();
-    }
-}
-
-pub mod tray_wire {
-    use std::fmt;
-
-    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
-    pub struct Point {
-        pub x: i32,
-        pub y: i32,
-    }
-
-    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
-    pub struct Rect {
-        pub left: i32,
-        pub top: i32,
-        pub right: i32,
-        pub bottom: i32,
-    }
-
-    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-    pub struct WireGuid(pub [u8; 16]);
-
-    impl WireGuid {
-        pub fn is_zero(&self) -> bool {
-            self.0 == [0u8; 16]
-        }
-        pub fn from_parts(d1: u32, d2: u16, d3: u16, d4: [u8; 8]) -> WireGuid {
-            let mut b = [0u8; 16];
-            b[0..4].copy_from_slice(&d1.to_le_bytes());
-            b[4..6].copy_from_slice(&d2.to_le_bytes());
-            b[6..8].copy_from_slice(&d3.to_le_bytes());
-            b[8..16].copy_from_slice(&d4);
-            WireGuid(b)
-        }
-    }
-
-    impl Default for WireGuid {
-        fn default() -> Self {
-            WireGuid([0; 16])
-        }
-    }
-
-    impl fmt::Display for WireGuid {
-        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            let b = &self.0;
-            write!(
-                f,
-                "{{{:08X}-{:04X}-{:04X}-{:02X}{:02X}-{:02X}{:02X}{:02X}{:02X}{:02X}{:02X}}}",
-                u32::from_le_bytes([b[0], b[1], b[2], b[3]]),
-                u16::from_le_bytes([b[4], b[5]]),
-                u16::from_le_bytes([b[6], b[7]]),
-                b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]
-            )
-        }
-    }
-
-    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
-    pub enum IconVersion {
-        #[default]
-        V0,
-        V3,
-        V4,
-    }
-
-    impl IconVersion {
-        pub fn from_raw(v: u32) -> Option<IconVersion> {
-            match v {
-                0 => Some(IconVersion::V0),
-                3 => Some(IconVersion::V3),
-                4 => Some(IconVersion::V4),
-                _ => None,
-            }
-        }
-        pub fn raw(self) -> u32 {
-            match self {
-                IconVersion::V0 => 0,
-                IconVersion::V3 => 3,
-                IconVersion::V4 => 4,
-            }
-        }
-        pub fn at_least_v3(self) -> bool {
-            !matches!(self, IconVersion::V0)
-        }
-    }
-
-    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-    pub enum IconKey {
-        Guid(WireGuid),
-        Wnd { hwnd: u32, uid: u32 },
-    }
-
-    pub fn sign_extend_handle(h: u32) -> isize {
-        h as i32 as isize
-    }
-
-    pub mod click {
-        use super::{IconVersion, Point};
-
-        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-        pub enum HostEvent {
-            LeftClick,
-            DoubleClick,
-            RightClick,
-            MiddleClick,
-            HoverIn,
-            HoverMove,
-            HoverOut,
-            KeyboardSelect,
-            ContextMenuKey,
-            BalloonShown,
-            BalloonHidden,
-            BalloonTimedOut,
-            BalloonClicked,
-        }
-
-        #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
-        pub struct ClickOptions {
-            pub rich_popups: bool,
-        }
-
-        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-        pub struct IconRef {
-            pub uid: u32,
-            pub version: IconVersion,
-        }
-    }
-}
-
-pub mod trayhost {
-    use std::collections::HashMap;
-    use std::path::PathBuf;
-    use std::sync::{Arc, Mutex};
-
-    use super::tray_wire::{self, click::HostEvent, IconKey, IconVersion, Rect as WireRect, WireGuid};
-
-    pub const MAX_ICONS: usize = 256;
-    pub const MAX_ICON_PX: u32 = 64;
-
-    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-    pub struct IconId(pub u64);
-
-    #[derive(Clone, PartialEq, Eq)]
-    pub struct IconBitmap {
-        pub width: u32,
-        pub height: u32,
-        pub bgra: Vec<u8>,
-    }
-    impl IconBitmap {
-        pub fn new(width: u32, height: u32, bgra: Vec<u8>) -> Option<IconBitmap> {
-            let ok = (1..=MAX_ICON_PX).contains(&width) && (1..=MAX_ICON_PX).contains(&height) && bgra.len() == (width * height * 4) as usize;
-            ok.then_some(IconBitmap { width, height, bgra })
-        }
-    }
-    impl std::fmt::Debug for IconBitmap {
-        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            write!(f, "IconBitmap({}x{})", self.width, self.height)
-        }
-    }
-
-    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-    pub struct Changes(pub u8);
-    impl Changes {
-        pub const IMAGE: u8 = 1;
-        pub const TIP: u8 = 2;
-        pub const STATE: u8 = 4;
-        pub const VERSION: u8 = 8;
-        pub const CALLBACK: u8 = 16;
-        pub const OWNER: u8 = 32;
-        pub fn has(self, bit: u8) -> bool { self.0 & bit != 0 }
-        pub fn is_empty(self) -> bool { self.0 == 0 }
-    }
-
-    #[derive(Clone, Debug, PartialEq, Eq)]
-    pub struct Balloon {
-        pub seq: u64,
-        pub title: String,
-        pub text: String,
-        pub at_ms: u64,
-    }
-
-    #[derive(Clone, Debug)]
-    pub struct TrayIcon {
-        pub id: IconId,
-        pub key: IconKey,
-        pub hwnd: u32,
-        pub uid: u32,
-        pub callback: Option<u32>,
-        pub version: IconVersion,
-        pub version_known: bool,
-        pub tip: String,
-        pub state: u32,
-        pub image: Option<Arc<IconBitmap>>,
-        pub owner_pid: u32,
-        pub owner_exe: String,
-        pub added_seq: u64,
-        pub generation: u64,
-        pub image_generation: u64,
-        pub balloon: Option<Balloon>,
-    }
-
-    impl TrayIcon {
-        pub fn hidden(&self) -> bool { self.state & 0x80 != 0 }
-        pub fn shared_icon(&self) -> bool { self.state & 0x8000 != 0 }
-        pub fn hwnd_handle(&self) -> isize { tray_wire::sign_extend_handle(self.hwnd) }
-    }
-
-    #[derive(Clone, Debug, Default)]
-    pub struct Snapshot {
-        pub generation: u64,
-        pub icons: Vec<TrayIcon>,
-    }
-
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub enum TrayEvent {
-        Added(IconId),
-        Changed(IconId, Changes),
-        Removed(IconId),
-        Balloon(IconId),
-    }
-
-    pub type OwnerRef = (isize, u32);
-
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub struct ClickRequest {
-        pub id: IconId,
-        pub event: HostEvent,
-        pub cursor: tray_wire::Point,
-        pub icon_top_left: tray_wire::Point,
-        pub opts: tray_wire::click::ClickOptions,
-    }
-
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub enum ClickOutcome {
-        Sent(usize),
-        UnknownIcon,
-        NoCallback,
-        OwnerGone,
-        OwnerChanged,
-        Failed { sent: usize },
-    }
-
-    #[derive(Default)]
-    pub(crate) struct ViewState {
-        pub icons: Vec<TrayIcon>,
-        pub next_id: u64,
-        pub generation: u64,
-        pub owners: HashMap<IconId, OwnerRef>,
-        pub rects: HashMap<IconId, WireRect>,
-        pub fallback: Option<WireRect>,
-        pub log_only: bool,
-    }
-
-    #[derive(Clone, Default)]
-    pub struct TrayView {
-        pub(crate) state: Arc<Mutex<ViewState>>,
-    }
-
-    impl TrayView {
-        pub fn log_only(&self) -> bool {
-            self.state.lock().unwrap_or_else(|p| p.into_inner()).log_only
-        }
-        pub fn snapshot(&self) -> Snapshot {
-            let st = self.state.lock().unwrap_or_else(|p| p.into_inner());
-            Snapshot { generation: st.generation, icons: st.icons.clone() }
-        }
-        pub fn click_expecting(&self, req: &ClickRequest, expect: OwnerRef) -> ClickOutcome {
-            let st = self.state.lock().unwrap_or_else(|p| p.into_inner());
-            let Some(icon) = st.icons.iter().find(|i| i.id == req.id) else { return ClickOutcome::UnknownIcon };
-            let owner = (icon.hwnd_handle(), icon.owner_pid);
-            if owner != expect {
-                return ClickOutcome::OwnerChanged;
-            }
-            if icon.callback.is_none() {
-                return ClickOutcome::NoCallback;
-            }
-            ClickOutcome::Sent(1)
-        }
-        pub fn set_icon_rects(&self, rects: &[(IconId, WireRect)]) {
-            let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
-            st.rects = rects.iter().copied().collect();
-        }
-        pub fn set_fallback_rect(&self, rect: Option<WireRect>) {
-            self.state.lock().unwrap_or_else(|p| p.into_inner()).fallback = rect;
-        }
-    }
-
-    pub mod own_icons {
-        use crate::tray_wire::WireGuid;
-
-        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-        pub enum SystemIcon {
-            Volume,
-            Network,
-            Power,
-        }
-
-        #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-        pub struct OwnButtons {
-            pub volume: bool,
-            pub network: bool,
-            pub power: bool,
-        }
-
-        pub const SECURITY_PROGRAM: &str = "SecurityHealthSystray.exe";
-
-        pub fn is_security_program(owner: Owner<'_>, windows_dir: &str) -> bool {
-            let named = |s: &str| s.replace('/', "\\").rsplit('\\').next().is_some_and(|f| f.trim().eq_ignore_ascii_case(SECURITY_PROGRAM));
-            match owner {
-                Owner::Path(p) => below_dir(p, windows_dir) && named(p),
-                Owner::Name(n) => named(n),
-                Owner::Unknown => false,
-            }
-        }
-
-        impl OwnButtons {
-            pub fn shows(self, icon: SystemIcon) -> bool {
-                match icon {
-                    SystemIcon::Volume => self.volume,
-                    SystemIcon::Network => self.network,
-                    SystemIcon::Power => self.power,
-                }
-            }
-        }
-
-        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-        pub enum Owner<'a> {
-            Path(&'a str),
-            Name(&'a str),
-            Unknown,
-        }
-
-        pub fn system_guid(icon: SystemIcon) -> WireGuid {
-            let last = match icon {
-                SystemIcon::Volume => 0x73u32,
-                SystemIcon::Network => 0x74,
-                SystemIcon::Power => 0x75,
-            };
-            WireGuid::from_parts(0x7820_AE00 | last, 0x23E3, 0x4229, [0x82, 0xC1, 0xE4, 0x1C, 0xB6, 0x7D, 0x5B, 0x9C])
-        }
-
-        pub fn system_icon_of(guid: &WireGuid) -> Option<SystemIcon> {
-            [SystemIcon::Volume, SystemIcon::Network, SystemIcon::Power].into_iter().find(|&i| system_guid(i) == *guid)
-        }
-
-        pub fn below_dir(path: &str, windows_dir: &str) -> bool {
-            let norm = |s: &str| s.trim().replace('/', "\\").to_lowercase();
-            let (p, d) = (norm(path), norm(windows_dir).trim_end_matches('\\').to_string());
-            if d.is_empty() || p.split('\\').any(|part| part == "..") {
-                return false;
-            }
-            p.strip_prefix(&d).is_some_and(|rest| rest.len() > 1 && rest.starts_with('\\'))
-        }
-
-        pub fn is_windows_own(owner: Owner<'_>, windows_dir: &str) -> bool {
-            match owner {
-                Owner::Path(p) => below_dir(p, windows_dir),
-                Owner::Name(n) => n.trim().eq_ignore_ascii_case("explorer.exe"),
-                Owner::Unknown => false,
-            }
-        }
-
-        pub fn duplicate_of(owner: Owner<'_>, guid: Option<&WireGuid>, windows_dir: &str, buttons: OwnButtons) -> Option<SystemIcon> {
-            let icon = system_icon_of(guid?)?;
-            (buttons.shows(icon) && is_windows_own(owner, windows_dir)).then_some(icon)
-        }
-
-        pub fn needs_owner_check(guid: Option<&WireGuid>) -> bool {
-            guid.is_some_and(|g| system_icon_of(g).is_some())
-        }
-    }
-
-    pub mod testkit {
-        use std::collections::HashMap;
-        use std::path::PathBuf;
-        use std::sync::{Arc, Mutex};
-
-        use crossbeam_channel::{Receiver, Sender, unbounded};
-
-        use super::{ClickOutcome, ClickRequest, IconBitmap, IconId, OwnerRef, Snapshot, TrayEvent, TrayIcon, TrayView, ViewState};
-        use crate::tray_wire::{IconKey, IconVersion, Point, WireGuid, click::HostEvent, sign_extend_handle};
-
-        #[derive(Clone, Copy, Debug)]
-        pub struct IconRef {
-            pub hwnd: u32,
-            pub uid: u32,
-            pub guid: Option<WireGuid>,
-        }
-
-        #[derive(Clone, Debug)]
-        pub struct IconSpec {
-            pub hwnd: u32,
-            pub uid: u32,
-            pub pid: u32,
-            pub exe: String,
-            pub tip: String,
-            pub guid: Option<WireGuid>,
-            pub picture: Option<(u32, u32, Vec<u8>)>,
-            pub version: IconVersion,
-        }
-
-        impl IconSpec {
-            pub fn new(hwnd: u32, uid: u32, pid: u32, exe: &str, tip: &str) -> IconSpec {
-                IconSpec { hwnd, uid, pid, exe: exe.to_string(), tip: tip.to_string(), guid: None, picture: None, version: IconVersion::V0 }
-            }
-            pub fn as_ref(&self) -> IconRef {
-                IconRef { hwnd: self.hwnd, uid: self.uid, guid: self.guid }
-            }
-        }
-
-        #[derive(Clone, Default)]
-        pub struct FakeOwners {
-            state: Arc<Mutex<FakeOwnersState>>,
-        }
-
-        #[derive(Default)]
-        struct FakeOwnersState {
-            windows: HashMap<isize, u32>,
-            sent: Vec<(isize, u32, usize, isize)>,
-        }
-
-        impl FakeOwners {
-            pub fn add_window(&self, hwnd: isize, pid: u32) {
-                self.state.lock().unwrap_or_else(|p| p.into_inner()).windows.insert(hwnd, pid);
-            }
-            pub fn remove_window(&self, hwnd: isize) {
-                self.state.lock().unwrap_or_else(|p| p.into_inner()).windows.remove(&hwnd);
-            }
-            pub fn sent(&self) -> Vec<(isize, u32, usize, isize)> {
-                self.state.lock().unwrap_or_else(|p| p.into_inner()).sent.clone()
-            }
-        }
-
-        pub struct FakeHost {
-            pub owners: FakeOwners,
-            pub view: TrayView,
-            pub events: Receiver<TrayEvent>,
-            tx: Sender<TrayEvent>,
-            seq: Mutex<u64>,
-        }
-
-        impl FakeHost {
-            pub fn new(log_only: bool) -> FakeHost {
-                let (tx, rx) = unbounded();
-                let view = TrayView::default();
-                view.state.lock().unwrap_or_else(|p| p.into_inner()).log_only = log_only;
-                FakeHost { owners: FakeOwners::default(), view, events: rx, tx, seq: Mutex::new(0) }
-            }
-
-            pub fn add(&self, spec: &IconSpec) {
-                self.owners.add_window(spec.hwnd as isize, spec.pid);
-                let key = match spec.guid {
-                    Some(g) => IconKey::Guid(g),
-                    None => IconKey::Wnd { hwnd: spec.hwnd, uid: spec.uid },
-                };
-                let mut st = self.view.state.lock().unwrap_or_else(|p| p.into_inner());
-                if let Some(i) = st.icons.iter_mut().find(|i| i.key == key) {
-                    i.tip = spec.tip.clone();
-                    i.owner_pid = spec.pid;
-                    i.owner_exe = spec.exe.clone();
-                    i.version = spec.version;
-                    i.generation += 1;
-                    if let Some((w, h, bgra)) = &spec.picture {
-                        if let Some(bmp) = IconBitmap::new(*w, *h, bgra.clone()) {
-                            i.image = Some(Arc::new(bmp));
-                            i.image_generation += 1;
-                        }
-                    }
-                    let id = i.id;
-                    st.generation += 1;
-                    drop(st);
-                    let _ = self.tx.send(TrayEvent::Changed(id, super::Changes(super::Changes::TIP)));
-                    return;
-                }
-                let id = IconId(st.next_id + 1);
-                st.next_id += 1;
-                let mut seq = self.seq.lock().unwrap_or_else(|p| p.into_inner());
-                *seq += 1;
-                let image = spec.picture.as_ref().and_then(|(w, h, bgra)| IconBitmap::new(*w, *h, bgra.clone()).map(Arc::new));
-                st.icons.push(TrayIcon {
-                    id,
-                    key,
-                    hwnd: spec.hwnd,
-                    uid: spec.uid,
-                    callback: Some(0x8005),
-                    version: spec.version,
-                    version_known: true,
-                    tip: spec.tip.clone(),
-                    state: 0,
-                    image,
-                    owner_pid: spec.pid,
-                    owner_exe: spec.exe.clone(),
-                    added_seq: *seq,
-                    generation: *seq,
-                    image_generation: *seq,
-                    balloon: None,
-                });
-                st.owners.insert(id, (sign_extend_handle(spec.hwnd), spec.pid));
-                st.generation += 1;
-                drop(st);
-                let _ = self.tx.send(TrayEvent::Added(id));
-            }
-
-            fn with_icon(&self, r: IconRef, f: impl FnOnce(&mut TrayIcon)) {
-                let key = match r.guid {
-                    Some(g) => IconKey::Guid(g),
-                    None => IconKey::Wnd { hwnd: r.hwnd, uid: r.uid },
-                };
-                let mut st = self.view.state.lock().unwrap_or_else(|p| p.into_inner());
-                if let Some(i) = st.icons.iter_mut().find(|i| i.key == key) {
-                    i.generation += 1;
-                    let id = i.id;
-                    f(i);
-                    st.generation += 1;
-                    drop(st);
-                    let _ = self.tx.send(TrayEvent::Changed(id, super::Changes(super::Changes::IMAGE)));
-                }
-            }
-
-            pub fn set_tip(&self, r: IconRef, tip: &str) {
-                self.with_icon(r, |i| i.tip = tip.to_string());
-            }
-            pub fn set_picture(&self, r: IconRef, picture: &(u32, u32, Vec<u8>)) {
-                self.with_icon(r, |i| {
-                    if let Some(bmp) = IconBitmap::new(picture.0, picture.1, picture.2.clone()) {
-                        i.image = Some(Arc::new(bmp));
-                        i.image_generation += 1;
-                    }
-                });
-            }
-            pub fn balloon(&self, r: IconRef) {
-                self.with_icon(r, |i| i.balloon = Some(super::Balloon { seq: 1, title: "y".into(), text: "x".into(), at_ms: 0 }));
-            }
-            pub fn set_hidden(&self, r: IconRef, hidden: bool) {
-                self.with_icon(r, |i| {
-                    if hidden { i.state |= 0x80; } else { i.state &= !0x80; }
-                });
-            }
-            pub fn delete(&self, r: IconRef) {
-                let key = match r.guid {
-                    Some(g) => IconKey::Guid(g),
-                    None => IconKey::Wnd { hwnd: r.hwnd, uid: r.uid },
-                };
-                let mut st = self.view.state.lock().unwrap_or_else(|p| p.into_inner());
-                if let Some(pos) = st.icons.iter().position(|i| i.key == key) {
-                    let i = st.icons.remove(pos);
-                    st.owners.remove(&i.id);
-                    st.generation += 1;
-                    drop(st);
-                    let _ = self.tx.send(TrayEvent::Removed(i.id));
-                }
-            }
-            pub fn rects(&self) -> Vec<(i32, i32, i32, i32)> {
-                self.view.state.lock().unwrap_or_else(|p| p.into_inner()).rects.values().map(|r| (r.left, r.top, r.right, r.bottom)).collect()
-            }
-            pub fn sent(&self) -> Vec<(isize, u32, usize, isize)> {
-                self.owners.sent()
-            }
-        }
     }
 }
 
@@ -2936,22 +2410,12 @@ pub mod convert {
 }
 
 pub mod convert_audio {
-    use std::path::{Path, PathBuf};
-    use rf_convert::{AudioFormat, AudioOptions};
-
-    pub fn convert_file(
-        _source: &Path,
-        _format: AudioFormat,
-        _options: &AudioOptions,
-        _on_dest: &dyn Fn(&Path),
-        _progress: &mut dyn FnMut(f32),
-        _cancel: &dyn Fn() -> bool,
-    ) -> anyhow::Result<Option<PathBuf>> {
-        anyhow::bail!("audio conversion is not implemented on Linux yet")
-    }
+    // The conversion itself is ffmpeg's (ffmpeg_audio.rs).
+    pub use crate::ffmpeg_audio::convert_file;
 }
 
 pub mod convert_video {
+    pub use crate::ffmpeg_video::{Reporter, Stopped, available, run};
     pub fn encoders() -> rf_convert::Encoders { rf_convert::Encoders::default() }
     pub fn encoders_cached() -> rf_convert::Encoders { rf_convert::Encoders::default() }
     pub fn default_options() -> rf_convert::VideoOptions { rf_convert::VideoOptions::default() }
@@ -3050,8 +2514,11 @@ pub mod remote {
         if is_sftp(dir_url) { sftp::upload_tree_as(local, dir_url, name) } else { Err(unsupported()) }
     }
     // (as rf-win's remote.rs: an SFTP server tells names apart by case, an FTP server does not)
+    pub fn name_key(dir_url: &str, name: &str) -> String {
+        if is_sftp(dir_url) { name.to_owned() } else { name.to_lowercase() }
+    }
     pub fn same_name(dir_url: &str, a: &str, b: &str) -> bool {
-        if is_sftp(dir_url) { a == b } else { a.to_lowercase() == b.to_lowercase() }
+        name_key(dir_url, a) == name_key(dir_url, b)
     }
     pub fn kept_name(name: &str, is_dir: bool, taken: &dyn Fn(&str) -> bool) -> String {
         let (stem, ext) = match name.rfind('.') {

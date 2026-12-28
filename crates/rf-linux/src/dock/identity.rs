@@ -78,6 +78,10 @@ pub(super) fn store_id(_exe: &Path) -> Option<String> {
     None
 }
 
+pub(super) fn repair_store_id(_exe: &Path) -> Option<String> {
+    None
+}
+
 pub fn process_aumid(_pid: u32) -> Option<String> {
     None
 }

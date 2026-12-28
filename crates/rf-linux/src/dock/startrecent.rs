@@ -121,8 +121,12 @@ pub fn gather(links: &[(i64, PathBuf)], batch: usize, want: usize, mut resolve_b
     out
 }
 
-pub fn recent_candidates() -> Vec<Candidate> {
-    candidates_from_items(crate::recent::items(SCAN))
+pub fn taken_off(c: &Candidate, removed: &[(PathBuf, i64)]) -> bool {
+    removed.iter().any(|(p, at)| c.at_ms <= *at && same(&c.source, &Source::File(p.clone())))
+}
+
+pub fn recent_candidates(wanted: impl Fn(&Candidate) -> bool) -> Vec<Candidate> {
+    candidates_from_items(crate::recent::items(SCAN)).into_iter().filter(wanted).collect()
 }
 
 fn candidates_from_items(items: Vec<(PathBuf, i64)>) -> Vec<Candidate> {

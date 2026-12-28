@@ -44,7 +44,13 @@ pub struct Observation {
 impl Observation {
     /// "12°".
     pub fn text(&self) -> String {
-        temperature_text(self.temp_c)
+        self.text_in(false)
+    }
+
+    /// The temperature in Celsius or Fahrenheit (issue 3632).
+    pub fn text_in(&self, fahrenheit: bool) -> String {
+        let t = if fahrenheit { self.temp_c * 9.0 / 5.0 + 32.0 } else { self.temp_c };
+        temperature_text(t)
     }
 
     /// The glyph for the condition, in Segoe Fluent Icons.
