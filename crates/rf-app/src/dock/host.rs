@@ -3914,8 +3914,8 @@ fn open_island<V: Render + 'static>(
     };
     #[cfg(target_os = "linux")]
     {
-        // X11 dock properties come from island::make_island; the GPUI window itself has no decorations.
-        opts.window_decorations = None;
+        // Ask before mapping too, so composited X11 desktops never flash a title bar (#4875).
+        opts.window_decorations = Some(gpui::WindowDecorations::Client);
     }
     // the view the caller asked for; for a framed island it is the frame's child, not the window's root
     let inner: Rc<RefCell<Option<Entity<V>>>> = Rc::new(RefCell::new(None));
