@@ -1210,10 +1210,12 @@ pub mod power {
         for entry in entries.flatten() {
             let dir = entry.path();
             let kind = read_word(&dir.join("type")).unwrap_or_default();
-            if matches!(kind.as_str(), "Mains" | "USB") {
-                if read_num(&dir.join("online")) == Some(1) {
-                    on_ac = true;
-                }
+            // A keyboard or headset can expose its own battery alongside the laptop's (#4875).
+            if read_word(&dir.join("scope")).as_deref() == Some("Device") || read_num(&dir.join("present")) == Some(0) {
+                continue;
+            }
+            if matches!(kind.as_str(), "Mains" | "USB" | "USB-C" | "Wireless") || kind.starts_with("USB_") {
+                on_ac |= read_num(&dir.join("online")).is_some_and(|v| v != 0);
                 continue;
             }
             if kind != "Battery" || battery.is_some() {
@@ -1235,6 +1237,8 @@ pub mod power {
             };
             let minutes_left = if charging {
                 read_num(&dir.join("time_to_full_now")).map(|s| (s / 60).min(u64::from(u32::MAX)) as u32)
+            } else if !status.eq_ignore_ascii_case("Discharging") {
+                None
             } else if let Some(seconds) = read_num(&dir.join("time_to_empty_now")).filter(|s| *s > 0) {
                 Some((seconds / 60).min(u64::from(u32::MAX)) as u32)
             } else if let (Some(n), Some(r)) = (stored, rate)
@@ -1249,6 +1253,11 @@ pub mod power {
         match battery {
             Some(mut b) => {
                 b.on_ac = on_ac;
+                // Some controllers briefly report discharge at the charging limit. Only the
+                // adapter tells us whether we are unplugged, and its entry may come last.
+                if b.on_ac && !b.charging {
+                    b.minutes_left = None;
+                }
                 b
             }
             None => BatterySnapshot::default(),
@@ -1293,6 +1302,39 @@ pub mod power {
                 read_battery_in(&root),
                 BatterySnapshot { present: true, percent: Some(80), charging: true, on_ac: true, saver: false, minutes_left: None }
             );
+            let _ = std::fs::remove_dir_all(&root);
+        }
+
+        #[test]
+        fn an_idle_charger_is_still_connected_when_the_battery_stops_charging() {
+            let root = scratch("battery-idle");
+            write(&root.join("BAT0/type"), "Battery");
+            write(&root.join("BAT0/capacity"), "96");
+            write(&root.join("BAT0/energy_now"), "43000000");
+            write(&root.join("BAT0/power_now"), "250000");
+            write(&root.join("AC/type"), "USB_PD");
+            write(&root.join("AC/online"), "1");
+            for status in ["Not charging", "Discharging", "Full"] {
+                write(&root.join("BAT0/status"), status);
+                let b = read_battery_in(&root);
+                assert!(b.on_ac && !b.charging);
+                assert_eq!(b.minutes_left, None);
+            }
+            write(&root.join("AC/online"), "0");
+            write(&root.join("BAT0/status"), "Discharging");
+            assert!(!read_battery_in(&root).on_ac);
+            let _ = std::fs::remove_dir_all(&root);
+        }
+
+        #[test]
+        fn a_mouse_and_an_empty_battery_bay_are_not_the_laptop_battery() {
+            let root = scratch("battery-peripherals");
+            write(&root.join("hid/type"), "Battery");
+            write(&root.join("hid/scope"), "Device");
+            write(&root.join("hid/capacity"), "30");
+            write(&root.join("BAT1/type"), "Battery");
+            write(&root.join("BAT1/present"), "0");
+            assert_eq!(read_battery_in(&root), BatterySnapshot::default());
             let _ = std::fs::remove_dir_all(&root);
         }
 
