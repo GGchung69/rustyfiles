@@ -402,14 +402,18 @@ fn show_now(key: String, started: Instant, cx: &mut App) {
         dismiss(cx);
         return;
     }
-    let controls = cx.try_global::<Settings>().is_some_and(|s| s.dock_preview_controls);
+    let controls = !cfg!(target_os = "linux") && cx.try_global::<Settings>().is_some_and(|s| s.dock_preview_controls);
     let grid = preview::grid(alive.len(), work.width() as f32 / scale);
     let cards: Vec<Card> = alive.iter().take(grid.shown).map(|&w| Card { win: w, title: winops::window_title(w.hwnd), minimized: winops::is_minimized(w.hwnd) }).collect();
     // The card's height follows the window's shape, so the shapes are asked BEFORE the window is sized: each source is registered to the
     // (hidden or shown) preview window for a moment, asked and given back (`probe_size`); the windows that get no card stay unknown.
     let probe_started = Instant::now();
     let mut dwm = Dwm;
-    let mut sources: Vec<Option<(i32, i32)>> = cards.iter().map(|c| probe_size(&mut dwm, hwnd, c.win.hwnd, c.minimized)).collect();
+    let mut sources: Vec<Option<(i32, i32)>> = if cfg!(target_os = "linux") {
+        Vec::new()
+    } else {
+        cards.iter().map(|c| probe_size(&mut dwm, hwnd, c.win.hwnd, c.minimized)).collect()
+    };
     sources.resize(alive.len(), None);
     let unknown = sources.iter().take(cards.len()).filter(|s| s.is_none()).count();
     let probe_took = probe_started.elapsed();
@@ -432,6 +436,8 @@ fn show_now(key: String, started: Instant, cx: &mut App) {
         DockEdge::Left => (room(work.right - glass.right), full_h),
     };
     let layout = preview::layout_in(&sources, room_w, room_h);
+    #[cfg(target_os = "linux")]
+    let layout = layout.titles_only();
     let size = layout.size();
     let at = info.anchor_x.round() as i32;
     let rect = match edge {
@@ -757,6 +763,8 @@ impl PreviewView {
         self.let_go_images(cx);
         self.cards = cards;
         self.layout = layout;
+        #[cfg(target_os = "linux")]
+        let icon_small = icon_small.or_else(|| icon.clone());
         self.icon = icon;
         self.icon_small = icon_small;
         self.scale = scale;
@@ -774,7 +782,7 @@ impl PreviewView {
         if self.shown {
             self.hover = pointer.and_then(|p| self.layout.card_at(p)).filter(|i| *i < self.cards.len());
         }
-        if self.popup.is_none() && self.shown {
+        if !cfg!(target_os = "linux") && self.popup.is_none() && self.shown {
             self.popup = Some(PopupGlass::start_dock_panel_thin_rim(self.hwnd, dark, rim_cap()));
             self._watch = Some(glass_watch::watch(cx, |this: &mut Self| this.popup.as_mut()));
         }
@@ -805,6 +813,10 @@ impl PreviewView {
 
     fn refresh_pictures(&mut self, cx: &mut Context<Self>) -> usize {
         self.thumbs = None;
+        if cfg!(target_os = "linux") {
+            cx.notify();
+            return 0;
+        }
         // THE SAME BOX the card is painted with (`Layout::card(i).picture`), in device px. DWM measures its destination from the window's
         // own top left corner. This window has no frame (`island::make_popup`), so that is the client area's corner and the origin
         // reads (0, 0); while it still had the system's invisible frame (8 px at 100 % on the left) the pictures were drawn that far
@@ -956,7 +968,9 @@ impl Render for PreviewView {
                 .flex()
                 .items_center()
                 .gap(px(6.))
-                .child(div().size(px(16.)).flex_shrink_0().when_some(self.icon_small.clone(), |d, img| d.child(gpui::img(img).size(px(16.)))))
+                .child(div().size(px(16.)).flex_shrink_0()
+                    .when_some(self.icon_small.clone(), |d, img| d.child(gpui::img(img).size(px(16.))))
+                    .when(cfg!(target_os = "linux") && self.icon_small.is_none(), |d| d.child(Icon::new(L::AppWindow).size(icon::SM).text_color(secondary))))
                 .child(div().flex_1().min_w_0().truncate().child(title))
                 .child(
                     div()
@@ -1031,7 +1045,7 @@ impl Render for PreviewView {
                             close_window(win, cx);
                         }
                     }))
-                    .child(picture_box)
+                    .when(b.picture_in_card[3] > 0., |d| d.child(picture_box))
                     .child(row)
                     .when(bar_h > 0., |d| d.child(bar)),
             );
