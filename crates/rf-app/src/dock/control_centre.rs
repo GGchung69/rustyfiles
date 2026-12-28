@@ -1468,7 +1468,7 @@ impl CcView {
     /// first; at 8.5 px it was hard to read on the accent, and the glyph had to shrink off centre to make room.
     /// so it was given a better place.)
     #[allow(clippy::too_many_arguments)]
-    fn tile(&self, id: &'static str, icon: L, text: cc_model::TileText, tag: Option<String>, look: &Look, act: TileAct, radio: Option<Switch>, cx: &mut Context<Self>) -> AnyElement {
+    fn tile(&self, id: &'static str, icon: L, compact: bool, text: cc_model::TileText, tag: Option<String>, look: &Look, act: TileAct, radio: Option<Switch>, cx: &mut Context<Self>) -> AnyElement {
         #[cfg(target_os = "linux")]
         let clickable = !matches!(act, TileAct::Page(uri) if !rf_win::dock::desktop::has_page(uri));
         #[cfg(not(target_os = "linux"))]
@@ -1478,11 +1478,12 @@ impl CcView {
         let secondary = look.pal.text_secondary().hsla();
         let focus = self.stop(id, 0, cx);
         let open = matches!(act, TileAct::Detail(d) if self.is_open(d));
+        let size = if compact { 28. } else { 40. };
         let button = match radio {
             Some(kind) => {
                 let stop = self.stop(id, 1, cx);
                 let tip = if text.active { t!("Kapat") } else { t!("Aç") };
-                self.round_button((id, 1usize), icon, 40.0, text.active, look, (Some(&stop), Some(tip))).on_click(cx.listener(move |this, _, _, cx| {
+                self.round_button((id, 1usize), icon, size, text.active, look, (Some(&stop), Some(tip))).on_click(cx.listener(move |this, _, _, cx| {
                     // (the press is the button's: the tile under it does not open)
                     cx.stop_propagation();
                     match kind {
@@ -1491,15 +1492,15 @@ impl CcView {
                     }
                 }))
             }
-            None => self.round_button((id, 1usize), icon, 40.0, text.active, look, (None, None)),
+            None => self.round_button((id, 1usize), icon, size, text.active, look, (None, None)),
         };
         h_flex()
             .id(id)
             .flex_1()
             .min_w_0()
             .h(px(cc_model::TILE_H))
-            .px(px(10.))
-            .gap(px(10.))
+            .px(px(if compact { 6. } else { 10. }))
+            .gap(px(if compact { 6. } else { 10. }))
             .items_center()
             .rounded(px(CARD_R))
             .border_2()
@@ -1531,40 +1532,41 @@ impl CcView {
             .into_any_element()
     }
 
-    fn render_tiles(&self, look: &Look, words: Words, cx: &mut Context<Self>) -> Vec<AnyElement> {
+    fn render_tiles(&self, rows: usize, look: &Look, words: Words, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let net = sysstate::network(cx);
         let tiles = self.tiles_now(cx);
+        let paired = rows < tiles.len();
+        let compact = paired && cfg!(target_os = "linux");
         let mut items: Vec<AnyElement> = Vec::new();
         for t in tiles {
             let act = cc_model::detail_of(t).map_or(TileAct::Page("ms-settings:powersleep"), TileAct::Detail);
             items.push(match t {
                 Tile::Wifi => {
                     let w = self.wifi_now().unwrap_or_default();
-                    self.tile("cc-wifi", cc_model::wifi_icon(&w), cc_model::wifi_text(&w, net.as_ref(), words), None, look, act, Some(Switch::Radio(RadioKind::WiFi)), cx)
+                    self.tile("cc-wifi", cc_model::wifi_icon(&w), compact, cc_model::wifi_text(&w, net.as_ref(), words), None, look, act, Some(Switch::Radio(RadioKind::WiFi)), cx)
                 }
                 Tile::Network => match self.wired_card() {
                     // a wired card: the Ethernet tile, whose button turns it on and off
                     Some(card) => {
                         let on = self.wired_ask.unwrap_or(card.enabled);
                         let text = cc_model::wired_text(on, net.as_ref(), words);
-                        self.tile("cc-network", L::EthernetPort, text, None, look, act, Some(Switch::Wired), cx)
+                        self.tile("cc-network", L::EthernetPort, compact, text, None, look, act, Some(Switch::Wired), cx)
                     }
                     None => {
                         let n = net.clone().unwrap_or_default();
-                        self.tile("cc-network", cc_model::network_icon(network::glyph(&n)), cc_model::network_text(&n, words), None, look, act, None, cx)
+                        self.tile("cc-network", cc_model::network_icon(network::glyph(&n)), compact, cc_model::network_text(&n, words), None, look, act, None, cx)
                     }
                 },
                 Tile::Bluetooth => {
                     let b = self.bt_now().unwrap_or_default();
-                    self.tile("cc-bluetooth", cc_model::bluetooth_icon(&b), cc_model::bluetooth_text(&b, words), None, look, act, Some(Switch::Radio(RadioKind::Bluetooth)), cx)
+                    self.tile("cc-bluetooth", cc_model::bluetooth_icon(&b), compact, cc_model::bluetooth_text(&b, words), None, look, act, Some(Switch::Radio(RadioKind::Bluetooth)), cx)
                 }
                 Tile::Battery => {
                     let b = self.battery.unwrap_or_default();
-                    self.tile("cc-battery", cc_model::battery_icon(&b), cc_model::battery_text(&b, words), None, look, act, None, cx)
+                    self.tile("cc-battery", cc_model::battery_icon(&b), compact, cc_model::battery_text(&b, words), None, look, act, None, cx)
                 }
             });
         }
-        let paired = cc_model::tile_span(items.len(), cfg!(target_os = "linux")) == 1;
         let mut rows = Vec::new();
         let mut it = items.into_iter();
         while let Some(first) = it.next() {
@@ -1643,6 +1645,7 @@ impl CcView {
             self.card(look)
                 .relative()
                 .h(px(cc_model::MEDIA_H))
+                .when(cfg!(target_os = "linux"), |d| d.flex_shrink_0())
                 .flex()
                 .items_center()
                 .px(px(12.))
@@ -2291,7 +2294,7 @@ impl CcView {
     ) -> Vec<AnyElement> {
         match s {
             Section::InUse => vec![self.render_in_use(look, words)],
-            Section::Tiles(_) => self.render_tiles(look, words, cx),
+            Section::Tiles(rows) => self.render_tiles(rows, look, words, cx),
             Section::Media => self.render_media(look, words, cx).into_iter().collect(),
             Section::Sound => self.render_sound(panel_width, look, words, cx).into_iter().collect(),
             Section::Brightness(_) => self.render_brightness(panel_width, look, cx).into_iter().collect(),
@@ -2567,7 +2570,10 @@ impl Render for CcView {
         }
 
         let mut body = v_flex().size_full().p(px(cc_model::PAD)).gap(px(cc_model::GAP)).opacity(frame.opacity).mt(px(frame.drop_px));
-        let layout = cc_model::layout(&self.shown_now(cx));
+        let shown = self.shown_now(cx);
+        #[cfg(target_os = "linux")]
+        let shown = cc_model::fit_tiles(shown, self.tiles_now(cx).len(), f32::from(window.viewport_size().height));
+        let layout = cc_model::layout(&shown);
         // Grown panels anchor to the island below, so bottom-aligning `body` keeps the lower cards stationary without flipping alignment between closed and open details (issue 3295).
         if grown.is_some() {
             body = body.justify_end();
@@ -2611,6 +2617,7 @@ impl Render for CcView {
             }))
             .child(match grown {
                 Some(g) => super::grow_view::body(&g, body).into_any_element(),
+                None if cfg!(target_os = "linux") => body.id("cc-scroll").overflow_y_scroll().into_any_element(),
                 None => body.into_any_element(),
             })
             .into_any_element()

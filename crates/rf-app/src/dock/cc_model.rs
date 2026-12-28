@@ -143,6 +143,16 @@ pub fn tile_span(count: usize, linux: bool) -> usize {
     if linux && count == 2 { 2 } else { 1 }
 }
 
+/// The compositor can cap the requested height, especially above a bottom
+/// dock at high scaling. Keep the footer reachable when the player appears.
+#[cfg(target_os = "linux")]
+pub fn fit_tiles(mut shown: Shown, count: usize, room: f32) -> Shown {
+    if count == 2 && height_at(&shown, 1.0) > room + 1.0 {
+        shown.tiles = count;
+    }
+    shown
+}
+
 /// What decides the sections of the panel.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub struct Shown {
@@ -1292,6 +1302,17 @@ mod tests {
         for n in [0, 1, 3, 4] {
             assert_eq!(rows(n, true), rows(n, false));
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_short_linux_panel_pairs_the_status_tiles_to_keep_the_footer() {
+        let all = Shown { tiles: 4, media: true, sound: true, brightness: 1, ..Default::default() };
+        assert_eq!(fit_tiles(all, 2, height(&all)), all);
+        let short = fit_tiles(all, 2, 400.);
+        assert!(height(&short) <= 400.);
+        assert_eq!(sections(&short), [Section::Tiles(1), Section::Media, Section::Sound, Section::Brightness(1), Section::Bottom]);
+        assert_eq!(fit_tiles(all, 4, 400.), all, "four distinct cards still need two rows");
     }
 
     #[test]
