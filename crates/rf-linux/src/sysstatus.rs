@@ -58,6 +58,8 @@ impl Subscription {
 fn output_of(args: &[&str]) -> Option<String> {
     let (program, rest) = args.split_first()?;
     let out = std::process::Command::new(program)
+        // Keep field names and decimal separators stable in command output.
+        .env("LC_ALL", "C")
         .args(rest)
         .stdin(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -197,7 +199,7 @@ pub mod audio {
         if !volume.is_finite() {
             return None;
         }
-        let muted = rest.to_ascii_lowercase().contains("[muted]");
+        let muted = rest.split_whitespace().any(|s| s.trim_matches(['[', ']']).eq_ignore_ascii_case("muted"));
         Some((clamp01(volume), muted))
     }
 
@@ -211,16 +213,94 @@ pub mod audio {
         text.to_ascii_lowercase().contains("mute: yes")
     }
 
+    fn snapshot_for(devices: Vec<Device>, level: Option<(f32, bool)>) -> AudioSnapshot {
+        let device = devices.iter().find(|d| d.default).map(|d| d.name.clone()).unwrap_or_default();
+        let Some((volume, muted)) = level else {
+            return AudioSnapshot { devices, device, ..Default::default() };
+        };
+        AudioSnapshot { available: true, volume, muted, steps: 100, device, devices }
+    }
+
+    // wpctl marks the default node with a star. Read only the Audio group so
+    // video devices and per-application streams never become output choices.
+    fn wp_status(text: &str, output: bool) -> Option<AudioSnapshot> {
+        let heading = if output { "Sinks:" } else { "Sources:" };
+        let mut devices = Vec::new();
+        let mut level = None;
+        let mut section = false;
+        let mut found = false;
+        for line in text.lines().skip_while(|s| s.trim() != "Audio").skip(1) {
+            let line = line.trim_start_matches(|c: char| c.is_whitespace() || "│├─└|+-".contains(c));
+            if matches!(line, "Video" | "Settings") {
+                break;
+            }
+            if line.ends_with(':') {
+                section = line == heading;
+                found |= section;
+                continue;
+            }
+            if !section { continue }
+            let default = line.starts_with('*');
+            let Some((id, rest)) = line.trim_start_matches('*').trim_start().split_once('.') else { continue };
+            let Ok(id) = id.parse::<u32>() else { continue };
+            let (name, volume) = rest.rsplit_once("[vol:").unwrap_or((rest, ""));
+            if default {
+                level = parse_wpctl_volume(&format!("Volume: {}", volume.trim_end_matches(']')));
+            }
+            devices.push(Device { id: format!("wp:{id}"), name: name.trim().to_string(), default });
+        }
+        // With no microphone wpctl can resolve @DEFAULT_AUDIO_SOURCE@ to the
+        // output monitor. Do not give a microphone slider control of a speaker.
+        found.then(|| snapshot_for(devices, level))
+    }
+
+    fn pa_status(text: &str, selected: &str, output: bool) -> Option<AudioSnapshot> {
+        let rows: Vec<serde_json::Value> = serde_json::from_str(text).ok()?;
+        let mut devices = Vec::new();
+        let mut level = None;
+        for row in rows {
+            let (Some(index), Some(name)) = (row["index"].as_u64(), row["name"].as_str()) else { continue };
+            if !output && name.ends_with(".monitor") { continue }
+            let default = name == selected.trim();
+            if default {
+                let volume = row["volume"].as_object()?.values().next()?["value_percent"].as_str()?;
+                let percent = volume.trim_end_matches('%').parse::<f32>().ok()?;
+                level = Some((clamp01(percent / 100.), row["mute"].as_bool()?));
+            }
+            let shown = row["description"].as_str().filter(|s| !s.is_empty()).unwrap_or(name);
+            devices.push(Device { id: format!("pa:{index}"), name: shown.to_string(), default });
+        }
+        Some(snapshot_for(devices, level))
+    }
+
     fn read_channel_with(output: bool, run: &dyn Fn(&[&str]) -> Option<String>) -> AudioSnapshot {
         let (wpctl_entity, pactl_kind, pactl_entity) = if output {
             ("@DEFAULT_AUDIO_SINK@", "sink", "@DEFAULT_SINK@")
         } else {
             ("@DEFAULT_AUDIO_SOURCE@", "source", "@DEFAULT_SOURCE@")
         };
+        if let Some(text) = run(&["wpctl", "status"])
+            && let Some(mut snap) = wp_status(&text, output)
+        {
+            // Some versions omit the level from the listing.
+            if !snap.available && snap.devices.iter().any(|d| d.default)
+                && let Some(level) = run(&["wpctl", "get-volume", wpctl_entity]).and_then(|s| parse_wpctl_volume(&s))
+            {
+                snap = snapshot_for(snap.devices, Some(level));
+            }
+            return snap;
+        }
         if let Some(text) = run(&["wpctl", "get-volume", wpctl_entity])
             && let Some((volume, muted)) = parse_wpctl_volume(&text)
         {
             return AudioSnapshot { available: true, volume, muted, steps: 100, ..Default::default() };
+        }
+        let list = if output { "sinks" } else { "sources" };
+        if let Some(text) = run(&["pactl", "-f", "json", "list", list])
+            && let Some(default) = run(&["pactl", &format!("get-default-{pactl_kind}")])
+            && let Some(snap) = pa_status(&text, &default, output)
+        {
+            return snap;
         }
         let volume_arg = format!("get-{pactl_kind}-volume");
         let mute_arg = format!("get-{pactl_kind}-mute");
@@ -254,33 +334,73 @@ pub mod audio {
                 }
             }
         }
-        let (wpctl_entity, pactl_entity, set_volume, set_mute) = if output {
-            ("@DEFAULT_AUDIO_SINK@", "@DEFAULT_SINK@", "set-sink-volume", "set-sink-mute")
-        } else {
-            ("@DEFAULT_AUDIO_SOURCE@", "@DEFAULT_SOURCE@", "set-source-volume", "set-source-mute")
+        if let Some(v) = volume {
+            enqueue(output, Change::Level(clamp01(v)));
+        }
+        if let Some(m) = muted {
+            enqueue(output, Change::Mute(m));
+        }
+    }
+
+    #[derive(Debug, PartialEq)]
+    enum Change {
+        Level(f32),
+        Mute(bool),
+        Select(Device),
+    }
+
+    fn select_args(output: bool, device: &Device, snap: &AudioSnapshot) -> Option<Vec<String>> {
+        // A PipeWire id may already have been reused since the picker opened.
+        if !snap.devices.contains(device) || !can_switch_to(snap, &device.id) {
+            return None;
+        }
+        let (backend, id) = device.id.split_once(':')?;
+        let id = id.parse::<u32>().ok()?.to_string();
+        match backend {
+            "wp" => Some(vec!["wpctl".into(), "set-default".into(), id]),
+            "pa" => Some(vec!["pactl".into(), if output { "set-default-sink" } else { "set-default-source" }.into(), id]),
+            _ => None,
+        }
+    }
+
+    fn apply(output: bool, change: Change) -> bool {
+        let (wp, pa) = if output { ("@DEFAULT_AUDIO_SINK@", "@DEFAULT_SINK@") } else { ("@DEFAULT_AUDIO_SOURCE@", "@DEFAULT_SOURCE@") };
+        let (verb, fallback, value) = match change {
+            Change::Level(v) => ("set-volume", if output { "set-sink-volume" } else { "set-source-volume" }, format!("{:.0}%", v * 100.)),
+            Change::Mute(m) => ("set-mute", if output { "set-sink-mute" } else { "set-source-mute" }, u8::from(m).to_string()),
+            Change::Select(device) => {
+                let devices = read_channel_with(output, &super::output_of);
+                return select_args(output, &device, &devices)
+                    .is_some_and(|args| super::run_silent(&args.iter().map(String::as_str).collect::<Vec<_>>()));
+            }
         };
-        let volume = volume.map(clamp01);
-        let spawned = std::thread::Builder::new().name("rf-audio-set".into()).spawn(move || match (volume, muted) {
-            (Some(v), _) => {
-                let percent = format!("{:.0}%", v * 100.0);
-                let ok = super::run_silent(&["wpctl", "set-volume", wpctl_entity, &percent])
-                    || super::run_silent(&["pactl", set_volume, pactl_entity, &percent]);
-                if !ok {
-                    log::debug!("audio: neither wpctl nor pactl took the volume change");
+        if !output && input_snapshot().is_none_or(|s| !s.available) { return false }
+        super::run_silent(&["wpctl", verb, wp, &value]) || super::run_silent(&["pactl", fallback, pa, &value])
+    }
+
+    // A slider can send several changes during one wpctl call. A single worker
+    // keeps the final value last, without starting a thread for every pixel.
+    fn enqueue(output: bool, change: Change) {
+        use crossbeam_channel::{Sender, unbounded};
+        static QUEUE: std::sync::OnceLock<Option<Sender<(bool, Change)>>> = std::sync::OnceLock::new();
+        let worker = QUEUE.get_or_init(|| {
+            let (tx, rx) = unbounded::<(bool, Change)>();
+            std::thread::Builder::new().name("rf-audio-set".into()).spawn(move || {
+                while let Ok(first) = rx.recv() {
+                    let mut changes = std::iter::once(first).chain(rx.try_iter()).peekable();
+                    while let Some((out, next)) = changes.next() {
+                        if matches!(next, Change::Level(_)) && matches!(changes.peek(), Some((side, Change::Level(_))) if *side == out) {
+                            continue;
+                        }
+                        if !apply(out, next) {
+                            log::debug!("audio: device unavailable or change declined");
+                        }
+                    }
                 }
-            }
-            (None, Some(m)) => {
-                let flag = if m { "1" } else { "0" };
-                let ok = super::run_silent(&["wpctl", "set-mute", wpctl_entity, flag])
-                    || super::run_silent(&["pactl", set_mute, pactl_entity, flag]);
-                if !ok {
-                    log::debug!("audio: neither wpctl nor pactl took the mute change");
-                }
-            }
-            _ => {}
+            }).ok().map(|_| tx)
         });
-        if let Err(e) = spawned {
-            log::debug!("audio: the volume command thread could not start: {e}");
+        if let Some(tx) = worker {
+            let _ = tx.send((output, change));
         }
     }
 
@@ -319,10 +439,19 @@ pub mod audio {
         set_channel(false, None, Some(muted));
     }
     pub fn play_volume_feedback() {}
-    pub fn set_default_output(_id: &str) {}
-    pub fn set_default_input(_id: &str) {}
-    pub fn can_switch_to(_s: &AudioSnapshot, _id: &str) -> bool {
-        true
+    fn select(output: bool, id: &str) {
+        let snap = if output { snapshot() } else { input_snapshot() };
+        if let Some(snap) = snap && can_switch_to(&snap, id)
+            && let Some(device) = snap.devices.into_iter().find(|d| d.id == id)
+        {
+            enqueue(output, Change::Select(device));
+        }
+    }
+
+    pub fn set_default_output(id: &str) { select(true, id) }
+    pub fn set_default_input(id: &str) { select(false, id) }
+    pub fn can_switch_to(s: &AudioSnapshot, id: &str) -> bool {
+        !id.is_empty() && s.devices.iter().any(|d| d.id == id && !d.default)
     }
 
     #[cfg(test)]
@@ -334,6 +463,33 @@ pub mod audio {
                 let key = args.join(" ");
                 outputs.iter().find(|(k, _)| *k == key).map(|(_, v)| (*v).to_string())
             }
+        }
+
+        #[test]
+        fn wireplumber_lists_only_nodes_of_the_requested_kind() {
+            let status = "PipeWire\nAudio\n ├─ Sinks:\n │ * 32. USB Speakers [vol: 0.36 MUTED]\n │ 33. Desk [vol: 1.00]\n ├─ Sources:\n │ 34. Mic [vol: 0.40]\n ├─ Streams:\n 35. Player\nVideo\n ├─ Sources:\n │ * 77. Camera\n";
+            let s = wp_status(status, true).unwrap();
+            assert_eq!((s.device.as_str(), s.muted, s.volume), ("USB Speakers", true, 0.36));
+            assert_eq!(s.devices.len(), 2);
+            assert!(!can_switch_to(&s, "wp:32"));
+            assert_eq!(select_args(true, &s.devices[1], &s).unwrap(), ["wpctl", "set-default", "33"]);
+            let stale = Device { name: "Removed".into(), ..s.devices[1].clone() };
+            assert!(select_args(true, &stale, &s).is_none());
+            let input = read_input_with(&fake(&[("wpctl status", status), ("wpctl get-volume @DEFAULT_AUDIO_SOURCE@", "Volume: 0.36")]));
+            assert!(!input.available, "no default microphone, even if the monitor has a level");
+            assert_eq!(input.devices.len(), 1);
+            assert_eq!(input.devices[0].name, "Mic");
+        }
+
+        #[test]
+        fn pulse_lists_real_microphones_and_uses_their_numeric_indices() {
+            let text = r#"[{"name":"a.monitor","index":1},{"name":"mic.usb","index":7,"description":"USB","mute":false,"volume":{"mono":{"value_percent":"75%"}}},{"name":"other","index":9}]"#;
+            let snap = pa_status(text, "mic.usb\n", false).unwrap();
+            assert_eq!(snap.device, "USB");
+            assert_eq!(snap.volume, 0.75);
+            assert_eq!(snap.devices.len(), 2);
+            assert_eq!(select_args(false, &snap.devices[1], &snap).unwrap(), ["pactl", "set-default-source", "9"]);
+            assert!(!can_switch_to(&snap, "pa:1"));
         }
 
         #[test]
