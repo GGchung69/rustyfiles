@@ -1,6 +1,5 @@
-//! The Linux dock's display/watch layer: the display list the app reports from the desktop, the primary monitor, and the
-//! `DockSystem` API the dock host talks to. Stage 1 has no system watcher; when the app has not reported displays yet, the primary
-//! monitor is read from X11 (RandR, or the root window) and a Wayland session without a reported display has none.
+//! GPUI supplies Wayland outputs. For X11 and XWayland, track the RandR
+//! monitors that share a single GPUI screen and their physical coordinates.
 
 use std::sync::{Arc, Mutex, Weak};
 
@@ -27,14 +26,22 @@ impl MonitorInfo {
 
 static DISPLAYS: Mutex<Vec<super::monitors::Display>> = Mutex::new(Vec::new());
 
-type Screen = (Rect, Vec<super::monitors::Display>);
-static X11_SCREEN: std::sync::OnceLock<Screen> = std::sync::OnceLock::new();
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Screen {
+    root: Rect,
+    work: Rect,
+    monitors: Vec<super::monitors::Display>,
+}
+
+static X11_SCREEN: Mutex<Option<Screen>> = Mutex::new(None);
+static INITIAL_SCREEN: std::sync::OnceLock<Screen> = std::sync::OnceLock::new();
 
 /// Read RandR and the desktop's work area before opening any dock windows or
 /// starting the UI. Our own strut must not shrink the next placement a second time.
 pub fn prepare_x11() {
     if let Some(screen) = x11_screen() {
-        let _ = X11_SCREEN.set(screen);
+        let _ = INITIAL_SCREEN.set(screen.clone());
+        *X11_SCREEN.lock().unwrap_or_else(|p| p.into_inner()) = Some(screen);
         // Intern these before the UI thread sends the first reservation.
         for name in ["_NET_WM_STRUT", "_NET_WM_STRUT_PARTIAL"] {
             let _ = super::x11::atom(name);
@@ -52,11 +59,14 @@ fn screen_dpi(screen: Rect, logical: Rect) -> u32 {
 }
 
 pub fn set_displays(mut list: Vec<super::monitors::Display>) {
-    if let Some((root, monitors)) = X11_SCREEN.get()
+    if let Some(initial) = INITIAL_SCREEN.get()
+        && let Some(screen) = X11_SCREEN.lock().unwrap_or_else(|p| p.into_inner()).as_ref()
         && let Some(display) = list.iter().find(|d| d.primary).or_else(|| list.first())
     {
-        let dpi = screen_dpi(*root, display.info.rect);
-        list = monitors.clone();
+        // GPUI's X11 display bounds are from the connection setup. A newly
+        // connected monitor widens the root, not the scale of the GPUI windows.
+        let dpi = screen_dpi(initial.root, display.info.rect);
+        list = screen.monitors.clone();
         for d in &mut list {
             d.info.dpi = dpi;
         }
@@ -66,7 +76,7 @@ pub fn set_displays(mut list: Vec<super::monitors::Display>) {
 }
 
 pub(crate) fn x11_bounds() -> Option<Rect> {
-    X11_SCREEN.get().map(|s| s.0)
+    X11_SCREEN.lock().unwrap_or_else(|p| p.into_inner()).as_ref().map(|s| s.root)
 }
 
 pub(crate) fn cached_displays() -> Vec<super::monitors::Display> {
@@ -76,34 +86,47 @@ pub(crate) fn cached_displays() -> Vec<super::monitors::Display> {
 /// Read the X screen and active RandR monitors. Fall back to the root window
 /// where the X server cannot enumerate individual outputs.
 fn x11_screen() -> Option<Screen> {
-    use super::monitors::Display;
+    use x11rb::connection::Connection;
     if crate::tasklist::wayland_session() || std::env::var_os("DISPLAY").is_none_or(|v| v.is_empty()) {
         return None;
     }
-    use x11rb::connection::Connection;
-    use x11rb::protocol::randr::ConnectionExt as _;
-    use x11rb::protocol::xproto::{AtomEnum, ConnectionExt as _};
     let (conn, screen_num) = x11rb::connect(None).ok()?;
     let root = conn.setup().roots.get(screen_num)?.root;
+    read_screen(&conn, root, None)
+}
+
+fn resize_work(root: Rect, work: Rect, now: Rect) -> Rect {
+    let resized = Rect::new(work.left, work.top, now.right - (root.right - work.right), now.bottom - (root.bottom - work.bottom));
+    if resized.width() > 0 && resized.height() > 0 { resized } else { now }
+}
+
+fn read_screen(conn: &x11rb::rust_connection::RustConnection, root: u32, initial: Option<&Screen>) -> Option<Screen> {
+    use super::monitors::Display;
+    use x11rb::protocol::randr::ConnectionExt as _;
+    use x11rb::protocol::xproto::{AtomEnum, ConnectionExt as _};
     let work_hint = || -> Option<Rect> {
-        let atom = x11rb::protocol::xproto::intern_atom(&conn, true, b"_NET_WORKAREA").ok()?.reply().ok()?.atom;
-        let reply = x11rb::protocol::xproto::get_property(&conn, false, root, atom, AtomEnum::CARDINAL, 0, 4).ok()?.reply().ok()?;
+        let atom = x11rb::protocol::xproto::intern_atom(conn, true, b"_NET_WORKAREA").ok()?.reply().ok()?.atom;
+        let reply = x11rb::protocol::xproto::get_property(conn, false, root, atom, AtomEnum::CARDINAL, 0, 4).ok()?.reply().ok()?;
         let mut values = reply.value32()?;
         let (x, y, w, h) = (values.next()? as i32, values.next()? as i32, values.next()? as i32, values.next()? as i32);
         (w > 0 && h > 0).then(|| Rect::from_xywh(x, y, w, h))
-    };
-    let hint = work_hint();
-    let work_for = |rect: Rect| -> Rect {
-        let Some(work) = hint else { return rect };
-        let (left, top) = (work.left.max(rect.left), work.top.max(rect.top));
-        let (right, bottom) = (work.right.min(rect.right), work.bottom.min(rect.bottom));
-        if right > left && bottom > top { Rect::new(left, top, right, bottom) } else { rect }
     };
     let geom = conn.get_geometry(root).ok()?.reply().ok()?;
     let screen = Rect::new(0, 0, geom.width as i32, geom.height as i32);
     if screen.width() <= 0 || screen.height() <= 0 {
         return None;
     }
+    // The current work area includes our own struts. Carry over only the
+    // desktop insets observed before the first dock opened (#4875).
+    let work = match initial {
+        Some(old) => resize_work(old.root, old.work, screen),
+        None => work_hint().unwrap_or(screen),
+    };
+    let work_for = |rect: Rect| -> Rect {
+        let (left, top) = (work.left.max(rect.left), work.top.max(rect.top));
+        let (right, bottom) = (work.right.min(rect.right), work.bottom.min(rect.bottom));
+        if right > left && bottom > top { Rect::new(left, top, right, bottom) } else { rect }
+    };
     let mut monitors = Vec::new();
     if let Ok(cookie) = conn.randr_get_monitors(root, true) && let Ok(reply) = cookie.reply() {
         for m in reply.monitors.into_iter().filter(|m| m.width > 0 && m.height > 0) {
@@ -118,7 +141,7 @@ fn x11_screen() -> Option<Screen> {
     } else if !monitors.iter().any(|d| d.primary) {
         monitors[0].primary = true;
     }
-    Some((screen, monitors))
+    Some(Screen { root: screen, work, monitors })
 }
 
 /// The primary monitor now, from the display list the app reported, or from X11 when nothing was reported yet.
@@ -128,7 +151,7 @@ pub fn primary_monitor() -> Option<MonitorInfo> {
         return Some(d.info);
     }
     if !displays.is_empty() { return None }
-    x11_screen()?.1.into_iter().find(|d| d.primary).map(|d| d.info)
+    x11_screen()?.monitors.into_iter().find(|d| d.primary).map(|d| d.info)
 }
 
 /// What changed on the system, for the dock to react to.
@@ -177,6 +200,42 @@ pub(crate) fn notify(event: SystemEvent) {
     if let Some(send) = send { send(event) }
 }
 
+/// Physical output changes send RandR events. Logical monitors created with
+/// SetMonitor can change silently, so also check them on a slower interval.
+fn watch_x11(listener: Weak<Listener>, initial: &'static Screen) {
+    use std::time::{Duration, Instant};
+    use x11rb::connection::Connection;
+    use x11rb::protocol::randr::{ConnectionExt as _, NotifyMask};
+
+    let Ok((conn, screen_num)) = x11rb::connect(None) else { return };
+    let Some(root) = conn.setup().roots.get(screen_num).map(|s| s.root) else { return };
+    let mask = NotifyMask::SCREEN_CHANGE | NotifyMask::CRTC_CHANGE | NotifyMask::OUTPUT_CHANGE | NotifyMask::RESOURCE_CHANGE;
+    let _ = conn.randr_select_input(root, mask);
+    let mut next = Instant::now();
+    while listener.strong_count() > 0 {
+        let mut changed = false;
+        loop {
+            match conn.poll_for_event() {
+                Ok(Some(_)) => changed = true,
+                Ok(None) => break,
+                Err(_) => return,
+            }
+        }
+        if changed || Instant::now() >= next {
+            let Some(screen) = read_screen(&conn, root, Some(initial)) else { return };
+            let Some(send) = listener.upgrade() else { return };
+            let mut cached = X11_SCREEN.lock().unwrap_or_else(|p| p.into_inner());
+            if cached.as_ref() != Some(&screen) {
+                *cached = Some(screen);
+                drop(cached);
+                send(SystemEvent::LayoutChanged);
+            }
+            next = Instant::now() + Duration::from_secs(4);
+        }
+        std::thread::park_timeout(Duration::from_millis(400));
+    }
+}
+
 /// Keep the app's event channel alive only while it has a dock.
 pub struct DockSystem {
     _listener: Arc<Listener>,
@@ -186,6 +245,12 @@ impl DockSystem {
     pub fn start(on_event: impl Fn(SystemEvent) + Send + Sync + 'static) -> anyhow::Result<DockSystem> {
         let listener: Arc<Listener> = Arc::new(on_event);
         *EVENTS.lock().unwrap_or_else(|p| p.into_inner()) = Some(Arc::downgrade(&listener));
+        if let Some(initial) = INITIAL_SCREEN.get() {
+            let weak = Arc::downgrade(&listener);
+            if let Err(e) = std::thread::Builder::new().name("rf-dock-randr".into()).spawn(move || watch_x11(weak, initial)) {
+                log::warn!("dock: cannot watch RandR monitors: {e}");
+            }
+        }
         Ok(DockSystem { _listener: listener })
     }
 
@@ -255,6 +320,17 @@ mod tests {
             ("HDMI-2".into(), Rect::new(1920, 0, 3840, 1080), Rect::new(1920, 0, 3840, 1040), false),
             ("eDP-1".into(), Rect::new(0, 0, 1920, 1080), Rect::new(0, 0, 1920, 1040), true),
         ]
+    }
+
+    #[test]
+    fn changing_the_root_preserves_the_desktop_insets_only() {
+        let root = Rect::new(0, 0, 1600, 900);
+        let work = Rect::new(0, 32, 1600, 876);
+        let larger = Rect::new(0, 0, 3520, 1080);
+        assert_eq!(resize_work(root, work, larger), Rect::new(0, 32, 3520, 1056));
+        assert_eq!(resize_work(root, root, larger), larger);
+        let small = Rect::new(0, 0, 100, 50);
+        assert_eq!(resize_work(root, work, small), small);
     }
 
     #[test]
