@@ -648,75 +648,7 @@ pub mod btaudio {
     }
 }
 
-pub mod brightness {
-
-    /// What the slider draws the brightness from.
-    #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
-    pub struct BrightnessSnapshot {
-        pub available: bool,
-        pub min: u32,
-        pub value: u32,
-        pub max: u32,
-    }
-
-    impl BrightnessSnapshot {
-        pub fn fraction(&self) -> f32 {
-            to_fraction(self.min, self.value, self.max)
-        }
-        pub fn value_at(&self, fraction: f32) -> u32 {
-            from_fraction(self.min, self.max, fraction)
-        }
-    }
-
-    pub fn to_fraction(min: u32, value: u32, max: u32) -> f32 {
-        if max <= min {
-            return 0.0;
-        }
-        (value.clamp(min, max) - min) as f32 / (max - min) as f32
-    }
-
-    pub fn from_fraction(min: u32, max: u32, fraction: f32) -> u32 {
-        if max <= min {
-            return min;
-        }
-        let f = if fraction.is_nan() { 0.0 } else { fraction.clamp(0.0, 1.0) };
-        min + (f * (max - min) as f32).round() as u32
-    }
-
-    /// The open monitor. Dropping it ends the watcher on Windows; here it holds nothing.
-    pub struct Brightness {
-        _private: (),
-    }
-
-    impl Brightness {
-        pub fn set(&self, _value: u32) {}
-    }
-
-    pub fn open(_callback: impl Fn(&BrightnessSnapshot) + Send + 'static) -> Brightness {
-        Brightness { _private: () }
-    }
-    pub fn read_once() -> BrightnessSnapshot {
-        BrightnessSnapshot::default()
-    }
-
-    /// The open displays' brightness handles.
-    pub struct Screens {
-        _private: (),
-    }
-
-    impl Screens {
-        pub fn set(&self, _index: usize, _value: u32) {}
-    }
-
-    pub fn open_all(_external: bool, _callback: impl Fn(&[BrightnessSnapshot]) + Send + 'static) -> Screens {
-        Screens { _private: () }
-    }
-    pub fn primary_first<T: PartialEq + Copy>(all: Vec<T>, primary: T) -> Vec<T> {
-        let mut out: Vec<T> = all.iter().copied().filter(|m| *m == primary).take(1).collect();
-        out.extend(all.into_iter().filter(|m| *m != primary));
-        out
-    }
-}
+pub mod brightness;
 
 pub mod hyperwatch {
     use super::Subscription;

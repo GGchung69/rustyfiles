@@ -171,6 +171,10 @@ pub(crate) fn entries() -> Vec<Entry> {
     // Linux islands implement. The desktop, global shortcuts and Alt+Tab belong to the compositor.
     let mut all = catalog();
     if cfg!(target_os = "linux") {
+        #[cfg(target_os = "linux")]
+        let external = rf_win::sysstatus::brightness::supports_external();
+        #[cfg(not(target_os = "linux"))]
+        let external = false;
         all.retain(|e| matches!(e.field,
             "dock_enabled" | "dock_size" | "dock_position" | "dock_all_monitors" | "dock_reserve"
             | "dock_corner_radius" | "dock_icon_gap" | "dock_magnify" | "dock_lock_icons"
@@ -179,7 +183,7 @@ pub(crate) fn entries() -> Vec<Entry> {
             | "dock_hide_recycle_bin" | "dock_hide_downloads" | "dock_running_divider"
             | "dock_clock_seconds" | "dock_clock_hide_date" | "dock_calendar_weeks"
             | "dock_battery_level" | "dock_battery_block" | "dock_network_speed"
-        ));
+        ) || (external && e.field == "dock_monitor_brightness"));
         if let Some(switch) = all.iter_mut().find(|e| e.field == "dock_enabled") {
             switch.desc = Some(t!("Dock, oturum açtığınızda kendiliğinden başlar."));
         }
@@ -3339,6 +3343,7 @@ mod tests {
         assert_eq!(sections, [Section::Dock, Section::Look, Section::Start, Section::Apps, Section::Tray]);
         assert!(rows.iter().all(|e| crate::settings_nav::on_this_system(e.section.sub())));
         assert!(rows.iter().any(|e| e.field == "dock_network_speed"));
+        assert_eq!(rows.iter().any(|e| e.field == "dock_monitor_brightness"), rf_win::sysstatus::brightness::supports_external());
         assert!(rows.iter().all(|e| !matches!(e.field, "dock_windows_font" | "dock_tray_all_icons" | "dock_win_search")));
         let mut s = Settings::default();
         let [switch] = rows.iter().filter(|e| e.field == "dock_enabled").collect::<Vec<_>>()[..] else { panic!("one switch") };

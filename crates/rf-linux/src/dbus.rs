@@ -328,7 +328,6 @@ pub(crate) struct Message {
     pub member: Option<String>,
     pub sender: Option<String>,
     pub reply_serial: Option<u32>,
-    #[cfg(test)]
     pub signature: Option<String>,
     pub body: Vec<u8>,
 }
@@ -365,7 +364,6 @@ pub(crate) fn read_message(r: &mut impl Read) -> io::Result<Message> {
     let mut member = None;
     let mut sender = None;
     let mut reply_serial = None;
-    #[cfg(test)]
     let mut signature = None;
 
     // Header field positions start at offset 16 (already 8-byte aligned), so relative offsets align identically.
@@ -383,7 +381,6 @@ pub(crate) fn read_message(r: &mut impl Read) -> io::Result<Message> {
             (HDR_MEMBER, "s") => member = hr.string().map(str::to_string),
             (HDR_SENDER, "s") => sender = hr.string().map(str::to_string),
             (HDR_REPLY_SERIAL, "u") => reply_serial = hr.u32(),
-            #[cfg(test)]
             (HDR_SIGNATURE, "g") => signature = hr.signature().map(str::to_string),
             // Skip any other standard header field (`ERROR_NAME`, `DESTINATION`, `UNIX_FDS`, ...).
             (_, "s" | "o") => {
@@ -420,7 +417,6 @@ pub(crate) fn read_message(r: &mut impl Read) -> io::Result<Message> {
         member,
         sender,
         reply_serial,
-        #[cfg(test)]
         signature,
         body,
     })

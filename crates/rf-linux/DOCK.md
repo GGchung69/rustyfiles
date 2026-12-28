@@ -17,7 +17,10 @@ the switch in Settings to stop future starts.
 - Drop files on an app to open them with it. The dock uses its desktop entry.
 - Click the clock for the calendar. Click the sound, network or battery
   indicator for the control centre. The available controls depend on your
-  desktop. Sound uses PipeWire (`wpctl`) or PulseAudio (`pactl`).
+  desktop. Sound uses PipeWire (`wpctl`) or PulseAudio (`pactl`). Brightness
+  follows GNOME's laptop backlight or the displays reported by PowerDevil on
+  Plasma 6. Turn off external monitor brightness in Dock settings to use only
+  the built-in screen on Plasma.
 - Choose which monitors show the dock, its edge and whether maximized
   windows should leave room for it. When your desktop already has a panel
   at the bottom, try the right edge.
