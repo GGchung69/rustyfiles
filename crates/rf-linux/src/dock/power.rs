@@ -1,22 +1,14 @@
-//! The Start panel's power button: lock, sleep, hibernate (where Windows offers it), sign out, restart, shut down, and the name of the
-//! user shown beside it.
-//!
-//! Nothing here runs by itself. [`perform`] makes the real call and is reached only from the user's click on the item (restart and
-//! shut down after the "Emin misiniz?" step has been answered with yes); every decision around it is in [`Menu`], which is pure and
-//! tested with no call at all. None of the calls needs administrator rights.
-//!
-//! Notes from the research: `ExitWindowsEx` and `SetSuspendState` need `SeShutdownPrivilege`, which the user's token holds but
-//! disabled, so it is enabled first (a token privilege, not elevation). `ExitWindowsEx` is asynchronous (a true answer only means
-//! the request was accepted) and gets a planned reason code, never 0.
+//! The Linux session's power menu. Check capabilities on a worker. Only a user
+//! choice in the menu calls perform, after the shared confirmation step.
 
 /// What the power menu can do.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Action {
     Lock,
     Sleep,
-    /// Only where Windows' own power menu has it: see [`hibernate_offered`]. Issue 129.
+    /// Only where logind offers it: see [`hibernate_offered`]. Issue 129.
     Hibernate,
-    /// To the sign-in screen, with this user's programs left running. Only where Windows offers it: see [`switch_user_offered`].
+    /// To the sign-in screen, with this user's programs left running. Only where the login manager offers it: see [`switch_user_offered`].
     SwitchUser,
     SignOut,
     Restart,
@@ -46,7 +38,7 @@ pub fn items(hibernate: bool, switch_user: bool) -> Vec<Action> {
 pub enum Menu {
     #[default]
     Closed,
-    /// The five items.
+    /// Actions available in this session.
     Open,
     /// "Emin misiniz?" for this action.
     Confirming(Action),
@@ -113,25 +105,104 @@ impl Menu {
     }
 }
 
-/// Whether Windows' own power menu shows Hibernate. False on Linux: not offered yet.
+type Command = Vec<&'static str>;
+static COMMANDS: std::sync::OnceLock<Vec<(Action, Command)>> = std::sync::OnceLock::new();
+
+fn bus(system: bool, service: &'static str, path: &'static str, interface: &'static str, method: &'static str) -> Command {
+    vec!["busctl", if system { "--system" } else { "--user" }, "--timeout=3s", "--allow-interactive-authorization=no",
+        "call", service, path, interface, method]
+}
+
+fn login(method: &'static str) -> Command {
+    bus(true, "org.freedesktop.login1", "/org/freedesktop/login1", "org.freedesktop.login1.Manager", method)
+}
+
+fn actions(kde: bool, screen: bool, gdm: bool, session: bool, can: impl Fn(&'static str) -> bool) -> Vec<(Action, Command)> {
+    let mut out = Vec::new();
+    if screen {
+        let lock = if kde {
+            bus(false, "org.freedesktop.ScreenSaver", "/ScreenSaver", "org.freedesktop.ScreenSaver", "Lock")
+        } else {
+            bus(false, "org.gnome.ScreenSaver", "/org/gnome/ScreenSaver", "org.gnome.ScreenSaver", "Lock")
+        };
+        out.push((Action::Lock, lock));
+    }
+    if gdm {
+        out.push((Action::SwitchUser, vec!["gdmflexiserver"]));
+    }
+    if session {
+        let logout = if kde {
+            bus(false, "org.kde.LogoutPrompt", "/LogoutPrompt", "org.kde.LogoutPrompt", "promptLogout")
+        } else {
+            vec!["gnome-session-quit", "--logout"]
+        };
+        out.push((Action::SignOut, logout));
+    }
+    for (action, check, method) in [
+        (Action::Sleep, "CanSuspend", "Suspend"), (Action::Hibernate, "CanHibernate", "Hibernate"),
+        (Action::Restart, "CanReboot", "Reboot"), (Action::Shutdown, "CanPowerOff", "PowerOff"),
+    ] {
+        if can(check) {
+            let mut command = login(method);
+            // No authorization prompt and no override of shutdown inhibitors.
+            command.extend(["b", "false"]);
+            out.push((action, command));
+        }
+    }
+    out
+}
+
+fn output(command: &[&str]) -> Option<String> {
+    let out = std::process::Command::new(command[0]).args(&command[1..]).stdin(std::process::Stdio::null()).output().ok()?;
+    out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+/// Probe only. D-Bus activation and logind must never hold the Start menu open.
+pub fn prepare() {
+    COMMANDS.get_or_init(|| {
+        let kde = crate::kio::on_kde();
+        let names = |scope| output(&["busctl", scope, "--no-pager", "--no-legend", "--timeout=2s", "list"]).unwrap_or_default();
+        let user = names("--user");
+        let has = |text: &str, name: &str| text.lines().any(|l| l.split_whitespace().next() == Some(name));
+        let screen = has(&user, if kde { "org.freedesktop.ScreenSaver" } else { "org.gnome.ScreenSaver" });
+        let gdm = !kde && has(&user, "org.gnome.Shell") && crate::on_path("gdmflexiserver")
+            && has(&names("--system"), "org.gnome.DisplayManager");
+        let session = if kde {
+            has(&user, "org.kde.LogoutPrompt")
+        } else {
+            has(&user, "org.gnome.SessionManager") && crate::on_path("gnome-session-quit")
+        };
+        actions(kde, screen, gdm, session, |check| {
+            output(&login(check)).as_deref() == Some("s \"yes\"")
+        })
+    });
+}
+
+pub fn offered(action: Action) -> bool {
+    COMMANDS.get().is_some_and(|commands| commands.iter().any(|(a, _)| *a == action))
+}
+
 pub fn hibernate_offered() -> bool {
-    false
+    offered(Action::Hibernate)
 }
 
-/// Whether Windows itself offers Switch user here. False on Linux: not offered yet.
 pub fn switch_user_offered() -> bool {
-    false
+    offered(Action::SwitchUser)
 }
 
+#[cfg(test)]
 /// Whether sleep here is Modern Standby: the PC has S0 low power idle (`aoac`) and none of the classic states S1 to S3 (`classic`).
 /// `SetSuspendState` asks for a classic state and is refused on such a PC. Issue 4201.
 fn sleeps_by_modern_standby(aoac: bool, classic: [bool; 3]) -> bool {
     aoac && !classic.contains(&true)
 }
 
-/// Makes the power call. Not supported on Linux in stage 1: the error is shown to the user, nothing happens.
-pub fn perform(_action: Action) -> anyhow::Result<()> {
-    anyhow::bail!("not supported on Linux yet")
+/// Run only the fixed command for a choice the session actually offered.
+pub fn perform(action: Action) -> anyhow::Result<()> {
+    let (_, command) = COMMANDS.get().and_then(|commands| commands.iter().find(|(a, _)| *a == action))
+        .ok_or_else(|| anyhow::anyhow!("this session does not offer {action:?}"))?;
+    anyhow::ensure!(output(command).is_some(), "the desktop declined {action:?}");
+    Ok(())
 }
 
 /// The name of the signed-in user as the account shows it.
@@ -142,6 +213,24 @@ pub fn display_name() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_menu_only_offers_session_actions_and_noninteractive_power_calls() {
+        let gnome = actions(false, true, true, true, |check| check == "CanSuspend");
+        let get = |a| gnome.iter().find(|(action, _)| *action == a).map(|(_, cmd)| cmd.as_slice());
+        assert_eq!(get(Action::SignOut).unwrap(), ["gnome-session-quit", "--logout"]);
+        assert_eq!(get(Action::SwitchUser).unwrap(), ["gdmflexiserver"]);
+        assert!(get(Action::Sleep).unwrap().ends_with(&["Suspend", "b", "false"]));
+        assert!(get(Action::Restart).is_none() && get(Action::Shutdown).is_none());
+        assert!(actions(false, false, false, false, |_| false).is_empty());
+        let plasma = actions(true, true, false, true, |_| true);
+        assert!(plasma.iter().any(|(a, cmd)| *a == Action::SignOut && cmd.last() == Some(&"promptLogout")));
+        for (a, command) in plasma {
+            if a.needs_confirmation() || a == Action::Hibernate {
+                assert!(command.contains(&"--allow-interactive-authorization=no"));
+            }
+        }
+    }
 
     fn run(m: Menu, a: Action) -> (Menu, Step) {
         m.choose(a, false)

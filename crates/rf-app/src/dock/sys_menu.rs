@@ -103,7 +103,8 @@ pub fn rows() -> Vec<Row> {
 fn visible_rows() -> Vec<Row> {
     let rows = rows();
     #[cfg(target_os = "linux")]
-    let rows = linux_rows(rows, rf_win::dock::desktop::system_monitor().is_some(), rf_win::dock::desktop::has_page);
+    let rows = linux_rows(rows, rf_win::dock::desktop::system_monitor().is_some(), rf_win::dock::desktop::has_page)
+        .into_iter().filter(|r| r.act != Act::Power || super::start::power_available()).collect();
     rows
 }
 
@@ -674,7 +675,7 @@ impl MenuView {
                 self.finish_chosen(cx);
             }
             Act::Power => {
-                self.power_items = power::items(power::hibernate_offered(), power::switch_user_offered());
+                self.power_items = super::start::power_actions();
                 self.power_hi = 1;
                 self.set_power(PowerMenu::Open, window, cx);
             }

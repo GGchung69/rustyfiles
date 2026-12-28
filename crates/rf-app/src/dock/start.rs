@@ -1423,7 +1423,11 @@ impl StartView {
         let before = self.power;
         self.power = menu;
         if menu == PowerMenu::Open && before == PowerMenu::Closed {
-            self.power_items = power::items(power::hibernate_offered(), power::switch_user_offered());
+            self.power_items = power_actions();
+            if self.power_items.is_empty() {
+                self.power = PowerMenu::Closed;
+                return;
+            }
         }
         if matches!(menu, PowerMenu::Confirming(_)) {
             if before != menu {
@@ -1491,7 +1495,11 @@ impl StartView {
         } else {
             TabStop::Field
         };
-        match startkeys::tab_stop(field_at, at, back, self.page_button_drawn) {
+        let next = startkeys::tab_stop(field_at, at, back, self.page_button_drawn);
+        let next = if next == TabStop::Power && !power_available() {
+            startkeys::tab_stop(field_at, next, back, self.page_button_drawn)
+        } else { next };
+        match next {
             TabStop::Field => self.focus_field(window, cx),
             TabStop::PageButton => window.focus(&self.page_focus, cx),
             TabStop::Gear => window.focus(&self.settings_focus, cx),
@@ -2355,6 +2363,20 @@ fn dismiss_listener(cx: &mut Context<StartView>) -> impl Fn(&MouseDownEvent, &mu
 
 fn backdrop_of(cx: &mut Context<StartView>) -> Stateful<Div> {
     div().id("start-overlay-backdrop").absolute().inset_0().on_mouse_down(MouseButton::Left, dismiss_listener(cx)).on_mouse_down(MouseButton::Right, dismiss_listener(cx))
+}
+
+pub(super) fn power_actions() -> Vec<PowerAction> {
+    let actions = power::items(power::hibernate_offered(), power::switch_user_offered());
+    #[cfg(target_os = "linux")]
+    let actions = actions.into_iter().filter(|&a| power::offered(a)).collect();
+    actions
+}
+
+pub(super) fn power_available() -> bool {
+    #[cfg(target_os = "linux")]
+    { PowerAction::ALL.into_iter().any(power::offered) }
+    #[cfg(not(target_os = "linux"))]
+    { true }
 }
 
 pub(super) fn power_label(a: PowerAction) -> &'static str {
