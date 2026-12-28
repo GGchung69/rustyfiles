@@ -137,11 +137,18 @@ pub fn detail_height(rows: usize) -> f32 {
     2.0 * DETAIL_PAD + DETAIL_HEAD_H + rows as f32 * DETAIL_ROW_H
 }
 
+/// Linux puts the connection and charge state in the subtitles. Give them
+/// the full row so "Plugged in" and the signal strength fit at high DPI (#4875).
+pub fn tile_span(count: usize, linux: bool) -> usize {
+    if linux && count == 2 { 2 } else { 1 }
+}
+
 /// What decides the sections of the panel.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub struct Shown {
     /// A program is using the microphone or the camera: the line that says so.
     pub in_use: bool,
+    /// Occupied half-row slots, including both slots of a wide tile.
     pub tiles: usize,
     /// A media session exists.
     pub media: bool,
@@ -156,7 +163,7 @@ pub struct Shown {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Section {
     InUse,
-    /// The tiles, two to a row: the number of rows.
+    /// The number of rows the tiles occupy.
     Tiles(usize),
     Media,
     /// What is opened out, as one card of this height, IN THE PLACE of the sections it covers. (Made by [`sections`] alone, which
@@ -1275,6 +1282,16 @@ mod tests {
         assert_eq!(tiles(Some(&net(Link::Other, Reach::Internet)), Some(&off), None, None), vec![Tile::Wifi, Tile::Network], "a VPN adapter is a connection of its own too");
         // which detail a tile opens
         assert_eq!([Tile::Wifi, Tile::Bluetooth, Tile::Network, Tile::Battery].map(detail_of), [Some(Detail::Wifi), Some(Detail::Bluetooth), Some(Detail::Network), None]);
+    }
+
+    #[test]
+    fn the_linux_connection_and_charge_tiles_each_get_a_full_row() {
+        let rows = |count, linux| sections(&Shown { tiles: count * tile_span(count, linux), ..Default::default() });
+        assert_eq!(rows(2, true), vec![Section::Tiles(2), Section::Bottom]);
+        assert_eq!(rows(2, false), vec![Section::Tiles(1), Section::Bottom]);
+        for n in [0, 1, 3, 4] {
+            assert_eq!(rows(n, true), rows(n, false));
+        }
     }
 
     #[test]

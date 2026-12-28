@@ -512,7 +512,7 @@ impl CcView {
         let (wifi, bt) = (self.wifi_now(), self.bt_now());
         Shown {
             in_use: self.in_use.any() && !hidden("inuse", cx),
-            tiles,
+            tiles: tiles * cc_model::tile_span(tiles, cfg!(target_os = "linux")),
             media: self.media.as_ref().is_some_and(|m| m.session.is_some()) && !hidden("media", cx),
             sound: !self.sound_sides(cx).is_empty(),
             brightness: if hidden("brightness", cx) { 0 } else { self.brightness.iter().filter(|b| b.available).count() },
@@ -1564,11 +1564,12 @@ impl CcView {
                 }
             });
         }
-        // two to a row; a last one alone takes the row
+        let paired = cc_model::tile_span(items.len(), cfg!(target_os = "linux")) == 1;
         let mut rows = Vec::new();
         let mut it = items.into_iter();
         while let Some(first) = it.next() {
-            rows.push(h_flex().flex_shrink_0().gap(px(cc_model::GAP)).child(first).children(it.next()).into_any_element());
+            let row = h_flex().flex_shrink_0().gap(px(cc_model::GAP)).child(first);
+            rows.push(row.when(paired, |row| row.children(it.next())).into_any_element());
         }
         rows
     }
