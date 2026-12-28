@@ -396,6 +396,8 @@ fn refresh(cx: &mut App) {
         return;
     }
     let snap = tray_source::snapshot();
+    #[cfg(target_os = "linux")]
+    let snap = snap.or_else(|| super::linux_tray::snapshot(cx));
     let st = cx.global::<TrayState>();
     match refresh_plan(snap.is_some(), st.snap.is_some(), st.order_load) {
         // no host and none before: nothing to draw, so nothing to recompute and nobody to wake (a monitor change lands here often)
@@ -836,6 +838,8 @@ pub fn empty_panel() -> ts::EmptyPanel {
 
 /// The panel window's size now, logical px: its grid for the icons it holds (within what the screen allows), or the empty panel's text.
 pub fn overflow_size(cx: &App) -> (f32, f32) {
+    #[cfg(target_os = "linux")]
+    if let Some(size) = super::linux_tray::menu_size(cx) { return size; }
     let d = overflow_data(cx);
     if d.total == 0 {
         let (w, h) = empty_panel().size;
@@ -931,7 +935,9 @@ pub fn hover_move(src: Source, cx: &mut App) {
 }
 
 /// Hands one hover kind to the program that owns the icon at `src`.
-fn tell_hover(src: Source, kind: ClickKind, cx: &App) {
+fn tell_hover(src: Source, kind: ClickKind, cx: &mut App) {
+    #[cfg(target_os = "linux")]
+    if !tray_source::simulated() { return; }
     let Some(icon) = cx.try_global::<TrayState>().and_then(|st| st.icon_of(src)) else { return };
     let at = geo::cursor().or_else(|| source_rect(src, cx).map(|r| (r.left, r.top))).unwrap_or((0, 0));
     deliver(icon, kind, at, cx);
@@ -958,6 +964,18 @@ fn tip_anchor(src: Source, cx: &App) -> Option<super::tray_tip::Anchor> {
 
 /// A button went down on a source.
 pub fn press(src: Source, button: PointerButton, count: usize, cx: &mut App) {
+    #[cfg(target_os = "linux")]
+    if super::linux::local_pointer() {
+        // Wayland has no global pointer to poll after a press (#4875).
+        super::tray_tip::press(cx);
+        if src == Source::Chevron && button == PointerButton::Left {
+            cx.defer(super::panel::toggle_overflow);
+        } else if let Some(icon) = cx.try_global::<TrayState>().and_then(|st| st.icon_of(src)) {
+            let at = source_rect(src, cx).map_or((0, 0), |r| (r.left, r.top));
+            deliver(icon, ts::pointer_click(button, count), at, cx);
+        }
+        return;
+    }
     let Some(at) = geo::cursor() else { return };
     let Some(st) = cx.try_global::<TrayState>() else { return };
     // (a second button pressed while one is held is ignored; every way out of `poll_once` that ends a press clears it)
@@ -1115,9 +1133,12 @@ fn finish_click(ps: &PressState, cursor: (i32, i32), cx: &mut App) {
     }
 }
 
-fn deliver(icon: usize, kind: ClickKind, at: (i32, i32), cx: &App) {
+fn deliver(icon: usize, kind: ClickKind, at: (i32, i32), cx: &mut App) {
     let Some((key, id)) = cx.try_global::<TrayState>().and_then(|s| s.icons().get(icon)).map(|i| (i.key, i.id.clone())) else { return };
-    if !tray_source::deliver_click(key, TrayClick { kind, at, id }) {
+    let click = TrayClick { kind, at, id };
+    #[cfg(target_os = "linux")]
+    if super::linux_tray::deliver(key, &click, cx) { return; }
+    if !tray_source::deliver_click(key, click) {
         log::debug!("tray: a click on an icon that is not there any more");
     }
 }

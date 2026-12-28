@@ -314,20 +314,38 @@ impl<'a> Reader<'a> {
         Some(s)
     }
 
-    /// Visit an a{sv} without allocating a second copy of the property map.
-    /// The callback reads exactly one value of the supplied type.
-    pub(crate) fn properties(&mut self, mut read: impl FnMut(&str, &str, &mut Self) -> Option<()>) -> Option<()> {
+    /// An array starts after the padding required by its first element.
+    /// Keep the enclosing reader's alignment for nested structs and variants.
+    pub(crate) fn array(&mut self, align: usize, mut element: impl FnMut(&mut Self) -> Option<()>) -> Option<()> {
         let len = self.u32()? as usize;
-        self.pad(8)?;
+        self.pad(align)?;
         let end = self.pos.checked_add(len)?;
         if end > self.buf.len() { return None; }
         while self.pos < end {
-            self.pad(8)?;
-            let key = self.string()?;
-            let ty = self.signature()?;
-            read(key, ty, self)?;
+            self.pad(align)?;
+            let at = self.pos;
+            element(self)?;
+            if self.pos <= at { return None; }
         }
         (self.pos == end).then_some(())
+    }
+
+    pub(crate) fn bytes(&mut self) -> Option<&'a [u8]> {
+        let len = self.u32()? as usize;
+        let end = self.pos.checked_add(len)?;
+        let slice = self.buf.get(self.pos..end)?;
+        self.pos = end;
+        Some(slice)
+    }
+
+    /// Visit an a{sv} without allocating a second copy of the property map.
+    /// The callback reads exactly one value of the supplied type.
+    pub(crate) fn properties(&mut self, mut read: impl FnMut(&str, &str, &mut Self) -> Option<()>) -> Option<()> {
+        self.array(8, |r| {
+            let key = r.string()?;
+            let ty = r.signature()?;
+            read(key, ty, r)
+        })
     }
 
     /// A player can include extra metadata. Skip whole arrays by their byte

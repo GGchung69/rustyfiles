@@ -140,8 +140,7 @@ pub mod shell {
         pub fn current() -> Option<ShellMode> { None }
     }
     pub mod trayhost {
-        pub fn on_settings(_cx: &mut gpui::App) {}
-        pub fn stop(_cx: &mut gpui::App) {}
+        pub use crate::dock::linux_tray::{on_settings, stop};
     }
     pub mod startup {
         pub fn run_once_per_sign_in(_ready: Option<std::sync::mpsc::Receiver<()>>) {}

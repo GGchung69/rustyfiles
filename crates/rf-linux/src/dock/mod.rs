@@ -17,6 +17,7 @@ pub mod panel;
 pub mod startapps;
 pub mod startrecent;
 pub mod startuser;
+pub mod status_notifier;
 pub mod system;
 pub mod desktop;
 #[path = "../../../rf-win/src/dock/thin.rs"]

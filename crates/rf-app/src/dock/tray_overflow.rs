@@ -140,6 +140,8 @@ impl OverflowView {
     }
 
     pub fn on_close(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        #[cfg(target_os = "linux")]
+        super::linux_tray::clear_menu(cx);
         self.closing = true;
         self.anim = Some((Instant::now(), false));
         cx.notify();
@@ -161,6 +163,12 @@ impl OverflowView {
 
     fn key(&mut self, ev: &KeyDownEvent, cx: &mut Context<Self>) {
         if !self.live() {
+            return;
+        }
+        #[cfg(target_os = "linux")]
+        if super::linux_tray::menu_key(&ev.keystroke.key, cx) {
+            cx.stop_propagation();
+            cx.notify();
             return;
         }
         let m = ev.keystroke.modifiers;
@@ -272,6 +280,8 @@ impl Render for OverflowView {
             edge.a = 0.8;
             body = body.child(div().absolute().inset_0().rounded(px(8.)).border_2().border_color(edge));
         }
+        #[cfg(target_os = "linux")]
+        let body = super::linux_tray::menu_view(hover, cx).unwrap_or(body);
         let font = super::host::dock_font(cx);
         div()
             .id("tray-overflow-panel")

@@ -183,7 +183,15 @@ pub(crate) fn entries() -> Vec<Entry> {
             | "dock_hide_recycle_bin" | "dock_hide_downloads" | "dock_running_divider"
             | "dock_clock_seconds" | "dock_clock_hide_date" | "dock_calendar_weeks"
             | "dock_battery_level" | "dock_battery_block" | "dock_network_speed"
+            | "shell_tray_host" | "dock_tray_all_icons" | "dock_tray_compact"
+            | "dock_tray_two_rows" | "dock_tray_chevron_left"
         ) || (external && e.field == "dock_monitor_brightness"));
+        for row in &mut all {
+            if matches!(row.field, "shell_tray_host" | "dock_tray_all_icons" | "dock_tray_two_rows") {
+                // The desktop retains its own tray on Linux (#4875).
+                row.desc = None;
+            }
+        }
         if let Some(switch) = all.iter_mut().find(|e| e.field == "dock_enabled") {
             switch.desc = Some(t!("Dock, oturum açtığınızda kendiliğinden başlar."));
         }
@@ -3344,7 +3352,9 @@ mod tests {
         assert!(rows.iter().all(|e| crate::settings_nav::on_this_system(e.section.sub())));
         assert!(rows.iter().any(|e| e.field == "dock_network_speed"));
         assert_eq!(rows.iter().any(|e| e.field == "dock_monitor_brightness"), rf_win::sysstatus::brightness::supports_external());
-        assert!(rows.iter().all(|e| !matches!(e.field, "dock_windows_font" | "dock_tray_all_icons" | "dock_win_search")));
+        assert!(rows.iter().any(|e| e.field == "shell_tray_host"));
+        assert!(rows.iter().any(|e| e.field == "dock_tray_all_icons"));
+        assert!(rows.iter().all(|e| !matches!(e.field, "dock_windows_font" | "dock_win_search")));
         let mut s = Settings::default();
         let [switch] = rows.iter().filter(|e| e.field == "dock_enabled").collect::<Vec<_>>()[..] else { panic!("one switch") };
         let Control::Switch(get, set) = switch.control else { panic!("the session switch") };
