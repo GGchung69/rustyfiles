@@ -258,7 +258,12 @@ pub fn set_visible(hwnd: isize, visible: bool) {
     let Some(win) = x11_window(hwnd) else { return };
     let result = with_x11(|conn| {
         if visible {
+            // Openbox drops the all-desktops hint on withdrawal. Keep both
+            // the islands and their struts on every workspace after auto-hide.
+            let desktop = atom(conn, b"_NET_WM_DESKTOP")?;
+            conn.change_property32(PropMode::REPLACE, win, desktop, AtomEnum::CARDINAL, &[u32::MAX])?;
             conn.map_window(win).context("X11 MapWindow")?;
+            super::x11::send_root_message(win, desktop, [u32::MAX, 1, 0, 0, 0])?;
         } else {
             conn.unmap_window(win).context("X11 UnmapWindow")?;
         }

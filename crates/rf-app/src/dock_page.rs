@@ -177,6 +177,7 @@ pub(crate) fn entries() -> Vec<Entry> {
         let external = false;
         all.retain(|e| matches!(e.field,
             "dock_enabled" | "dock_size" | "dock_position" | "dock_all_monitors" | "dock_reserve"
+            | "dock_autohide" | "dock_autohide_delay" | "dock_reveal_delay"
             | "dock_corner_radius" | "dock_icon_gap" | "dock_magnify" | "dock_lock_icons"
             | "dock_start_size" | "dock_start_app_overview" | "dock_search"
             | "dock_hover_previews" | "dock_preview_size" | "dock_preview_close_ms"
@@ -185,7 +186,8 @@ pub(crate) fn entries() -> Vec<Entry> {
             | "dock_battery_level" | "dock_battery_block" | "dock_network_speed"
             | "shell_tray_host" | "dock_tray_all_icons" | "dock_tray_compact"
             | "dock_tray_two_rows" | "dock_tray_chevron_left"
-        ) || (external && e.field == "dock_monitor_brightness"));
+        ) || (external && e.field == "dock_monitor_brightness")
+            || (e.field == "dock_autohide_slide" && std::env::var_os("WAYLAND_DISPLAY").is_none_or(|v| v.is_empty())));
         for row in &mut all {
             if matches!(row.field, "shell_tray_host" | "dock_tray_all_icons" | "dock_tray_two_rows") {
                 // The desktop retains its own tray on Linux (#4875).
@@ -3351,6 +3353,8 @@ mod tests {
         assert_eq!(sections, [Section::Dock, Section::Look, Section::Start, Section::Apps, Section::Tray]);
         assert!(rows.iter().all(|e| crate::settings_nav::on_this_system(e.section.sub())));
         assert!(rows.iter().any(|e| e.field == "dock_network_speed"));
+        assert!(rows.iter().any(|e| e.field == "dock_autohide"));
+        assert!(rows.iter().any(|e| e.field == "dock_reveal_delay"));
         assert_eq!(rows.iter().any(|e| e.field == "dock_monitor_brightness"), rf_win::sysstatus::brightness::supports_external());
         assert!(rows.iter().any(|e| e.field == "shell_tray_host"));
         assert!(rows.iter().any(|e| e.field == "dock_tray_all_icons"));

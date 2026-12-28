@@ -1195,6 +1195,11 @@ struct Frame<V: Render + 'static> {
 
 impl<V: Render + 'static> Render for Frame<V> {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        #[cfg(target_os = "linux")]
+        if super::linux::local_pointer() && !dock_frame_visible_on(self.mon, cx) {
+            super::linux::hide(_window, dock_edge(cx), !is_fullscreen_on(self.mon, cx));
+            return div().size_full();
+        }
         let [l, t, r, b] = if self.inset { insets_on(self.mon, self.kind, cx).margins } else { [0.0; 4] };
         let font = dock_font(cx);
         let frame = div().size_full().when_some(font, |d, f| d.font_family(f)).pl(px(l)).pt(px(t)).pr(px(r)).pb(px(b));
@@ -1681,6 +1686,8 @@ fn apply_visibility(mon: MonId, cx: &mut App) {
     }
     // (a slide left to run hides and puts back the islands itself)
     let hwnds: Vec<isize> = if leaving { Vec::new() } else { dock.placed.iter().map(|p| p.hwnd).collect() };
+    #[cfg(target_os = "linux")]
+    let handles: Vec<_> = dock.placed.iter().map(|p| p.handle).collect();
     let home: Vec<(isize, Rect)> = if stopped == Some(true) { island_windows(dock) } else { Vec::new() };
     let panel_here = host.active_dock().id == mon;
     // Full-screen parking (issue 3200, Windows 10): hiding an island with ShowWindow and showing it again after the full-screen
@@ -1713,6 +1720,19 @@ fn apply_visibility(mon: MonId, cx: &mut App) {
         (Vec::new(), Vec::new())
     };
     let restored = !coming_back.is_empty();
+    #[cfg(target_os = "linux")]
+    let hwnds = if super::linux::local_pointer() {
+        // Keep the surface mapped for enter events, including on XWayland.
+        cx.defer(move |cx| {
+            for handle in handles {
+                let _ = handle.update(cx, |_, window, _| {
+                    if visible { window.set_input_region(None); }
+                    window.refresh();
+                });
+            }
+        });
+        Vec::new()
+    } else { hwnds };
     on_message_loop(cx, move || {
         // (hidden before they are put back: a slide away stopped by a full-screen program moved the islands back while they were
         // still shown, and the dock flashed up at its place for a frame before it went (issue 2718))
@@ -2931,7 +2951,15 @@ fn sync_autohide(cx: &mut App) {
     let task = cx.spawn(async move |cx| {
         loop {
             cx.background_executor().timer(AUTOHIDE_EVERY).await;
-            if !cx.update(autohide_step) {
+            #[cfg(target_os = "linux")]
+            let pointer = if super::linux::local_pointer() {
+                None
+            } else {
+                cx.background_executor().spawn(async { rf_win::dock::panel::cursor() }).await
+            };
+            #[cfg(not(target_os = "linux"))]
+            let pointer = cursor_px();
+            if !cx.update(|cx| autohide_step(pointer, cx)) {
                 break;
             }
         }
@@ -3053,6 +3081,8 @@ fn slide_tuck(mon: MonId, cx: &mut App) {
     // (its own switch alone decides, not `animations()`: with the Dock's performance mode or Windows' animation effects off the
     // slide played up to 1.3.3 and was asked for by turning it on, #5701)
     let on = cx.try_global::<Settings>().is_some_and(|s| s.dock_autohide_slide);
+    #[cfg(target_os = "linux")]
+    let on = on && !super::linux::local_pointer();
     // (the slide's own clock runs at the chosen speed; one that changes meanwhile counts from the next slide on)
     let speed = f32::from(super::plan::animation_speed(cx.try_global::<Settings>())) / 100.0;
     let active = cx.try_global::<Host>().map(|h| h.active_dock().id);
@@ -3249,12 +3279,16 @@ fn cursor_px() -> Option<(i32, i32)> {
 }
 
 /// One look at the pointer for auto-hide (see [`autohide_decision`]). False when the watch is to stop.
-fn autohide_step(cx: &mut App) -> bool {
+fn autohide_step(pointer: Option<(i32, i32)>, cx: &mut App) -> bool {
     let Some(host) = cx.try_global::<Host>() else { return false };
     if !host.prefs.autohide {
         return false;
     }
-    let Some((x, y)) = cursor_px() else { return true };
+    #[cfg(target_os = "linux")]
+    let local = super::linux::local_pointer();
+    #[cfg(not(target_os = "linux"))]
+    let local = false;
+    if pointer.is_none() && !local { return true; }
     let active = host.active_dock().id;
     let busy = super::panel::is_open(cx)
         || super::app_menu::is_open(cx)
@@ -3294,12 +3328,19 @@ fn autohide_step(cx: &mut App) -> bool {
     // (issue 4667). Without that setting every dock already counts as covered above.
     let now = Instant::now();
     let mut changed = Vec::new();
+    #[cfg(target_os = "linux")]
+    let over: Vec<_> = if local {
+        let handles: Vec<_> = host.docks.iter().flat_map(|d| d.placed.iter().map(|p| (d.id, p.handle))).collect();
+        handles.into_iter().filter_map(|(id, handle)| {
+            handle.update(cx, |_, w, _| w.is_window_hovered()).unwrap_or(false).then_some(id)
+        }).collect()
+    } else { Vec::new() };
     let Some(h) = host_mut(cx) else { return false };
     for (id, r, band, covered, searching) in looks {
         let Some(d) = h.docks.iter_mut().find(|d| d.id == id) else { continue };
         let edge = h.prefs.position;
         let r = layout::edge_axes(r, edge);
-        let (x, y) = logical_point((x, y), edge);
+        let (x, y) = logical_point(pointer.unwrap_or_default(), edge);
         let in_x = x >= r.left && x < r.right;
         // (the inward coordinate must still be inside this monitor: on stacked monitors a bare
         // `y >= bottom - band` also matches every point of the next monitor below, so the upper
@@ -3310,6 +3351,8 @@ fn autohide_step(cx: &mut App) -> bool {
             in_x && in_y && y >= r.bottom - band - 16,
             (busy && id == active) || wanting || searching,
         );
+        #[cfg(target_os = "linux")]
+        let (at_edge, near) = if local { (over.contains(&id), over.contains(&id)) } else { (at_edge, near) };
         // Only the pointer is made to wait: the Start panel opened by the Windows key (`kept`) still brings the dock up at once.
         d.edge_since = if at_edge { Some(d.edge_since.unwrap_or(now)) } else { None };
         let at_edge = edge_held(d.edge_since, now, reveal_after);

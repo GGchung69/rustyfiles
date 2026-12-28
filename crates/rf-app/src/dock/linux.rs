@@ -17,6 +17,25 @@ pub(super) fn local_pointer() -> bool {
     std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty())
 }
 
+// Wayland has no global pointer. An empty island leaves a narrow input
+// region at its outer edge so it can receive the next enter (#4875).
+fn reveal_strip(edge: DockEdge, w: f32, h: f32) -> [f32; 4] {
+    let (x, y) = (w.min(2.), h.min(2.));
+    match edge {
+        DockEdge::Top => [0., 0., w, y],
+        DockEdge::Bottom => [0., h - y, w, y],
+        DockEdge::Left => [0., 0., x, h],
+        DockEdge::Right => [w - x, 0., x, h],
+    }
+}
+
+pub(super) fn hide(window: &Window, edge: DockEdge, reveal: bool) {
+    let view = window.viewport_size();
+    let [x, y, w, h] = reveal_strip(edge, view.width.into(), view.height.into());
+    let strip = [Bounds::new(point(px(x), px(y)), size(px(w), px(h)))];
+    window.set_input_region(Some(if reveal { &strip } else { &[] }));
+}
+
 /// Two outputs can report identical bounds. Select the output by its GPUI id, even if it
 /// was connected after startup or has the same resolution as another monitor.
 pub(super) fn display_for(name: Option<&str>, cx: &App) -> Option<DisplayId> {
@@ -214,6 +233,15 @@ pub(super) fn closed(id: gpui::WindowId, cx: &mut App) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hidden_islands_only_take_input_at_the_selected_edge() {
+        assert_eq!(reveal_strip(DockEdge::Top, 80., 48.), [0., 0., 80., 2.]);
+        assert_eq!(reveal_strip(DockEdge::Bottom, 80., 48.), [0., 46., 80., 2.]);
+        assert_eq!(reveal_strip(DockEdge::Right, 48., 80.), [46., 0., 2., 80.]);
+        assert_eq!(reveal_strip(DockEdge::Left, 48., 80.), [0., 0., 2., 80.]);
+        assert_eq!(reveal_strip(DockEdge::Right, 1., 80.), [0., 0., 1., 80.]);
+    }
 
     #[test]
     fn popups_open_toward_the_desktop_and_grow_away_from_the_corners() {
