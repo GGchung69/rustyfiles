@@ -614,7 +614,7 @@ impl RightIsland {
         }
         let clock_w = self.clock_width();
         if self.mon.is_home() {
-            plan::SIDE_PAD + plan::status_block_of(&self.status_widths(cx)) + clock_w + plan::RIGHT_GAP + plan::BUTTON + plan::SIDE_PAD + self.tray_extra + if show_desktop_on(cx) { plan::SHOW_DESKTOP_EXTRA } else { 0.0 }
+            plan::SIDE_PAD + plan::status_block_of(&self.status_widths(cx)) + clock_w + if self.content.bell { plan::RIGHT_GAP + plan::BUTTON } else { 0.0 } + plan::SIDE_PAD + self.tray_extra + if show_desktop_on(cx) { plan::SHOW_DESKTOP_EXTRA } else { 0.0 }
         } else {
             plan::right_width_secondary(clock_w, self.content.bell)
         }
@@ -640,6 +640,8 @@ impl RightIsland {
     /// The host's layout may have changed what this island holds (the bell, by the monitor's width): true when it did.
     fn sync_content(&mut self, cx: &App) -> bool {
         let content = super::host::content_on(self.mon, cx);
+        #[cfg(target_os = "linux")]
+        let content = Content { bell: content.bell && rf_win::dock::desktop::has_notifications(), ..content };
         std::mem::replace(&mut self.content, content) != content
     }
 
@@ -792,7 +794,10 @@ impl RightIsland {
         let clock_width = if super::host::vertical(cx) { self.vertical_clock_h(cx) } else { self.clock_width() };
         if self.mon.is_home() {
             let mut c = super::empty::right_controls_with(clock_width, super::tray_strip::shape(cx), self.tray_extra, &self.status_widths(cx));
-            // the "Show desktop" strip after the bell (the last box), the island's full height
+            if !self.content.bell {
+                c.pop();
+            }
+            // the "Show desktop" strip after the last box, the island's full height
             if show_desktop_on(cx)
                 && let Some(bell) = c.last().copied()
             {
@@ -1236,7 +1241,7 @@ fn own_notifications(cx: &App) -> bool {
 
 /// What a click on the clock does: our calendar, or Windows' notification centre and calendar (Win+N) as before.
 fn open_calendar(mon: MonId, cx: &mut App) {
-    if own_calendar(cx) {
+    if cfg!(target_os = "linux") || own_calendar(cx) {
         super::panel::toggle_calendar_on(mon, cx);
     } else {
         rf_win::dock::triggers::notification_center();
@@ -1245,7 +1250,7 @@ fn open_calendar(mon: MonId, cx: &mut App) {
 
 /// What a click on the bell does: our notification panel, or Windows' notification centre (Win+N) as before.
 fn open_notifications(mon: MonId, cx: &mut App) {
-    if own_notifications(cx) {
+    if cfg!(target_os = "linux") || own_notifications(cx) {
         super::panel::toggle_notifications_on(mon, cx);
     } else {
         rf_win::dock::triggers::notification_center();

@@ -171,6 +171,17 @@ pub fn toggle_calendar_on(mon: MonId, cx: &mut App) {
 
 /// The bell's click on this monitor's dock: opens the notifications there, closes them when they are the open panel there.
 pub fn toggle_notifications_on(mon: MonId, cx: &mut App) {
+    #[cfg(target_os = "linux")]
+    {
+        let _ = mon;
+        super::close(super::CloseCause::Button, cx);
+        cx.background_spawn(async {
+            if let Err(e) = rf_win::dock::desktop::show_notifications() {
+                log::warn!("dock: cannot show notifications: {e}");
+            }
+        }).detach();
+    }
+    #[cfg(not(target_os = "linux"))]
     toggle_made(NOTIFICATIONS, mon, cx);
 }
 

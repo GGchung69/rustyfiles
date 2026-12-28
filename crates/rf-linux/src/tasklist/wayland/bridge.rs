@@ -9,7 +9,16 @@ use std::collections::HashMap;
 use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
 use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
+
+// No notification text or count leaves the shell. Only send toggle requests
+// while its extension is listening, never queue them for the next session.
+static DATE_MENU: AtomicBool = AtomicBool::new(false);
+
+pub(super) fn has_date_menu() -> bool {
+    DATE_MENU.load(Ordering::Relaxed)
+}
 
 const KWIN: &str = "org.kde.KWin";
 const SCRIPTING: &str = "org.kde.kwin.Scripting";
@@ -48,6 +57,7 @@ fn action(command: Option<WaylandCommand>) -> (&'static str, u32) {
         Some(WaylandCommand::Activate(id) | WaylandCommand::Minimize(id, false)) => ("activate", id),
         Some(WaylandCommand::Minimize(id, true)) => ("minimize", id),
         Some(WaylandCommand::Close(id)) => ("close", id),
+        Some(WaylandCommand::Notifications) => ("notifications", 0),
         None => ("", 0),
     }
 }
@@ -170,9 +180,11 @@ fn serve(bus: &mut SessionBus, owner: &str, shared: &Windows, commands: &Receive
                     }
                     Some("Next") if next.is_none() => {
                         next = Some(m.serial);
+                        if gnome { DATE_MENU.store(true, Ordering::Relaxed) }
                         seen = Some(Instant::now());
                     }
                     Some("Detached") if gnome => {
+                        DATE_MENU.store(false, Ordering::Relaxed);
                         shared.lock().unwrap_or_else(|p| p.into_inner()).clear();
                         seen = None;
                         next = None;
@@ -191,6 +203,7 @@ fn serve(bus: &mut SessionBus, owner: &str, shared: &Windows, commands: &Receive
             recv(tick) -> _ => {
                 if seen.is_some_and(|t| t.elapsed() >= Duration::from_secs(15)) {
                     ensure!(gnome, "KWin script stopped");
+                    DATE_MENU.store(false, Ordering::Relaxed);
                     shared.lock().unwrap_or_else(|p| p.into_inner()).clear();
                     seen = None;
                     next = None;
@@ -222,6 +235,7 @@ pub(super) fn run(shared: Windows, commands: Receiver<WaylandCommand>, gnome: bo
     let _ = STOP.set((request, done));
     let result = serve(&mut bus, &owner, &shared, &commands, stop, gnome);
     shared.lock().unwrap_or_else(|p| p.into_inner()).clear();
+    DATE_MENU.store(false, Ordering::Relaxed);
     if !gnome { unload(&mut bus, &owner, &name) }
     let _ = bus.stream.shutdown(std::net::Shutdown::Both);
     let _ = finish.try_send(());
@@ -268,6 +282,7 @@ mod tests {
         assert!(script("org.example.Name", "dock").is_err());
         assert!(script(":1.4", "dock").unwrap().contains("const service = \":1.4\";"));
         assert_eq!(action(None), ("", 0));
+        assert_eq!(action(Some(WaylandCommand::Notifications)), ("notifications", 0));
         assert_eq!(action(Some(WaylandCommand::Activate(5))), ("activate", 5));
         assert_eq!(action(Some(WaylandCommand::Minimize(5, true))), ("minimize", 5));
         assert_eq!(action(Some(WaylandCommand::Close(12))), ("close", 12));

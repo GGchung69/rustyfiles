@@ -4272,7 +4272,9 @@ pub fn run(messages: Option<UnboundedReceiver<String>>, cx: &mut App) {
     // what the right island's symbols follow all the time (sound, network)
     if let Some(right) = sys_right {
         // (the bell's badge: a count of the notifications, followed only with the setting on)
-        super::notif_state::init(right.clone(), cx);
+        if !cfg!(target_os = "linux") {
+            super::notif_state::init(right.clone(), cx);
+        }
         super::sysstate::start(right, cx);
     }
     let dark = env.dark;

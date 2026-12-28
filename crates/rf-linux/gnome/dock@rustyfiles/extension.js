@@ -132,6 +132,10 @@ export default class Dock extends Extension {
                     return;
                 }
                 this._next();
+                if (action === 'notifications') {
+                    Main.panel.statusArea.dateMenu.menu.toggle();
+                    return;
+                }
                 const win = this._windows.get(id)?.win;
                 if (!win || !visible(win))
                     return;

@@ -9,6 +9,7 @@ struct Tools {
     monitor: Option<PathBuf>,
     sound: Option<PathBuf>,
     network: Option<PathBuf>,
+    swaync: Option<PathBuf>,
 }
 
 static TOOLS: OnceLock<Tools> = OnceLock::new();
@@ -33,8 +34,27 @@ pub fn prepare() {
         } else {
             first(&paths, &["gnome-system-monitor", "missioncenter", "xfce4-taskmanager", "mate-system-monitor", "plasma-systemmonitor", "lxtask"])
         };
-        Tools { settings, monitor, sound: first(&paths, &["pavucontrol"]), network: first(&paths, &["nm-connection-editor"]) }
+        let swaync = if !kde && crate::tasklist::wayland_session() {
+            first(&paths, &["swaync-client"])
+        } else { None };
+        Tools { settings, monitor, sound: first(&paths, &["pavucontrol"]), network: first(&paths, &["nm-connection-editor"]), swaync }
     });
+}
+
+pub fn has_notifications() -> bool {
+    crate::tasklist::has_date_menu() || TOOLS.get().is_some_and(|t| t.swaync.is_some()) || has_page("ms-settings:notifications")
+}
+
+pub fn show_notifications() -> anyhow::Result<()> {
+    if crate::tasklist::toggle_date_menu() {
+        return Ok(());
+    }
+    if let Some(client) = TOOLS.get().and_then(|t| t.swaync.as_ref())
+        && std::process::Command::new(client).arg("-t").output().is_ok_and(|out| out.status.success())
+    {
+        return Ok(());
+    }
+    open_page("ms-settings:notifications")
 }
 
 pub fn system_monitor() -> Option<&'static Path> {

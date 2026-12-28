@@ -10,6 +10,7 @@ use std::time::Duration;
 use crossbeam_channel::{RecvTimeoutError, Sender};
 
 mod wayland;
+pub(crate) use wayland::{has_date_menu, toggle_date_menu};
 mod x11;
 
 /// Called by the dock's background quit hook. No thread or bus is opened on other desktops.

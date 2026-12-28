@@ -96,6 +96,7 @@ enum WaylandCommand {
     Activate(u32),
     Minimize(u32, bool),
     Close(u32),
+    Notifications,
 }
 
 struct WaylandShared {
@@ -149,6 +150,14 @@ fn send_command(id: u32, make: impl FnOnce(u32) -> WaylandCommand) -> bool {
         map.contains_key(&id)
     };
     present && shared.commands.send(make(id)).is_ok()
+}
+
+pub(crate) fn has_date_menu() -> bool {
+    bridge::has_date_menu()
+}
+
+pub(crate) fn toggle_date_menu() -> bool {
+    has_date_menu() && shared().is_some_and(|w| w.commands.send(WaylandCommand::Notifications).is_ok())
 }
 
 pub(super) fn activate_window(hwnd: isize) -> bool {
@@ -219,6 +228,7 @@ impl State {
                     }
                 }
             }
+            WaylandCommand::Notifications => {} // Handled by the GNOME bridge only.
             WaylandCommand::Close(id) => {
                 if let Some(handle) = self.handles.get(&id) {
                     handle.close();
