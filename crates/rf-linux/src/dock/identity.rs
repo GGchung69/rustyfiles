@@ -23,7 +23,7 @@ pub struct WindowIdentity<'a> {
     pub exe: Option<&'a Path>,
 }
 
-/// The `.desktop` id of the entry with no `.desktop` suffix, lowered for case-insensitive comparison.
+/// The entry id without the `.desktop` suffix.
 fn id_stem(id: &str) -> &str {
     id.strip_suffix(".desktop").unwrap_or(id)
 }
@@ -111,12 +111,12 @@ pub fn running_groups() -> Vec<(String, Vec<Task>)> {
     running_groups_on(false)
 }
 
-/// The running windows grouped the way the dock shows them: each window first matched to an installed `.desktop` entry (its
-/// lowercase entry id becomes the `app_id`, so X11 windows group by their application rather than by executable path), then
-/// grouped by `Task::group`.
+/// Match the running windows to installed applications before grouping them.
 pub fn running_groups_on(all_desktops: bool) -> Vec<(String, Vec<Task>)> {
-    let mut tasks = crate::tasklist::tasks_on(all_desktops);
-    let details = cached_details();
+    groups(crate::tasklist::tasks_on(all_desktops), &cached_details())
+}
+
+fn groups(mut tasks: Vec<Task>, details: &[AppDetails]) -> Vec<(String, Vec<Task>)> {
     for task in &mut tasks {
         let class = crate::tasklist::window_class(task.hwnd);
         let (wm_instance, wm_class) = match class {
@@ -129,8 +129,10 @@ pub fn running_groups_on(all_desktops: bool) -> Vec<(String, Vec<Task>)> {
             app_id: task.app_id.as_deref(),
             exe: task.exe.as_deref(),
         };
-        if let Some(app) = match_desktop(&details, &info) {
-            task.app_id = Some(app.id.to_lowercase());
+        if let Some(app) = match_desktop(details, &info) {
+            // Task::group folds case for matching. The icon and relaunch
+            // still need the actual filename (org.gnome.Calculator, #4875).
+            task.app_id = Some(app.id.clone());
         } else if standalone(&info) {
             // A copy run from its folder has no installed desktop file. Use
             // our own executable, never a path supplied by a window title.
@@ -162,6 +164,22 @@ mod tests {
         assert_eq!(found.id, "foo.desktop");
         let by_stem = [app("org.gnome.Terminal.desktop", "/usr/bin/gnome-terminal", None)];
         assert_eq!(match_desktop(&by_stem, &info(Some("org.gnome.Terminal"), None, None)).unwrap().id, "org.gnome.Terminal.desktop");
+    }
+
+    #[test]
+    fn running_icons_and_launchers_keep_the_installed_desktop_filename() {
+        use crate::dock::model::{DockItem, IconSource, Launch, merge};
+        let id = "org.gnome.Calculator.desktop";
+        let task = Task {
+            hwnd: 871, title: "Calculator".into(), pid: 5, exe: None,
+            app_id: Some("org.gnome.calculator".into()), minimized: false, relaunch: None,
+        };
+        let groups = groups(vec![task], &[app(id, "gnome-calculator", None)]);
+        assert_eq!(groups[0].0, "org.gnome.calculator.desktop");
+        let items = merge(&[], groups, 871);
+        let DockItem::App(button) = &items[0] else { panic!() };
+        assert_eq!(button.icon, IconSource::Packaged(id.into()));
+        assert_eq!(button.launch, Some(Launch::Exe { path: id.into(), args: String::new() }));
     }
 
     #[test]
