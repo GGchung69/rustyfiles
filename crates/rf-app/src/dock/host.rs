@@ -4445,6 +4445,7 @@ pub fn run(messages: Option<UnboundedReceiver<String>>, cx: &mut App) {
     }
 
     // the glass of each island: looked at often until it runs, then now and then (a glass lost later is noticed)
+    #[cfg(not(target_os = "linux"))]
     cx.spawn(async move |cx| {
         loop {
             let wait = cx.update(|cx| {
