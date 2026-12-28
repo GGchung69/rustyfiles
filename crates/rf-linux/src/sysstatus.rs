@@ -983,20 +983,23 @@ pub mod media {
 }
 
 pub mod network {
-    use std::net::Ipv4Addr;
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
     use std::path::Path;
     use std::sync::Mutex;
-    use std::time::Duration;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
 
     use super::Subscription;
 
     static SNAPSHOT: Mutex<Option<NetworkSnapshot>> = Mutex::new(None);
+    static REFRESH: AtomicUsize = AtomicUsize::new(0);
     const POLL: Duration = Duration::from_secs(2);
 
     #[derive(Clone, Debug, PartialEq, Eq)]
     struct DefaultRoute {
         iface: String,
         gateway: Option<String>,
+        ipv6: bool,
     }
 
     /// What the machine is connected through.
@@ -1149,20 +1152,33 @@ pub mod network {
         links.iter().position(|(l, internet)| *internet && real(l)).or_else(|| links.iter().position(|(l, _)| real(l)))
     }
 
+    fn usable(flags: &str, iface: &str) -> bool {
+        // RTF_UP without RTF_REJECT. Linux also lists a catch-all unreachable IPv6 route on lo.
+        iface != "lo" && u32::from_str_radix(flags, 16).is_ok_and(|bits| bits & 0x201 == 1)
+    }
+
     fn parse_default_route(text: &str) -> Option<DefaultRoute> {
-        for line in text.lines().skip(1) {
-            let fields: Vec<&str> = line.split_whitespace().collect();
-            if fields.len() < 8 || fields[1] != "00000000" || fields[7] != "00000000" {
-                continue;
+        text.lines().skip(1).filter_map(|line| {
+            let f: Vec<_> = line.split_whitespace().collect();
+            if f.len() < 8 || f[1] != "00000000" || f[7] != "00000000" || !usable(f[3], f[0]) {
+                return None;
             }
-            let Ok(flags) = u32::from_str_radix(fields[3], 16) else { continue };
-            if flags & 1 == 0 {
-                continue;
+            let gateway = u32::from_str_radix(f[2], 16).ok()?;
+            let gateway = (gateway != 0).then(|| Ipv4Addr::from(gateway.to_ne_bytes()).to_string());
+            Some((f[6].parse::<u32>().ok()?, DefaultRoute { iface: f[0].into(), gateway, ipv6: false }))
+        }).min_by_key(|(metric, _)| *metric).map(|(_, route)| route)
+    }
+
+    fn parse_ipv6_route(text: &str) -> Option<DefaultRoute> {
+        text.lines().filter_map(|line| {
+            let f: Vec<_> = line.split_whitespace().collect();
+            if f.len() < 10 || f[0] != "00000000000000000000000000000000" || f[1] != "00" || f[3] != "00" || !usable(f[8], f[9]) {
+                return None;
             }
-            let gateway = u32::from_str_radix(fields[2], 16).ok().filter(|g| *g != 0).map(|g| Ipv4Addr::from(g.to_le_bytes()).to_string());
-            return Some(DefaultRoute { iface: fields[0].to_string(), gateway });
-        }
-        None
+            let gateway = u128::from_str_radix(f[4], 16).ok()?;
+            let gateway = (gateway != 0).then(|| Ipv6Addr::from(gateway).to_string());
+            Some((u32::from_str_radix(f[5], 16).ok()?, DefaultRoute { iface: f[9].into(), gateway, ipv6: true }))
+        }).min_by_key(|(metric, _)| *metric).map(|(_, route)| route)
     }
 
     fn parse_resolv(text: &str) -> Vec<String> {
@@ -1220,40 +1236,99 @@ pub mod network {
         super::output_of(&["nmcli", "-t", "-f", "GENERAL.CONNECTION", "dev", "show", iface]).and_then(|text| parse_nmcli_connection(&text))
     }
 
-    /// Reads `/proc`, `/sys` and `/etc/resolv.conf` under the given roots; `wifi_name` names the connected Wi-Fi network.
-    fn read_from(proc_root: &Path, sys_root: &Path, resolv: &Path, wifi_name: &mut dyn FnMut(&str) -> Option<String>) -> NetworkSnapshot {
-        let Ok(route_text) = std::fs::read_to_string(proc_root.join("net/route")) else { return NetworkSnapshot::default() };
-        let Some(route) = parse_default_route(&route_text) else {
-            return NetworkSnapshot { available: true, link: Link::Disconnected, reach: Reach::None, ..Default::default() };
+    #[derive(Clone, Default)]
+    struct Details {
+        name: Option<String>,
+        address: Option<String>,
+        reach: Option<Reach>,
+    }
+
+    fn interface_address(text: &str, ipv6: bool) -> Option<String> {
+        let data: serde_json::Value = serde_json::from_str(text).ok()?;
+        data.as_array()?.iter().filter_map(|iface| iface.get("addr_info")?.as_array()).flatten()
+            .filter(|a| a["scope"] == "global" && a["tentative"] != true && a["dadfailed"] != true)
+            .filter_map(|a| a["local"].as_str()?.parse::<IpAddr>().ok())
+            .find(|ip| ip.is_ipv6() == ipv6 && !ip.is_unspecified() && !ip.is_loopback())
+            .map(|ip| ip.to_string())
+    }
+
+    fn connectivity(state: &str) -> Option<Reach> {
+        match state.trim() {
+            "full" => Some(Reach::Internet),
+            "limited" | "none" => Some(Reach::Local),
+            "portal" => Some(Reach::SignIn),
+            _ => None,
+        }
+    }
+
+    fn query_details(route: &DefaultRoute, wireless: bool) -> Details {
+        let name = if wireless { query_wifi_name(&route.iface) } else { None };
+        let address = super::output_of(&["ip", "-j", "address", "show", "dev", &route.iface, "scope", "global"])
+            .and_then(|s| interface_address(&s, route.ipv6));
+        // Read NetworkManager's existing verdict. Never start a connectivity check from the dock.
+        let reach = super::output_of(&["nmcli", "-t", "-f", "CONNECTIVITY", "general"]).and_then(|s| connectivity(&s));
+        Details { name, address, reach }
+    }
+
+    fn read_from(proc_root: &Path, sys_root: &Path, resolv: &Path, query: &mut dyn FnMut(&DefaultRoute, bool) -> Details) -> NetworkSnapshot {
+        let v4 = std::fs::read_to_string(proc_root.join("net/route")).ok();
+        let route = v4.as_deref().and_then(parse_default_route).or_else(|| {
+            std::fs::read_to_string(proc_root.join("net/ipv6_route")).ok().and_then(|s| parse_ipv6_route(&s))
+        });
+        let Some(route) = route else {
+            let available = v4.is_some() || proc_root.join("net/ipv6_route").is_file();
+            return NetworkSnapshot { available, ..Default::default() };
         };
         let dns = std::fs::read_to_string(resolv).map(|t| parse_resolv(&t)).unwrap_or_default();
         let net_dir = sys_root.join("class/net").join(&route.iface);
         let speed_mbps = std::fs::read_to_string(net_dir.join("speed")).ok().and_then(|t| t.trim().parse::<u64>().ok()).filter(|s| *s > 0);
         let wireless = net_dir.join("wireless").exists() || route.iface.starts_with("wl") || route.iface.starts_with("wlan");
+        let details = query(&route, wireless);
         let link = if wireless {
             let bars = std::fs::read_to_string(proc_root.join("net/wireless"))
                 .ok()
                 .and_then(|t| parse_wireless_bars(&t, &route.iface))
                 .unwrap_or(3);
-            let name = wifi_name(&route.iface).unwrap_or_default();
+            let name = details.name.unwrap_or_default();
             Link::WiFi { name, bars }
         } else {
             Link::Ethernet
         };
-        NetworkSnapshot { available: true, link, reach: Reach::Internet, address: None, gateway: route.gateway, dns, speed_mbps }
+        NetworkSnapshot { available: true, link, reach: details.reach.unwrap_or(Reach::Internet), address: details.address, gateway: route.gateway, dns, speed_mbps }
     }
 
     pub fn subscribe(callback: impl Fn(&NetworkSnapshot) + Send + Sync + 'static) -> Subscription {
-        Subscription::poll(|_| POLL, read_once, callback)
+        // Track routing and signal changes every two seconds, without starting several processes every time.
+        let mut cached: Option<(DefaultRoute, usize, Instant, Details)> = None;
+        Subscription::poll(|_| POLL, move || {
+            let generation = REFRESH.load(Ordering::Relaxed);
+            let snap = read_with(&mut |route, wireless| {
+                if let Some((key, seen, at, details)) = &cached
+                    && key == route && *seen == generation && at.elapsed() < Duration::from_secs(15)
+                {
+                    return details.clone();
+                }
+                let details = query_details(route, wireless);
+                cached = Some((route.clone(), generation, Instant::now(), details.clone()));
+                details
+            });
+            if snap.link == Link::Disconnected {
+                cached = None;
+            }
+            snap
+        }, callback)
     }
     pub fn snapshot() -> Option<NetworkSnapshot> {
         SNAPSHOT.lock().unwrap_or_else(|p| p.into_inner()).clone()
     }
     pub fn refresh() {
-        // The watcher already reads every two seconds; forcing a read here would block its caller (the control centre opens on the UI thread).
+        REFRESH.fetch_add(1, Ordering::Relaxed);
     }
     pub fn read_once() -> NetworkSnapshot {
-        let snap = read_from(Path::new("/proc"), Path::new("/sys"), Path::new("/etc/resolv.conf"), &mut |iface| query_wifi_name(iface));
+        read_with(&mut query_details)
+    }
+    fn read_with(query: &mut dyn FnMut(&DefaultRoute, bool) -> Details) -> NetworkSnapshot {
+        let snap = read_from(Path::new("/proc"), Path::new("/sys"), Path::new("/etc/resolv.conf"), query);
         *SNAPSHOT.lock().unwrap_or_else(|p| p.into_inner()) = Some(snap.clone());
         snap
     }
@@ -1305,6 +1380,42 @@ pub mod network {
         }
 
         #[test]
+        fn the_active_default_route_has_the_lowest_usable_metric() {
+            let route = |name, flags, metric: u32| route_with(name, "00000000", flags).replace("\t600\t", &format!("\t{metric}\t"));
+            let routes = route("wlan0", "0001", 600) + &route("tun0", "0201", 10) + &route("eth0", "0001", 50);
+            assert_eq!(parse_default_route(&routes).unwrap().iface, "eth0");
+            assert!(parse_default_route(&route("lo", "0001", 0)).is_none());
+        }
+
+        #[test]
+        fn an_ipv6_only_route_can_reach_a_sign_in_page() {
+            let root = scratch("network-v6");
+            let z = "00000000000000000000000000000000";
+            let reject = format!("{z} 00 {z} 00 {z} ffffffff 0 0 00200200 lo\n");
+            assert!(parse_ipv6_route(&reject).is_none());
+            let route = format!("{z} 00 {z} 00 fe800000000000000000000000000001 00000400 0 0 00000003 eth0\n");
+            write(&root.join("net/ipv6_route"), &(reject + &route));
+            let ips = r#"[{"addr_info":[{},{"scope":"global","local":"192.0.2.9"},
+                {"scope":"link","local":"fe80::2"},{"scope":"global","local":"2001:db8::3","tentative":true},
+                {"scope":"global","local":"2001:db8::4"}]}]"#;
+            let snap = read_from(&root, &root, &root.join("resolv.conf"), &mut |r, wireless| {
+                assert!(!wireless);
+                Details { address: interface_address(ips, r.ipv6), reach: connectivity("portal\n"), ..Default::default() }
+            });
+            assert!(snap.available);
+            assert_eq!(snap.address.as_deref(), Some("2001:db8::4"));
+            assert_eq!(snap.gateway.as_deref(), Some("fe80::1"));
+            assert_eq!(snap.reach, Reach::SignIn);
+            assert_eq!(glyph(&snap), NetworkGlyph::NoInternet);
+            assert_eq!(interface_address(ips, false).as_deref(), Some("192.0.2.9"));
+            assert_eq!(interface_address("not JSON", false), None);
+            assert_eq!(connectivity("limited"), Some(Reach::Local));
+            assert_eq!(connectivity("full"), Some(Reach::Internet));
+            assert_eq!(connectivity("unknown"), None);
+            std::fs::remove_dir_all(root).unwrap();
+        }
+
+        #[test]
         fn an_ethernet_route_reads_its_gateway_dns_and_speed() {
             let root = scratch("network-ethernet");
             let proc = root.join("proc");
@@ -1313,7 +1424,7 @@ pub mod network {
             write(&proc.join("net/route"), &route_with("eth0", "0101A8C0", "0003"));
             write(&sys.join("class/net/eth0/speed"), "1000\n");
             write(&resolv, "nameserver 1.1.1.1\nnameserver 9.9.9.9\n");
-            let got = read_from(&proc, &sys, &resolv, &mut |_| None);
+            let got = read_from(&proc, &sys, &resolv, &mut |_, _| Details::default());
             assert!(got.available);
             assert_eq!(got.link, Link::Ethernet);
             assert_eq!(got.reach, Reach::Internet);
@@ -1332,12 +1443,12 @@ pub mod network {
             write(&proc.join("net/route"), &route_with("wlan0", "0101A8C0", "0003"));
             write(&proc.join("net/wireless"), " face | tus | link level noise\n wlan0: 0000   70.  -30.  -256        0      0\n");
             std::fs::create_dir_all(sys.join("class/net/wlan0/wireless")).unwrap();
-            let got = read_from(&proc, &sys, &resolv, &mut |_| Some("Home Wi-Fi".into()));
+            let got = read_from(&proc, &sys, &resolv, &mut |_, _| Details { name: Some("Home Wi-Fi".into()), ..Default::default() });
             assert_eq!(got.link, Link::WiFi { name: "Home Wi-Fi".into(), bars: 5 });
-            let got = read_from(&proc, &sys, &resolv, &mut |_| None);
+            let got = read_from(&proc, &sys, &resolv, &mut |_, _| Details::default());
             assert_eq!(got.link, Link::WiFi { name: String::new(), bars: 5 });
             std::fs::remove_file(proc.join("net/route")).unwrap();
-            let missing = read_from(&proc, &sys, &resolv, &mut |_| None);
+            let missing = read_from(&proc, &sys, &resolv, &mut |_, _| Details::default());
             assert!(!missing.available);
             assert_eq!(missing.link, Link::Disconnected);
             let _ = std::fs::remove_dir_all(&root);
