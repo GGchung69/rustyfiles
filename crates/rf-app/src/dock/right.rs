@@ -1633,7 +1633,7 @@ impl Render for RightIsland {
                             // Wayland only reports pointer events on our surfaces. Polling a global
                             // cursor position would discard the press before it reaches the button.
                             #[cfg(target_os = "linux")]
-                            if super::linux::wayland() {
+                            if super::linux::local_pointer() {
                                 cx.defer(move |cx| run_status(which, cx));
                                 return;
                             }

@@ -144,7 +144,7 @@ pub fn sync_grace(cx: &mut App) {
 
 fn enabled(cx: &App) -> bool {
     #[cfg(target_os = "linux")]
-    if super::linux::wayland() && super::linux::has_popup(cx) {
+    if super::linux::local_pointer() && super::linux::has_popup(cx) {
         return false;
     }
     cx.try_global::<Settings>().is_none_or(|s| s.dock_hover_previews)
@@ -524,7 +524,11 @@ fn look_once(generation: u64, cx: &mut App) -> bool {
     }
     let Some(key) = key else { return false };
     #[cfg(target_os = "linux")]
-    if super::linux::wayland() {
+    let local = super::linux::local_pointer();
+    #[cfg(not(target_os = "linux"))]
+    let local = false;
+    #[cfg(target_os = "linux")]
+    if local {
         let handle = h.made.as_ref().map(|m| m.handle);
         let over_preview = handle.is_some_and(|w| w.update(cx, |_, w, _| w.is_window_hovered()).unwrap_or(false));
         let over_apps = super::linux::hovering(host::Kind::Middle, cx) || super::linux::hovering(host::Kind::Left, cx);
@@ -539,7 +543,8 @@ fn look_once(generation: u64, cx: &mut App) -> bool {
     // The pointer. Windows tells a window that the pointer left it but sends no last move, so a pointer that goes from a card out of
     // the preview, or from an icon up out of the dock's window, is never reported by the toolkit's hover events. Read it here; the
     // machine ignores a repeat of what it already knows.
-    if let (Some(cursor), Some((scale, _, glass))) = (geo::cursor(), popup_win::anchor_basis(cx))
+    let cursor = if local { None } else { geo::cursor() };
+    if let (Some(cursor), Some((scale, _, glass))) = (cursor, popup_win::anchor_basis(cx))
         && {
             let edge = host::dock_edge(cx);
             let axes = |r| rf_win::dock::layout::edge_axes(r, edge);
@@ -559,7 +564,7 @@ fn look_once(generation: u64, cx: &mut App) -> bool {
     }
     // The other way round: the toolkit reports the pointer coming onto the preview only when it knows that it had left. A leave it
     // missed (see above) made the next visit silent, and the preview closed under a pointer resting on it.
-    if let Some((x, y)) = geo::cursor()
+    if let Some((x, y)) = cursor
         && (rect.left..rect.right).contains(&x)
         && (rect.top..rect.bottom).contains(&y)
     {

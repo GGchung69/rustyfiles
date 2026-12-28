@@ -11,6 +11,12 @@ pub(super) fn wayland() -> bool {
     rf_win::tasklist::wayland_session()
 }
 
+// XWayland keeps returning its last pointer position when the pointer moves
+// to a native window. Both Wayland backends need enter/leave events instead.
+pub(super) fn local_pointer() -> bool {
+    std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty())
+}
+
 /// Two outputs can report identical bounds. Select the output by its GPUI id, even if it
 /// was connected after startup or has the same resolution as another monitor.
 pub(super) fn display_for(name: Option<&str>, cx: &App) -> Option<DisplayId> {

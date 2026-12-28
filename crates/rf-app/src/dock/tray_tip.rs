@@ -383,7 +383,7 @@ fn look_once(generation: u64, icon: Rect, cx: &mut App) -> bool {
         return false;
     }
     #[cfg(target_os = "linux")]
-    if super::linux::wayland() && (super::linux::has_popup(cx) || !super::linux::hovering(host::Kind::Right, cx)) {
+    if super::linux::local_pointer() && (super::linux::has_popup(cx) || !super::linux::hovering(host::Kind::Right, cx)) {
         dismiss(cx);
         return false;
     }
