@@ -98,46 +98,61 @@ fn atom(_conn: &RustConnection, name: &[u8]) -> anyhow::Result<u32> {
     super::x11::atom(name)
 }
 
-/// Writes the dock's current reservation to the X11 strut properties of `win` (zeros when no band is wanted).
-fn apply_struts(conn: &RustConnection, win: u32) -> anyhow::Result<()> {
-    let (want, edge) = super::system::reserved();
-    let (strut, partial) = match (want, super::system::primary_monitor()) {
-        (Some(thickness), Some(monitor)) if thickness > 0 => {
-            let m = monitor.rect;
-            let mut values = [0u32; 12];
-            match edge {
-                DockEdge::Bottom => {
-                    let top = (m.bottom - thickness).max(m.top);
-                    values[3] = bottom_strut_height(m, top).min(m.height().max(0) as u32);
-                    values[10] = m.left.max(0) as u32;
-                    values[11] = (m.right - 1).max(m.left).max(0) as u32;
-                }
-                DockEdge::Right => {
-                    values[1] = thickness.max(0) as u32;
-                    values[6] = m.top.max(0) as u32;
-                    values[7] = (m.bottom - 1).max(m.top).max(0) as u32;
-                }
-                DockEdge::Top => {
-                    values[2] = thickness.max(0) as u32;
-                    values[8] = m.left.max(0) as u32;
-                    values[9] = (m.right - 1).max(m.left).max(0) as u32;
-                }
-                DockEdge::Left => {
-                    values[0] = thickness.max(0) as u32;
-                    values[4] = m.top.max(0) as u32;
-                    values[5] = (m.bottom - 1).max(m.top).max(0) as u32;
-                }
-            }
-            (Struts { left: values[0], right: values[1], top: values[2], bottom: values[3] }, values)
-        }
-        _ => (Struts::default(), [0u32; 12]),
+/// EWMH struts extend from the root screen edge, including any unused gap
+/// under a shorter monitor. An interior edge cannot be reserved through another
+/// display without taking that display's work area away (#4875).
+fn strut_for(root: Rect, m: Rect, others: &[Rect], edge: DockEdge, thickness: i32) -> [u32; 12] {
+    let mut values = [0u32; 12];
+    if thickness <= 0 || m.width() <= 0 || m.height() <= 0 {
+        return values;
+    }
+    let (index, depth, start, end) = match edge {
+        DockEdge::Left => (0, m.left - root.left + thickness.min(m.width()), m.top, m.bottom),
+        DockEdge::Right => (1, root.right - m.right + thickness.min(m.width()), m.top, m.bottom),
+        DockEdge::Top => (2, m.top - root.top + thickness.min(m.height()), m.left, m.right),
+        DockEdge::Bottom => (3, root.bottom - m.bottom + thickness.min(m.height()), m.left, m.right),
     };
-    let partial_atom = atom(conn, b"_NET_WM_STRUT_PARTIAL")?;
-    let strut_atom = atom(conn, b"_NET_WM_STRUT")?;
-    conn.change_property32(PropMode::REPLACE, win, partial_atom, AtomEnum::CARDINAL, &partial).context("X11 _NET_WM_STRUT_PARTIAL")?;
-    conn.change_property32(PropMode::REPLACE, win, strut_atom, AtomEnum::CARDINAL, &[strut.left, strut.right, strut.top, strut.bottom])
-        .context("X11 _NET_WM_STRUT")?;
-    Ok(())
+    for &r in others {
+        if r == m { continue }
+        let overlaps_y = r.bottom > m.top && r.top < m.bottom;
+        let overlaps_x = r.right > m.left && r.left < m.right;
+        let blocked = match edge {
+            DockEdge::Left => overlaps_y && r.left < m.left,
+            DockEdge::Right => overlaps_y && r.right > m.right,
+            DockEdge::Top => overlaps_x && r.top < m.top,
+            DockEdge::Bottom => overlaps_x && r.bottom > m.bottom,
+        };
+        if blocked { return values }
+    }
+    values[index] = depth.max(0) as u32;
+    values[4 + 2 * index] = start.max(0) as u32;
+    values[5 + 2 * index] = (end - 1).max(0) as u32;
+    values
+}
+
+/// The middle island owns its entire monitor's reservation, even when only a
+/// side island moves. Clearing a reservation must also work without moving a window.
+pub fn reserve_x11(windows: &[(isize, Option<String>)], bands: &[(String, i32)]) -> anyhow::Result<()> {
+    let Some(root) = super::system::x11_bounds() else { return Ok(()) };
+    let displays = super::system::cached_displays();
+    let rects: Vec<_> = displays.iter().map(|d| d.info.rect).collect();
+    let (want, edge) = super::system::reserved();
+    with_x11(|conn| {
+        let partial_atom = atom(conn, b"_NET_WM_STRUT_PARTIAL")?;
+        let strut_atom = atom(conn, b"_NET_WM_STRUT")?;
+        for (hwnd, name) in windows {
+            let Some(win) = x11_window(*hwnd) else { continue };
+            let display = displays.iter().find(|d| name.as_ref().map_or(d.primary, |n| *n == d.name));
+            let thickness = match name {
+                None => want,
+                Some(name) => bands.iter().find(|(n, _)| n == name).map(|(_, t)| *t),
+            };
+            let partial = display.map_or([0; 12], |d| strut_for(root, d.info.rect, &rects, edge, thickness.unwrap_or(0)));
+            conn.change_property32(PropMode::REPLACE, win, partial_atom, AtomEnum::CARDINAL, &partial).context("X11 _NET_WM_STRUT_PARTIAL")?;
+            conn.change_property32(PropMode::REPLACE, win, strut_atom, AtomEnum::CARDINAL, &partial[..4]).context("X11 _NET_WM_STRUT")?;
+        }
+        conn.flush().context("X11 strut flush")
+    })
 }
 
 pub fn make_island(hwnd: isize) -> anyhow::Result<()> {
@@ -198,7 +213,6 @@ pub fn place(hwnd: isize, r: Rect) -> bool {
             ..Default::default()
         };
         conn.configure_window(win, &aux).context("X11 ConfigureWindow")?;
-        apply_struts(conn, win)?;
         conn.flush().context("X11 flush")?;
         Ok(())
     });
@@ -271,6 +285,23 @@ mod tests {
         assert_eq!(bottom_strut_height(monitor, 1080), 0);
         assert_eq!(bottom_strut_height(monitor, 1200), 0);
         assert_eq!(bottom_strut_height(monitor, 900), 180);
+    }
+
+    #[test]
+    fn struts_span_their_own_monitor_in_root_coordinates() {
+        let root = Rect::new(0, 0, 2304, 1024);
+        let a = Rect::new(0, 0, 1280, 1024);
+        let b = Rect::new(1280, 0, 2304, 768);
+        let displays = [a, b];
+        assert_eq!(strut_for(root, a, &displays, DockEdge::Bottom, 68), [0, 0, 0, 68, 0, 0, 0, 0, 0, 0, 0, 1279]);
+        assert_eq!(strut_for(root, b, &displays, DockEdge::Bottom, 50), [0, 0, 0, 306, 0, 0, 0, 0, 0, 0, 1280, 2303]);
+        assert_eq!(strut_for(root, b, &displays, DockEdge::Right, 50), [0, 50, 0, 0, 0, 0, 0, 767, 0, 0, 0, 0]);
+        assert_eq!(strut_for(root, a, &displays, DockEdge::Right, 50), [0; 12]);
+        assert_eq!(strut_for(root, b, &displays, DockEdge::Left, 50), [0; 12]);
+        assert_eq!(strut_for(root, b, &displays, DockEdge::Bottom, 0), [0; 12]);
+        let lower = Rect::new(0, 768, 1024, 1024);
+        assert_eq!(strut_for(root, lower, &[b, lower], DockEdge::Top, 30)[2], 798);
+        assert_eq!(strut_for(root, lower, &[a, lower], DockEdge::Top, 30), [0; 12]);
     }
 
     #[test]

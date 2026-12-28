@@ -35,6 +35,10 @@ static X11_SCREEN: std::sync::OnceLock<Screen> = std::sync::OnceLock::new();
 pub fn prepare_x11() {
     if let Some(screen) = x11_screen() {
         let _ = X11_SCREEN.set(screen);
+        // Intern these before the UI thread sends the first reservation.
+        for name in ["_NET_WM_STRUT", "_NET_WM_STRUT_PARTIAL"] {
+            let _ = super::x11::atom(name);
+        }
     }
 }
 
@@ -59,6 +63,10 @@ pub fn set_displays(mut list: Vec<super::monitors::Display>) {
     }
     super::monitors::order(&mut list);
     *DISPLAYS.lock().unwrap_or_else(|p| p.into_inner()) = list;
+}
+
+pub(crate) fn x11_bounds() -> Option<Rect> {
+    X11_SCREEN.get().map(|s| s.0)
 }
 
 pub(crate) fn cached_displays() -> Vec<super::monitors::Display> {
@@ -139,8 +147,8 @@ pub enum SystemEvent {
     WindowChangedMonitor,
 }
 
-/// What the dock asked to keep free at the monitor's edge (device px); the X11 struts follow on the next island placement,
-/// while Wayland keeps its surface floating in stage 1.
+/// The primary dock's requested band. X11 struts are sent with the secondary
+/// monitors' bands, while Wayland applies exclusive zones to layer surfaces.
 #[derive(Clone, Copy, Debug)]
 struct Reservation {
     want: Option<i32>,

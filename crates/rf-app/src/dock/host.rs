@@ -2223,6 +2223,16 @@ pub(super) fn apply_secondary_bands(cx: &mut App) {
     }
     // Explorer's toolbar list on those monitors keeps the room while its taskbar is shown (the host sets no work area then), the
     // guard's controller while our hide of it is in force (the toolbar registrations are given back, see rf_win::dock::system).
+    #[cfg(target_os = "linux")]
+    if !super::linux::wayland() && let Some(host) = cx.try_global::<Host>() {
+        let windows: Vec<_> = host.docks.iter().filter_map(|d| Some((d.placed_of(Kind::Middle)?.hwnd, d.name.clone()))).collect();
+        let bands = list.clone();
+        on_message_loop(cx, move || {
+            if let Err(e) = island::reserve_x11(&windows, &bands) {
+                log::debug!("dock: X11 could not reserve an edge: {e:#}");
+            }
+        });
+    }
     rf_win::dock::system::set_other_bands(list.clone());
     crate::shell::taskbar_hide::other_bands_changed(list, cx);
     // (with no shell the host keeps these monitors' work areas itself)
@@ -2273,7 +2283,10 @@ fn on_system_event(ev: SystemEvent, cx: &mut App) {
             // the other monitors' docks: opened for a monitor that came, closed for one that went, placed again for one that changed
             let moved = sync_docks(cx);
             #[cfg(target_os = "linux")]
-            if home_changed && super::linux::wayland() {
+            if !super::linux::wayland() {
+                // Root geometry and gaps can change even at the same scale.
+                apply_reserve(cx);
+            } else if home_changed {
                 reanchor_layers(true, cx);
             }
             // the islands move; a panel that is open would be left where they were - the panel of a dock that moved, that is: a change of
