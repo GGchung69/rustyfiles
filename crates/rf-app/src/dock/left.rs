@@ -671,12 +671,15 @@ impl LeftIsland {
         // island is squeezed: issue 3072)
         super::host::set_left_pins(self.mon, self.pins_n, cx);
         self.sync_room(cx);
-        let wanted = self.wanted_length(cx);
-        if let Some(w) = width_to_report(self.reported, wanted) {
+        if let Some(w) = self.pending_width(cx) {
             // (the host has no dock for this island yet while it is made: a width it did not take is asked for again, issue 2192)
             let taken = super::host::set_width(self.mon, Kind::Left, w, cx);
             self.reported = plan::remembered_width(self.reported, w, taken);
         }
+    }
+
+    fn pending_width(&self, cx: &App) -> Option<f32> {
+        width_to_report(self.reported, super::host::left_width_on(self.mon, cx), self.wanted_length(cx))
     }
 
     /// The host's layout may have changed what this island holds (the search field or a button, by the monitor's width): true when it
@@ -768,9 +771,10 @@ fn field_lift(icon: f32) -> f32 {
     (icon - plan::SEARCH_H) * 0.5
 }
 
-/// The width (logical px) to tell the host, if any: the content's width when it differs from the one told last.
-fn width_to_report(reported: f32, wanted: f32) -> Option<f32> {
-    ((wanted - reported).abs() > 0.5).then_some(wanted)
+/// On the first move from the right edge to the bottom, the island may still remember
+/// the field width it guessed before the host opened it at button width (#4875, #2192).
+fn width_to_report(reported: f32, placed: Option<f32>, wanted: f32) -> Option<f32> {
+    ((wanted - placed.unwrap_or(reported)).abs() > 0.5).then_some(wanted)
 }
 
 /// Natural colour for each weather icon (warm golden sun, luminous lunar moon, cool rain/snow),
@@ -957,8 +961,7 @@ impl Render for LeftIsland {
         }
         // a layout that changed the display's room (a monitor, a size) may take the condition line away or give it back: the width is
         // reported again from a task, never from inside this render
-        if self.sync_room(cx) | self.sync_content(cx)
-            || super::host::left_width_on(self.mon, cx).and_then(|w| width_to_report(w, self.wanted_length(cx))).is_some() {
+        if self.sync_room(cx) | self.sync_content(cx) || self.pending_width(cx).is_some() {
             cx.spawn(async move |this, cx| {
                 let _ = this.update(cx, |me, cx| me.report_width(cx));
             })
@@ -1431,9 +1434,18 @@ mod tests {
     /// as it is and nothing of the panel stands under the island's window any more (the gear and the power button moved to the header).
     #[test]
     fn the_islands_width_is_told_when_it_changes_by_half_a_pixel_or_more() {
-        assert_eq!(width_to_report(330.0, 372.0), Some(372.0));
-        assert_eq!(width_to_report(330.0, 330.2), None, "a change below half a pixel is no change");
-        assert_eq!(width_to_report(372.0, 330.0), Some(330.0));
+        assert_eq!(width_to_report(330.0, None, 372.0), Some(372.0));
+        assert_eq!(width_to_report(330.0, None, 330.2), None, "a change below half a pixel is no change");
+        assert_eq!(width_to_report(372.0, None, 330.0), Some(330.0));
+    }
+
+    #[test]
+    fn moving_from_the_right_edge_restores_the_whole_search_field() {
+        let (button, field) = (88.0, 276.0);
+        assert_eq!(width_to_report(field, Some(button), field), Some(field));
+        assert_eq!(width_to_report(field, Some(button), button), None);
+        assert_eq!(width_to_report(button, Some(field), button), Some(button));
+        assert_eq!(width_to_report(button, Some(field), field), None);
     }
 
     #[test]
