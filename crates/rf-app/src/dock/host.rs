@@ -2210,6 +2210,9 @@ pub(super) fn apply_secondary_bands(cx: &mut App) {
                 .collect()
         }
     };
+    // Linux caches work areas before making reservations. A band of the
+    // same height already present there belongs to a different panel.
+    #[cfg(not(target_os = "linux"))]
     if let Some(host) = host_mut(cx) {
         // (remembered: the work area follows the word a moment later, and the islands are placed from it)
         for d in &mut host.docks {

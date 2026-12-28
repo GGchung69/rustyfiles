@@ -101,16 +101,18 @@ fn atom(_conn: &RustConnection, name: &[u8]) -> anyhow::Result<u32> {
 /// EWMH struts extend from the root screen edge, including any unused gap
 /// under a shorter monitor. An interior edge cannot be reserved through another
 /// display without taking that display's work area away (#4875).
-fn strut_for(root: Rect, m: Rect, others: &[Rect], edge: DockEdge, thickness: i32) -> [u32; 12] {
+fn strut_for(root: Rect, m: Rect, work: Rect, others: &[Rect], edge: DockEdge, thickness: i32) -> [u32; 12] {
     let mut values = [0u32; 12];
-    if thickness <= 0 || m.width() <= 0 || m.height() <= 0 {
+    if thickness <= 0 || work.width() <= 0 || work.height() <= 0 {
         return values;
     }
+    // The existing desktop panel may already occupy this edge. Our dock
+    // starts at the work area's edge and reserves the next strip inside it.
     let (index, depth, start, end) = match edge {
-        DockEdge::Left => (0, m.left - root.left + thickness.min(m.width()), m.top, m.bottom),
-        DockEdge::Right => (1, root.right - m.right + thickness.min(m.width()), m.top, m.bottom),
-        DockEdge::Top => (2, m.top - root.top + thickness.min(m.height()), m.left, m.right),
-        DockEdge::Bottom => (3, root.bottom - m.bottom + thickness.min(m.height()), m.left, m.right),
+        DockEdge::Left => (0, work.left - root.left + thickness.min(work.width()), m.top, m.bottom),
+        DockEdge::Right => (1, root.right - work.right + thickness.min(work.width()), m.top, m.bottom),
+        DockEdge::Top => (2, work.top - root.top + thickness.min(work.height()), m.left, m.right),
+        DockEdge::Bottom => (3, root.bottom - work.bottom + thickness.min(work.height()), m.left, m.right),
     };
     for &r in others {
         if r == m { continue }
@@ -147,7 +149,7 @@ pub fn reserve_x11(windows: &[(isize, Option<String>)], bands: &[(String, i32)])
                 None => want,
                 Some(name) => bands.iter().find(|(n, _)| n == name).map(|(_, t)| *t),
             };
-            let partial = display.map_or([0; 12], |d| strut_for(root, d.info.rect, &rects, edge, thickness.unwrap_or(0)));
+            let partial = display.map_or([0; 12], |d| strut_for(root, d.info.rect, d.info.work, &rects, edge, thickness.unwrap_or(0)));
             conn.change_property32(PropMode::REPLACE, win, partial_atom, AtomEnum::CARDINAL, &partial).context("X11 _NET_WM_STRUT_PARTIAL")?;
             conn.change_property32(PropMode::REPLACE, win, strut_atom, AtomEnum::CARDINAL, &partial[..4]).context("X11 _NET_WM_STRUT")?;
         }
@@ -288,20 +290,30 @@ mod tests {
     }
 
     #[test]
+    fn a_dock_beside_an_existing_panel_keeps_the_space_for_both() {
+        let root = Rect::new(0, 0, 1920, 1200);
+        let work = Rect::new(0, 30, 1920, 1137);
+        assert_eq!(strut_for(root, root, work, &[root], DockEdge::Bottom, 68)[3], 131);
+        assert_eq!(strut_for(root, root, work, &[root], DockEdge::Top, 68)[2], 98);
+        assert_eq!(strut_for(root, root, work, &[root], DockEdge::Right, 68)[1], 68);
+        assert_eq!(strut_for(root, root, work, &[root], DockEdge::Bottom, 0), [0; 12]);
+    }
+
+    #[test]
     fn struts_span_their_own_monitor_in_root_coordinates() {
         let root = Rect::new(0, 0, 2304, 1024);
         let a = Rect::new(0, 0, 1280, 1024);
         let b = Rect::new(1280, 0, 2304, 768);
         let displays = [a, b];
-        assert_eq!(strut_for(root, a, &displays, DockEdge::Bottom, 68), [0, 0, 0, 68, 0, 0, 0, 0, 0, 0, 0, 1279]);
-        assert_eq!(strut_for(root, b, &displays, DockEdge::Bottom, 50), [0, 0, 0, 306, 0, 0, 0, 0, 0, 0, 1280, 2303]);
-        assert_eq!(strut_for(root, b, &displays, DockEdge::Right, 50), [0, 50, 0, 0, 0, 0, 0, 767, 0, 0, 0, 0]);
-        assert_eq!(strut_for(root, a, &displays, DockEdge::Right, 50), [0; 12]);
-        assert_eq!(strut_for(root, b, &displays, DockEdge::Left, 50), [0; 12]);
-        assert_eq!(strut_for(root, b, &displays, DockEdge::Bottom, 0), [0; 12]);
+        assert_eq!(strut_for(root, a, a, &displays, DockEdge::Bottom, 68), [0, 0, 0, 68, 0, 0, 0, 0, 0, 0, 0, 1279]);
+        assert_eq!(strut_for(root, b, b, &displays, DockEdge::Bottom, 50), [0, 0, 0, 306, 0, 0, 0, 0, 0, 0, 1280, 2303]);
+        assert_eq!(strut_for(root, b, b, &displays, DockEdge::Right, 50), [0, 50, 0, 0, 0, 0, 0, 767, 0, 0, 0, 0]);
+        assert_eq!(strut_for(root, a, a, &displays, DockEdge::Right, 50), [0; 12]);
+        assert_eq!(strut_for(root, b, b, &displays, DockEdge::Left, 50), [0; 12]);
+        assert_eq!(strut_for(root, b, b, &displays, DockEdge::Bottom, 0), [0; 12]);
         let lower = Rect::new(0, 768, 1024, 1024);
-        assert_eq!(strut_for(root, lower, &[b, lower], DockEdge::Top, 30)[2], 798);
-        assert_eq!(strut_for(root, lower, &[a, lower], DockEdge::Top, 30), [0; 12]);
+        assert_eq!(strut_for(root, lower, lower, &[b, lower], DockEdge::Top, 30)[2], 798);
+        assert_eq!(strut_for(root, lower, lower, &[a, lower], DockEdge::Top, 30), [0; 12]);
     }
 
     #[test]
