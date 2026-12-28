@@ -483,6 +483,10 @@ fn fetch_in_env(src: &IconSource, need: u32, env: &IconEnv) -> anyhow::Result<(B
             {
                 return Ok((b, Used::Shell));
             }
+            if id == crate::default_fm::DESKTOP_ID || id == "rustyfiles.desktop" {
+                let logo = include_bytes!("../../../rf-app/assets/rustyfiles-small.svg");
+                return decode_svg(logo, need).map(|b| (b, Used::Shell));
+            }
             Err(first_error.unwrap_or_else(|| anyhow::anyhow!("{id}: no desktop entry icon")))
         }
         IconSource::Shell(name) => icon_by_name(name, need, env).map(|b| (b, Used::Shell)),
@@ -574,6 +578,15 @@ mod tests {
     fn center(b: &Bgra) -> [u8; 4] {
         let i = (((b.height / 2) * b.width + b.width / 2) * 4) as usize;
         [b.data[i], b.data[i + 1], b.data[i + 2], b.data[i + 3]]
+    }
+
+    #[test]
+    fn the_file_manager_keeps_its_icon_when_run_without_a_package() {
+        let root = scratch("standalone");
+        let env = env_in(&root);
+        let icon = load_one_in(&[IconSource::Packaged(crate::default_fm::DESKTOP_ID.into())], 48, &env).unwrap();
+        assert!(icon.data.chunks_exact(4).any(|pixel| pixel[3] > 0));
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]

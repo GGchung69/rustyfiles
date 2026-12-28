@@ -12,6 +12,9 @@ use std::time::{Duration, Instant};
 use crate::platform::apps::{self, AppDetails};
 use crate::tasklist::Task;
 
+/// The app id passed to GPUI by the Linux file manager, including portable builds.
+pub(super) const FILE_MANAGER: &str = "com.rustyfiles.linux";
+
 /// What a window tells the dock about itself when matching it to an installed desktop entry.
 pub struct WindowIdentity<'a> {
     pub wm_instance: Option<&'a str>,
@@ -52,6 +55,13 @@ pub fn match_desktop<'a>(details: &'a [AppDetails], info: &WindowIdentity<'_>) -
     }) {
         return Some(found);
     }
+    // The Wayland app id may be the class the entry advertises to X11.
+    // Prefer an exact desktop id above when another entry shares the class.
+    if let Some(id) = info.app_id.filter(|s| !s.is_empty())
+        && let Some(found) = details.iter().find(|d| d.wm_class.as_deref().is_some_and(|wm| wm.eq_ignore_ascii_case(id)))
+    {
+        return Some(found);
+    }
     let exe_name = info.exe.and_then(|p| p.file_name()).and_then(|n| n.to_str()).filter(|s| !s.is_empty());
     let exe_name = exe_name?;
     details.iter().find(|d| exec_basename(&d.exec).is_some_and(|n| n.eq_ignore_ascii_case(exe_name)))
@@ -72,6 +82,17 @@ fn cached_details() -> Vec<AppDetails> {
     let list = apps::details().unwrap_or_default();
     *guard = Some((Instant::now(), list.clone()));
     list
+}
+
+// The window list has already read the installed names on its worker. Do not
+// read the whole applications directory again to label each running button.
+pub(super) fn installed_name(id: &str) -> Option<String> {
+    let cache = DETAILS.get()?.lock().unwrap_or_else(|p| p.into_inner());
+    cache.as_ref()?.1.iter().find(|app| app.id.eq_ignore_ascii_case(id)).map(|app| app.name.clone())
+}
+
+fn standalone(info: &WindowIdentity<'_>) -> bool {
+    [info.app_id, info.wm_class, info.wm_instance].into_iter().flatten().any(|id| id.eq_ignore_ascii_case(FILE_MANAGER))
 }
 
 pub(super) fn store_id(_exe: &Path) -> Option<String> {
@@ -110,6 +131,11 @@ pub fn running_groups_on(all_desktops: bool) -> Vec<(String, Vec<Task>)> {
         };
         if let Some(app) = match_desktop(&details, &info) {
             task.app_id = Some(app.id.to_lowercase());
+        } else if standalone(&info) {
+            // A copy run from its folder has no installed desktop file. Use
+            // our own executable, never a path supplied by a window title.
+            task.app_id = Some(FILE_MANAGER.into());
+            task.exe = std::env::current_exe().ok();
         }
     }
     crate::tasklist::grouped(tasks)
@@ -136,6 +162,18 @@ mod tests {
         assert_eq!(found.id, "foo.desktop");
         let by_stem = [app("org.gnome.Terminal.desktop", "/usr/bin/gnome-terminal", None)];
         assert_eq!(match_desktop(&by_stem, &info(Some("org.gnome.Terminal"), None, None)).unwrap().id, "org.gnome.Terminal.desktop");
+    }
+
+    #[test]
+    fn a_wayland_window_matches_its_class_unless_its_desktop_id_matches_directly() {
+        let apps = [app("rustyfiles.desktop", "/usr/bin/rustyfiles", Some(FILE_MANAGER)),
+            app("com.rustyfiles.linux.desktop", "other", None)];
+        let wayland = info(None, Some(FILE_MANAGER), None);
+        assert_eq!(match_desktop(&apps[..1], &wayland).unwrap().id, "rustyfiles.desktop");
+        assert_eq!(match_desktop(&apps, &wayland).unwrap().id, "com.rustyfiles.linux.desktop");
+        assert!(standalone(&wayland));
+        assert!(standalone(&info(Some(FILE_MANAGER), None, None)));
+        assert!(!standalone(&info(None, Some("com.rustyfiles.directlook"), None)));
     }
 
     #[test]

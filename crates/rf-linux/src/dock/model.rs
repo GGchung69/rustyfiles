@@ -287,12 +287,9 @@ pub fn fallback_name(tasks: &[Task]) -> String {
     if let Some(name) = t.and_then(|t| t.relaunch.as_ref()).and_then(|r| r.name.clone()) {
         return name;
     }
-    if let Some(name) = t
-        .and_then(|t| t.app_id.as_deref())
-        .filter(|id| id.to_lowercase().ends_with(".desktop"))
-        .and_then(super::pins::packaged_name)
-    {
-        return name;
+    if let Some(id) = t.and_then(|t| t.app_id.as_deref()) {
+        if id == super::identity::FILE_MANAGER { return "rustyfiles".into() }
+        if let Some(name) = super::identity::installed_name(id) { return name }
     }
     let program = t.and_then(|t| t.relaunch.as_ref().map(|r| &r.program).or(t.exe.as_ref()));
     if let Some(stem) = program.and_then(|p| p.file_stem()).map(|s| s.to_string_lossy().into_owned()) {
@@ -328,7 +325,7 @@ fn running_app_with(group: &str, tasks: &[Task], foreground: isize) -> DockApp {
     let first = &tasks[0];
     let active = foreground != 0 && tasks.iter().any(|t| t.hwnd == foreground && !t.minimized);
     let windows: Vec<isize> = tasks.iter().map(|t| t.hwnd).collect();
-    let desktop_id = first.app_id.as_deref().filter(|id| id.to_lowercase().ends_with(".desktop")).map(str::to_string);
+    let desktop_id = first.app_id.as_deref().filter(|id| !id.contains('/') && id.to_lowercase().ends_with(".desktop")).map(str::to_string);
     let by_id = first.app_id.as_deref().filter(|id| looks_packaged(id) || is_web_app(&id.to_lowercase()));
     let again = first.relaunch.as_ref();
     let launch = match (&desktop_id, by_id, again, &first.exe) {
@@ -341,6 +338,7 @@ fn running_app_with(group: &str, tasks: &[Task], foreground: isize) -> DockApp {
     let icon = match (&desktop_id, by_id) {
         (Some(id), _) => IconSource::Packaged(id.clone()),
         (None, Some(id)) => IconSource::Packaged(id.to_string()),
+        (None, None) if group == super::identity::FILE_MANAGER => IconSource::Packaged(crate::default_fm::DESKTOP_ID.into()),
         (None, None) => running_icon(again, first.exe.as_ref(), first.hwnd),
     };
     DockApp { key: group.to_string(), name: fallback_name(tasks), pinned: false, launch, icon, active, windows }
@@ -577,6 +575,28 @@ mod tests {
         let DockItem::App(app) = &items[0] else { panic!() };
         assert_eq!(app.launch, Some(Launch::Exe { path: PathBuf::from("rf-dock-test.desktop"), args: String::new() }));
         assert_eq!(app.icon, IconSource::Packaged("rf-dock-test.desktop".into()));
+    }
+
+    #[test]
+    fn a_standalone_file_manager_can_be_pinned_regardless_of_the_folder_title() {
+        let id = super::super::identity::FILE_MANAGER;
+        let file = PathBuf::from("/opt/Rusty Files/rustyfiles");
+        let mut task = Task { hwnd: 5, title: "Downloads".into(), pid: 10, exe: Some(file.clone()), app_id: Some(id.into()), minimized: false, relaunch: None };
+        let app = running_app_with(id, std::slice::from_ref(&task), 5);
+        assert_eq!(app.name, "rustyfiles");
+        assert_eq!(app.icon, IconSource::Packaged(crate::default_fm::DESKTOP_ID.into()));
+        assert_eq!(app.launch, Some(Launch::Exe { path: file, args: String::new() }));
+        let pin = super::super::ownpins::pin_from_app(&app).unwrap();
+        assert_eq!(pin.aumid.as_deref(), Some(id));
+        task.title = "Another folder".into();
+        assert_eq!(running_app_with(id, &[task], 5).name, app.name);
+    }
+
+    #[test]
+    fn a_window_cannot_turn_an_arbitrary_path_into_a_launcher() {
+        let id = "/tmp/other.desktop";
+        let task = Task { hwnd: 5, title: "Other".into(), pid: 0, exe: None, app_id: Some(id.into()), minimized: false, relaunch: None };
+        assert!(running_app_with(id, &[task], 5).launch.is_none());
     }
 
     #[test]

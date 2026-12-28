@@ -46,6 +46,11 @@ pub fn start(launch: &Launch) -> anyhow::Result<()> {
     match launch {
         Launch::Packaged(id) => start_desktop_id(id, ""),
         Launch::Exe { path, args } => {
+            // A desktop id is looked up in XDG data directories. A file with
+            // the same name in the dock's working directory is unrelated.
+            if is_desktop_file(path) && path.components().count() == 1 {
+                return start_desktop_id(&path.to_string_lossy(), args);
+            }
             if path.is_file() {
                 if is_desktop_file(path) {
                     return start_desktop_file(path, args);
