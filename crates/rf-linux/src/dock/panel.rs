@@ -1,6 +1,6 @@
-//! Where a dock panel goes and how it animates. The pure part of `rf-win/src/dock/panel.rs`; Linux window operations come later.
+//! Where a Linux dock panel opens and how it animates.
 
-use super::layout::{DockEdge, Rect, px};
+use super::layout::{DockEdge, Rect, edge_axes, edge_axes_back, px};
 
 /// The gap between an island's visible glass and the panel above it, logical px.
 pub const GAP: f32 = 8.0;
@@ -31,9 +31,8 @@ impl PanelId {
 /// The rectangle of a panel above an island's visible glass.
 pub fn place(glass: Rect, size: (f32, f32), scale: f32, side: Side, work: Rect) -> Rect {
     let w = px(size.0, scale).clamp(1, work.width().max(1));
-    let room = (glass.top - px(GAP, scale) - work.top).max(1);
-    let h = px(size.1, scale).clamp(1, room);
-    let bottom = glass.top - px(GAP, scale);
+    let bottom = (glass.top - px(GAP, scale)).min(work.bottom);
+    let h = px(size.1, scale).clamp(1, (bottom - work.top).max(1));
     let top = (bottom - h).max(work.top);
     let wanted = match side {
         Side::Left => glass.left,
@@ -43,21 +42,12 @@ pub fn place(glass: Rect, size: (f32, f32), scale: f32, side: Side, work: Rect) 
     Rect::from_xywh(left, top, w, h)
 }
 
+/// In edge coordinates the dock is always at the bottom. Measuring above a top
+/// dock or to the left of a left dock left only one pixel for the menu (#4875).
 pub fn place_on_edge(glass: Rect, size: (f32, f32), scale: f32, side: Side, work: Rect, edge: DockEdge) -> Rect {
-    match edge {
-        DockEdge::Bottom | DockEdge::Top => place(glass, size, scale, side, work),
-        DockEdge::Right | DockEdge::Left => {
-            let right = (glass.left - px(GAP, scale)).min(work.right).max(work.left + 1);
-            let w = px(size.0, scale).clamp(1, right - work.left);
-            let h = px(size.1, scale).clamp(1, work.height().max(1));
-            let wanted = match side {
-                Side::Left => glass.top,
-                Side::Right => glass.bottom - h,
-            };
-            let top = wanted.clamp(work.top, (work.bottom - h).max(work.top));
-            Rect::from_xywh(right - w, top, w, h)
-        }
-    }
+    let size = if edge.is_vertical() { (size.1, size.0) } else { size };
+    let panel = place(edge_axes(glass, edge), size, scale, side, edge_axes(work, edge));
+    edge_axes_back(panel, edge)
 }
 
 pub fn centred_in(rect: Rect, work: Rect) -> Rect {
@@ -68,28 +58,17 @@ pub fn centred_in(rect: Rect, work: Rect) -> Rect {
 
 pub fn clear_of_islands(panel: Rect, others: &[Rect], scale: f32, work: Rect, edge: DockEdge) -> Rect {
     let gap = px(GAP, scale);
-    match edge {
-        DockEdge::Bottom | DockEdge::Top => {
-            let bottom = others
-                .iter()
-                .filter(|o| o.width() > 0 && o.height() > 0 && o.left < panel.right && o.right > panel.left)
-                .map(|o| o.top - gap)
-                .fold(panel.bottom, i32::min)
-                .max(work.top + 1);
-            let top = (bottom - panel.height()).max(work.top);
-            Rect::from_xywh(panel.left, top, panel.width(), (bottom - top).max(1))
-        }
-        DockEdge::Right | DockEdge::Left => {
-            let right = others
-                .iter()
-                .filter(|o| o.width() > 0 && o.height() > 0 && o.top < panel.bottom && o.bottom > panel.top)
-                .map(|o| o.left - gap)
-                .fold(panel.right, i32::min)
-                .max(work.left + 1);
-            let left = (right - panel.width()).max(work.left);
-            Rect::from_xywh(left, panel.top, (right - left).max(1), panel.height())
-        }
-    }
+    let panel = edge_axes(panel, edge);
+    let work = edge_axes(work, edge);
+    let bottom = others
+        .iter()
+        .map(|&r| edge_axes(r, edge))
+        .filter(|o| o.width() > 0 && o.height() > 0 && o.left < panel.right && o.right > panel.left)
+        .map(|o| o.top - gap)
+        .fold(panel.bottom, i32::min)
+        .max(work.top + 1);
+    let top = (bottom - panel.height()).max(work.top);
+    edge_axes_back(Rect::new(panel.left, top, panel.right, bottom), edge)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -332,4 +311,44 @@ pub fn menu_hold(panel: isize, foreground: isize, held: isize, waited_ms: u64, s
         return if moved_to_menu && foreground != panel { HoldStep::Held(foreground) } else { HoldStep::Over };
     }
     if seen_menu && !in_menu { HoldStep::MenuDone } else { HoldStep::Held(held) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn start_opens_below_the_top_dock_and_clears_the_taller_app_strip() {
+        let work = Rect::new(-1200, 30, 0, 930);
+        let glass = Rect::new(-1160, 40, -960, 90);
+        let middle = Rect::new(-880, 40, -320, 126);
+        let start = place_on_edge(glass, (320.0, 240.0), 1.25, Side::Left, work, DockEdge::Top);
+        assert_eq!(start, Rect::new(-1160, 100, -760, 400));
+        assert_eq!(clear_of_islands(start, &[middle], 1.25, work, DockEdge::Top), Rect::new(-1160, 136, -760, 436));
+    }
+
+    #[test]
+    fn controls_open_to_the_right_of_the_left_dock_and_line_up_with_the_clock() {
+        let work = Rect::new(-1200, 30, 0, 930);
+        let glass = Rect::new(-1190, 690, -1140, 910);
+        let middle = Rect::new(-1190, 310, -1110, 670);
+        let panel = place_on_edge(glass, (320.0, 240.0), 1.25, Side::Right, work, DockEdge::Left);
+        assert_eq!(panel, Rect::new(-1130, 610, -730, 910));
+        assert_eq!(clear_of_islands(panel, &[middle], 1.25, work, DockEdge::Left), Rect::new(-1100, 610, -700, 910));
+    }
+
+    #[test]
+    fn oversized_panels_stay_on_their_monitor_at_every_edge() {
+        let work = Rect::new(1600, -20, 2400, 580);
+        for (edge, glass, expected) in [
+            (DockEdge::Bottom, Rect::new(1620, 530, 1840, 580), Rect::new(1600, -20, 2400, 522)),
+            (DockEdge::Top, Rect::new(1620, -20, 1840, 30), Rect::new(1600, 38, 2400, 580)),
+            (DockEdge::Right, Rect::new(2350, 0, 2400, 220), Rect::new(1600, -20, 2342, 580)),
+            (DockEdge::Left, Rect::new(1600, 0, 1650, 220), Rect::new(1658, -20, 2400, 580)),
+        ] {
+            let panel = place_on_edge(glass, (900.0, 700.0), 1.0, Side::Left, work, edge);
+            assert_eq!(panel, expected, "{edge:?}");
+            assert_eq!(clear_of_islands(panel, &[], 1.0, work, edge), expected);
+        }
+    }
 }
