@@ -6,6 +6,7 @@
 //! fails, the list stays empty. On Plasma 6 the Dock can instead ask KWin's scripting API.
 
 mod kwin;
+pub(super) use kwin::stop as stop_script;
 
 use std::collections::HashMap;
 use std::ffi::OsStr;

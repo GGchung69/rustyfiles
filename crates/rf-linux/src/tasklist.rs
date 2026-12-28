@@ -10,6 +10,11 @@ use std::time::Duration;
 use crossbeam_channel::{RecvTimeoutError, Sender};
 
 mod wayland;
+
+/// Called by the dock's background quit hook. No thread or bus is opened on other desktops.
+pub fn stop_dock() {
+    wayland::stop_script();
+}
 mod x11;
 
 /// One taskbar button's window, as the dock sees it.

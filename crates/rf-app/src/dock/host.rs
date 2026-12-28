@@ -4096,6 +4096,7 @@ pub fn run(messages: Option<UnboundedReceiver<String>>, cx: &mut App) {
     #[cfg(target_os = "linux")]
     {
         publish_linux_displays(cx);
+        cx.on_app_quit(|cx| cx.background_spawn(async { rf_win::tasklist::stop_dock() })).detach();
         cx.observe_displays(|_, cx| {
             if cx.has_global::<Host>() {
                 on_system_event(SystemEvent::LayoutChanged, cx);

@@ -65,6 +65,7 @@ function next() {
             unload();
             return;
         }
+        if (action === "stop") return;
         if (action) {
             for (const entry of live.values()) {
                 if (entry.id !== id || !visible(entry.window)) continue;

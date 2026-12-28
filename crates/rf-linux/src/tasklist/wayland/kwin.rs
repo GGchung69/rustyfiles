@@ -4,11 +4,11 @@
 use super::{WaylandCommand, WaylandWindow};
 use crate::dbus::{FLAG_NO_REPLY_EXPECTED, MSG_METHOD_CALL, Message, Reader, SessionBus, Writer, read_message};
 use anyhow::{Context, Result, ensure};
-use crossbeam_channel::Receiver;
+use crossbeam_channel::{Receiver, Sender};
 use std::collections::HashMap;
 use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 const KWIN: &str = "org.kde.KWin";
@@ -60,6 +60,12 @@ fn script(service: &str, plugin: &str) -> Result<String> {
         serde_json::to_string(service)?, serde_json::to_string(plugin)?, include_str!("kwin.js")))
 }
 
+// Plasma 6.3 can reuse the id of a still-running plugin after a lower id
+// was unloaded. Never send run() to a script that predates our request.
+fn in_use(xml: &str, id: u32) -> bool {
+    xml.contains(&format!(r#"name="Script{id}""#)) || xml.contains(&format!("name='Script{id}'"))
+}
+
 fn load(bus: &mut SessionBus, name: &str) -> Result<String> {
     let runtime = std::env::var_os("XDG_RUNTIME_DIR").context("no session directory")?;
     let path = std::path::PathBuf::from(runtime).join(format!("{name}.js"));
@@ -68,6 +74,9 @@ fn load(bus: &mut SessionBus, name: &str) -> Result<String> {
     let result = (|| {
         file.write_all(script(&bus.unique_name, name)?.as_bytes())?;
         drop(file);
+        let serial = bus.send_call(KWIN, "/Scripting", "org.freedesktop.DBus.Introspectable", "Introspect", None, &[])?;
+        let before = bus.wait_reply(serial)?;
+        let scripts = Reader::new(&before.body, before.le).string().context("missing KWin scripting interface")?;
         let mut args = Writer::new();
         args.string(path.to_str().context("invalid session directory")?);
         args.string(name);
@@ -76,6 +85,10 @@ fn load(bus: &mut SessionBus, name: &str) -> Result<String> {
         let owner = reply.sender.context("missing KWin sender")?;
         let id = Reader::new(&reply.body, reply.le).u32().context("missing KWin script id")?;
         ensure!(id <= i32::MAX as u32, "KWin declined the dock script");
+        if in_use(scripts, id) {
+            unload(bus, &owner, name);
+            anyhow::bail!("KWin returned an occupied script id");
+        }
         let path = format!("/Scripting/Script{id}");
         if let Err(e) = bus.send_call(&owner, &path, "org.kde.kwin.Script", "run", None, &[])
             .and_then(|serial| bus.wait_reply(serial))
@@ -90,8 +103,7 @@ fn load(bus: &mut SessionBus, name: &str) -> Result<String> {
     result
 }
 
-fn reply(bus: &mut SessionBus, owner: &str, serial: u32, command: Option<WaylandCommand>) -> Result<()> {
-    let (word, id) = action(command);
+fn reply(bus: &mut SessionBus, owner: &str, serial: u32, (word, id): (&str, u32)) -> Result<()> {
     let mut args = Writer::new();
     args.string(word);
     args.u32(id);
@@ -99,7 +111,7 @@ fn reply(bus: &mut SessionBus, owner: &str, serial: u32, command: Option<Wayland
     Ok(())
 }
 
-fn serve(bus: &mut SessionBus, owner: &str, shared: &Windows, commands: &Receiver<WaylandCommand>) -> Result<()> {
+fn serve(bus: &mut SessionBus, owner: &str, shared: &Windows, commands: &Receiver<WaylandCommand>, stop: Receiver<()>) -> Result<()> {
     // Read independently so incoming window changes and clicks both wake this worker.
     // With the desktop idle the only traffic is a keepalive every few seconds.
     let mut stream = bus.stream.try_clone()?;
@@ -120,6 +132,12 @@ fn serve(bus: &mut SessionBus, owner: &str, shared: &Windows, commands: &Receive
     loop {
         let ready = if next.is_some() { commands } else { &never };
         crossbeam_channel::select! {
+            recv(stop) -> _ => {
+                if let Some(serial) = next.take() {
+                    reply(bus, owner, serial, ("stop", 0))?;
+                }
+                return Ok(());
+            }
             recv(messages) -> message => {
                 let m = message?;
                 if m.msg_type != MSG_METHOD_CALL || m.sender.as_deref() != Some(owner)
@@ -145,16 +163,26 @@ fn serve(bus: &mut SessionBus, owner: &str, shared: &Windows, commands: &Receive
             }
             recv(ready) -> command => {
                 if let Some(serial) = next.take() {
-                    reply(bus, owner, serial, Some(command?))?;
+                    reply(bus, owner, serial, action(Some(command?)))?;
                 }
             }
             recv(tick) -> _ => {
                 ensure!(seen.elapsed() < Duration::from_secs(15), "KWin script stopped");
                 if let Some(serial) = next.take() {
-                    reply(bus, owner, serial, None)?;
+                    reply(bus, owner, serial, action(None))?;
                 }
             }
         }
+    }
+}
+
+// A normal quit should release the script before a new dock can start. Keep
+// the script's own watchdog for crashes and disconnected sessions.
+static STOP: OnceLock<(Sender<()>, Receiver<()>)> = OnceLock::new();
+
+pub(crate) fn stop() {
+    if let Some((stop, done)) = STOP.get() && stop.try_send(()).is_ok() {
+        let _ = done.recv_timeout(Duration::from_millis(100));
     }
 }
 
@@ -162,10 +190,14 @@ pub(super) fn run(shared: Windows, commands: Receiver<WaylandCommand>) -> Result
     let mut bus = SessionBus::connect()?;
     let name = format!("rustyfiles-dock-{}", std::process::id());
     let owner = load(&mut bus, &name)?;
-    let result = serve(&mut bus, &owner, &shared, &commands);
+    let (request, stop) = crossbeam_channel::bounded(1);
+    let (finish, done) = crossbeam_channel::bounded(1);
+    let _ = STOP.set((request, done));
+    let result = serve(&mut bus, &owner, &shared, &commands, stop);
     shared.lock().unwrap_or_else(|p| p.into_inner()).clear();
     unload(&mut bus, &owner, &name);
     let _ = bus.stream.shutdown(std::net::Shutdown::Both);
+    let _ = finish.try_send(());
     result
 }
 
@@ -178,6 +210,15 @@ fn unload(bus: &mut SessionBus, owner: &str, name: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_kwin_script_id_must_be_new_and_match_in_full() {
+        let xml = r#"<node><node name="Script10"/><node name='Script2'/></node>"#;
+        assert!(in_use(xml, 10));
+        assert!(in_use(xml, 2));
+        assert!(!in_use(xml, 1));
+        assert!(!in_use(xml, 0));
+    }
 
     #[test]
     fn kwin_snapshots_preserve_titles_and_window_identity() {
