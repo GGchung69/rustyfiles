@@ -145,6 +145,15 @@ fn face(act: Act, kind: Kind) -> (L, &'static str) {
     }
 }
 
+// Keep the keyboard and the visible result pane in the same order.
+fn available_actions(kind: Kind, facts: Facts) -> Vec<Act> {
+    let mut actions = pane::actions(kind, facts);
+    if cfg!(target_os = "linux") {
+        actions.retain(|a| !matches!(a, Act::Admin | Act::Uninstall));
+    }
+    actions
+}
+
 fn web_engine_name(engine: crate::settings::WebSearch) -> &'static str {
     use crate::settings::WebSearch;
     match engine {
@@ -236,7 +245,7 @@ impl StartView {
     /// The rows the keyboard goes through: the actions, then the jump list's lines.
     fn pane_rows(&self) -> Vec<PaneRow> {
         let Some(entry) = self.entries.get(self.sel_ix) else { return Vec::new() };
-        let mut rows: Vec<PaneRow> = pane::actions(kind_of(entry), self.pane_facts(entry)).into_iter().map(PaneRow::Act).collect();
+        let mut rows: Vec<PaneRow> = available_actions(kind_of(entry), self.pane_facts(entry)).into_iter().map(PaneRow::Act).collect();
         rows.extend(self.pane_jump().into_iter().map(|(_, e)| PaneRow::Jump(e.action)));
         rows
     }
@@ -251,6 +260,7 @@ impl StartView {
                     true
                 }
                 // (Windows' own: Ctrl+Shift+Enter starts the selected app as administrator)
+                #[cfg(windows)]
                 "enter" if pane::enter_act(m.control, m.shift) == Act::Admin => {
                     self.pane_do(Act::Admin, cx);
                     true
@@ -294,7 +304,7 @@ impl StartView {
             return;
         }
         let Some(entry) = self.entries.get(self.sel_ix).cloned() else { return };
-        if !pane::actions(kind_of(&entry), self.pane_facts(&entry)).contains(&act) {
+        if !available_actions(kind_of(&entry), self.pane_facts(&entry)).contains(&act) {
             return;
         }
         let app = match &entry {
@@ -454,7 +464,7 @@ impl StartView {
         let kind = kind_of(&entry);
         let (secondary, hover, sep, sel_fill) = (pal.text_secondary().hsla(), pal.hover_fill().hsla(), pal.separator().hsla(), theme.selection);
         let (title, picture, sub) = self.pane_head(&entry, pal, cx);
-        let acts = pane::actions(kind, self.pane_facts(&entry));
+        let acts = available_actions(kind, self.pane_facts(&entry));
         let cursor = self.pane_cursor;
         let keys_fit = self.dims.w - pane::list_w(self.dims.w) >= pane::KEYS_MIN_W;
 

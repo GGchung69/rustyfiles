@@ -456,6 +456,8 @@ impl MenuView {
         let fixed = model::with_window_rows(fixed, &monitors);
         // the rows the user took out of the menu, last: the ones above are placed by rows that may be hidden
         let fixed = model::without_hidden(fixed, &cx.global::<crate::settings::Settings>().dock_app_menu_hidden);
+        #[cfg(target_os = "linux")]
+        let fixed = linux_rows(fixed);
         self.active = Some(Active { app, mon, windows, jump, icon, display_name: None, menu: Menu::new(fixed), sections: Vec::new() });
         self.shown = true;
         self.closing = false;
@@ -749,6 +751,8 @@ impl MenuView {
             }
             RowId::Fixed(f) => {
                 let (glyph, label) = fixed_label(f, a.display_name.as_deref().unwrap_or(&a.app.name));
+                #[cfg(target_os = "linux")]
+                let label = if f == Fixed::Open && !a.windows.is_empty() { t!("Yeni pencere").to_owned() } else { label };
                 // the name row wears the app's own picture
                 if f == Fixed::Open { (a.icon.clone(), Some(L::Play), label.into()) } else { (None, glyph, label.into()) }
             }
@@ -901,13 +905,33 @@ impl Render for MenuView {
 /// The file "open file location" shows: a shortcut's target when it has one on disk (what the button of a shortcut's Properties
 /// page opens), else the file itself.
 fn location_of(file: &std::path::Path) -> std::path::PathBuf {
+    // Desktop ids are relative to the XDG application directories, not our working directory.
+    #[cfg(target_os = "linux")]
+    if file.is_relative() && let Some(path) = file.to_str().and_then(rf_win::apps::entry_path) {
+        return path;
+    }
     let is_link = file.extension().is_some_and(|e| e.eq_ignore_ascii_case("lnk"));
     let target = is_link.then(|| rf_win::shortcut::resolve(file).ok()).flatten().map(|s| s.target).filter(|t| !t.as_os_str().is_empty() && t.exists());
     target.unwrap_or_else(|| file.to_path_buf())
 }
 
+#[cfg(target_os = "linux")]
+fn linux_rows(mut rows: Vec<Fixed>) -> Vec<Fixed> {
+    rows.retain(|f| !matches!(f, Fixed::RunAsAdmin | Fixed::Properties | Fixed::MoveToMonitor(_) | Fixed::FitToScreen | Fixed::EndTask));
+    rows
+}
+
 #[cfg(test)]
 mod tests {
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_offers_launch_pins_and_close_without_windows_shell_commands() {
+        use super::Fixed::*;
+        let items = super::linux_rows(vec![Open, RunAsAdmin, OpenLocation, Properties, Pin, Unpin, PinStart,
+            MoveToMonitor(2), FitToScreen, CloseWindow, CloseAll(2), EndTask]);
+        assert_eq!(items, [Open, OpenLocation, Pin, Unpin, PinStart, CloseWindow, CloseAll(2)]);
+    }
+
     use super::{Basis, EntryPicture, Fixed, basis_changed, entry_picture, fixed_label};
     use rf_win::dock::layout::Rect;
 

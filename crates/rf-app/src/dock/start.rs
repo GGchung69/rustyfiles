@@ -157,6 +157,14 @@ fn free_link_path(dir: &std::path::Path, name: &str) -> PathBuf {
 
 impl AppMenu {
     fn items(&self) -> Vec<AppMenuItem> {
+        let mut items = self.all_items();
+        if cfg!(target_os = "linux") {
+            items.retain(|item| !matches!(item, AppMenuItem::Admin | AppMenuItem::DesktopShortcut | AppMenuItem::Properties));
+        }
+        items
+    }
+
+    fn all_items(&self) -> Vec<AppMenuItem> {
         if self.file.is_some() {
             return vec![AppMenuItem::Open, AppMenuItem::OpenWith, AppMenuItem::Location, AppMenuItem::CopyPath, AppMenuItem::Forget, AppMenuItem::Properties];
         }
@@ -911,6 +919,13 @@ impl StartView {
 
     /// Asks the running rustyfiles for files; its answer comes to `on_files_reply`. No answer to the pipe write means no rustyfiles.
     fn request_files(&mut self, cx: &mut Context<Self>) {
+        // An isolated instance does not serve the shared search socket. Starting another
+        // copy on each query leaves invisible processes and a "Starting" row that never clears.
+        #[cfg(target_os = "linux")]
+        if std::env::var_os("RUSTYFILES_MULTI_INSTANCE").is_some() {
+            self.files_state = Files::Idle;
+            return;
+        }
         let id = search_pipe::next_id();
         self.files_req = id;
         // (the rows of the previous query's files stay until this query's answer replaces them: files that vanish at every
@@ -2401,21 +2416,28 @@ mod tests {
 
     #[test]
     fn the_app_menu_offers_the_folder_only_when_the_shell_found_a_program() {
-        assert_eq!(menu(None).items(), [AppMenuItem::Pin, AppMenuItem::PinDock, AppMenuItem::Admin, AppMenuItem::DesktopShortcut]);
-        assert_eq!(menu(Some(r"C:\Windows\mspaint.exe")).items(), [AppMenuItem::Pin, AppMenuItem::PinDock, AppMenuItem::Admin, AppMenuItem::Location, AppMenuItem::DesktopShortcut]);
+        assert_eq!(menu(None).all_items(), [AppMenuItem::Pin, AppMenuItem::PinDock, AppMenuItem::Admin, AppMenuItem::DesktopShortcut]);
+        assert_eq!(menu(Some(r"C:\Windows\mspaint.exe")).all_items(), [AppMenuItem::Pin, AppMenuItem::PinDock, AppMenuItem::Admin, AppMenuItem::Location, AppMenuItem::DesktopShortcut]);
         let mut m = menu(None);
         m.in_folder = true;
-        assert_eq!(m.items(), [AppMenuItem::Pin, AppMenuItem::PinDock, AppMenuItem::OutOfFolder, AppMenuItem::Admin, AppMenuItem::DesktopShortcut], "an app in a folder can be taken out");
+        assert_eq!(m.all_items(), [AppMenuItem::Pin, AppMenuItem::PinDock, AppMenuItem::OutOfFolder, AppMenuItem::Admin, AppMenuItem::DesktopShortcut], "an app in a folder can be taken out");
         let mut unpinnable = menu(None);
         unpinnable.can_pin_dock = false;
-        assert_eq!(unpinnable.items(), [AppMenuItem::Pin, AppMenuItem::Admin, AppMenuItem::DesktopShortcut], "an app that cannot be pinned hides PinDock");
+        assert_eq!(unpinnable.all_items(), [AppMenuItem::Pin, AppMenuItem::Admin, AppMenuItem::DesktopShortcut], "an app that cannot be pinned hides PinDock");
     }
 
     #[test]
     fn a_recommended_document_has_its_own_rows() {
         let mut m = menu(None);
         m.file = Some(r"C:\Docs\a.txt".into());
-        assert_eq!(m.items(), [AppMenuItem::Open, AppMenuItem::OpenWith, AppMenuItem::Location, AppMenuItem::CopyPath, AppMenuItem::Forget, AppMenuItem::Properties]);
+        assert_eq!(m.all_items(), [AppMenuItem::Open, AppMenuItem::OpenWith, AppMenuItem::Location, AppMenuItem::CopyPath, AppMenuItem::Forget, AppMenuItem::Properties]);
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn linux_start_offers_the_launchers_location_and_both_pin_targets() {
+        assert_eq!(menu(None).items(), [AppMenuItem::Pin, AppMenuItem::PinDock]);
+        assert_eq!(menu(Some("/opt/rf.desktop")).items(), [AppMenuItem::Pin, AppMenuItem::PinDock, AppMenuItem::Location]);
     }
 
     #[test]

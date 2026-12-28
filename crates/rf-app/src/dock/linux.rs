@@ -131,6 +131,11 @@ pub(super) fn island_press(mon: super::host::MonId, kind: Kind, button: gpui::Mo
     host::set_active(mon, cx);
 }
 
+pub(super) fn has_popup(cx: &App) -> bool {
+    super::app_menu::is_open(cx) || super::sys_menu::is_open(cx)
+        || super::island_menu::is_open(cx) || super::panel::is_open(cx)
+}
+
 // Wayland reports enter/leave on each surface, but has no global cursor position.
 pub(super) fn hovering(kind: Kind, cx: &mut App) -> bool {
     use super::host;
@@ -192,9 +197,9 @@ pub(super) fn closed(id: gpui::WindowId, cx: &mut App) {
     } else if island_menu::window_ids(cx).contains(&id) {
         island_menu::shutdown(cx);
     } else if hover_preview::window_ids(cx).contains(&id) {
-        hover_preview::shutdown(cx);
+        hover_preview::window_closed(cx);
     } else if super::tray_tip::window_ids(cx).contains(&id) {
-        super::tray_tip::shutdown(cx);
+        super::tray_tip::window_closed(cx);
     }
 }
 

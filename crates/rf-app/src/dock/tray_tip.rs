@@ -132,6 +132,21 @@ pub fn window_ids(cx: &App) -> Vec<WindowId> {
     cx.try_global::<TipHost>().and_then(|h| h.made.as_ref().map(|m| m.handle.window_id())).into_iter().collect()
 }
 
+// Wayland destroys the surface on hide. Keep the hover machine, in particular the
+// block set by a menu while the previous popup was being dismissed.
+#[cfg(target_os = "linux")]
+pub(super) fn window_closed(cx: &mut App) {
+    let h = cx.global_mut::<TipHost>();
+    h.made = None;
+    if h.shown {
+        h.shown = false;
+        h.shown_for = None;
+        h.generation += 1;
+        h.looker = None;
+        dismiss(cx);
+    }
+}
+
 /// The dock ends: the window goes with it.
 pub fn shutdown(cx: &mut App) {
     if !cx.has_global::<TipHost>() {
@@ -368,7 +383,7 @@ fn look_once(generation: u64, icon: Rect, cx: &mut App) -> bool {
         return false;
     }
     #[cfg(target_os = "linux")]
-    if super::linux::wayland() && !super::linux::hovering(host::Kind::Right, cx) {
+    if super::linux::wayland() && (super::linux::has_popup(cx) || !super::linux::hovering(host::Kind::Right, cx)) {
         dismiss(cx);
         return false;
     }
