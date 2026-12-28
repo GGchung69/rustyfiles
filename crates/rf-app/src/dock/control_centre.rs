@@ -520,7 +520,9 @@ impl CcView {
                 let mixer = if d == Detail::Mixer { cc_model::mixer_rows(&self.mixer_apps()) } else { 0 };
                 // (two: the field, and "Connect automatically" under it)
                 let asking = 2 * usize::from(d == Detail::Wifi && self.wifi_asking.is_some());
-                (d, cc_model::detail_rows(d, audio.as_ref(), self.mic.as_ref(), wifi.as_ref(), bt.as_ref(), net.as_ref()) + mixer + asking)
+                let rows = cc_model::detail_rows(d, audio.as_ref(), self.mic.as_ref(), wifi.as_ref(), bt.as_ref(), net.as_ref()) + mixer + asking;
+                let rows = rows.saturating_sub(usize::from(!detail_link_available(d)));
+                (d, rows)
             }),
         }
     }
@@ -1460,6 +1462,10 @@ impl CcView {
     /// so it was given a better place.)
     #[allow(clippy::too_many_arguments)]
     fn tile(&self, id: &'static str, icon: L, text: cc_model::TileText, tag: Option<String>, look: &Look, act: TileAct, radio: Option<Switch>, cx: &mut Context<Self>) -> AnyElement {
+        #[cfg(target_os = "linux")]
+        let clickable = !matches!(act, TileAct::Page(uri) if !rf_win::dock::desktop::has_page(uri));
+        #[cfg(not(target_os = "linux"))]
+        let clickable = true;
         let pressed = look.pal.pressed_fill().hsla();
         let ring = look.accent;
         let secondary = look.pal.text_secondary().hsla();
@@ -1492,11 +1498,8 @@ impl CcView {
             .border_2()
             .border_color(if open { ring } else { transparent_black() })
             .bg(look.pal.field_fill().hsla())
-            .cursor_pointer()
-            .track_focus(&focus)
-            .focus_visible(move |s| s.border_color(ring))
-            .hover(move |s| s.bg(pressed))
-            .child(button.cursor_pointer())
+            .when(clickable, |d| d.cursor_pointer().track_focus(&focus).focus_visible(move |s| s.border_color(ring)).hover(move |s| s.bg(pressed)))
+            .child(button.when(clickable, |b| b.cursor_pointer()))
             .child(
                 v_flex()
                     .flex_1()
@@ -1514,10 +1517,10 @@ impl CcView {
             )
             // (a tile that opens out says so, and which way it is now)
             .when(matches!(act, TileAct::Detail(_)), |d| d.child(Icon::new(if open { L::ChevronUp } else { L::ChevronDown }).size(icon::SM).text_color(secondary)))
-            .on_click(cx.listener(move |this, _, _, cx| match act {
+            .when(clickable, |tile| tile.on_click(cx.listener(move |this, _, _, cx| match act {
                 TileAct::Detail(d) => this.toggle_detail(d, cx),
                 TileAct::Page(uri) => this.open_settings(uri, cx),
-            }))
+            })))
             .into_any_element()
     }
 
@@ -1789,7 +1792,7 @@ impl CcView {
         // The row: each side is its round button, and the one that has the slider has it after the button. The two change places
         // by their widths (`cc_model::Swap`); what does not fit in an item's width is cut off, so a slider is seen coming and going.
         // (the row ends with the chevron of the devices, and before it the mixer's button where there is a speaker)
-        let has_mixer = sides.contains(&0);
+        let has_mixer = !cfg!(target_os = "linux") && sides.contains(&0);
         let ends = if has_mixer { 2.0 } else { 1.0 } * (cc_model::HEAD + cc_model::ROW_GAP);
         let inner_width = cc_model::card_inner_width(panel_width);
         let open_w = cc_model::open_width(sides.len(), inner_width - ends);
@@ -1871,7 +1874,9 @@ impl CcView {
             let click: Option<RowClick> = (!d.default).then(|| Rc::new(move |this: &mut Self, window: &mut Window, cx: &mut Context<Self>| this.choose_input(&id, window, cx)) as RowClick);
             rows.push(self.detail_row(("cc-input", i), d.default.then_some(L::Check), d.name.clone(), None, None, look, click, cx));
         }
-        rows.push(self.detail_link("cc-mic-settings", t!("Ses ayarları"), "ms-settings:sound", look, cx));
+        if detail_link_available(Detail::Inputs) {
+            rows.push(self.detail_link("cc-mic-settings", t!("Ses ayarları"), "ms-settings:sound", look, cx));
+        }
         (self.detail_head(t!("Giriş aygıtları").to_string(), None, look, cx), rows)
     }
 
@@ -1961,7 +1966,9 @@ impl CcView {
             let click: Option<RowClick> = (!d.default).then(|| Rc::new(move |this: &mut Self, window: &mut Window, cx: &mut Context<Self>| this.choose_output(&id, window, cx)) as RowClick);
             rows.push(self.detail_row(("cc-device", i), d.default.then_some(L::Check), d.name.clone(), None, None, look, click, cx));
         }
-        rows.push(self.detail_link("cc-sound-settings", t!("Ses ayarları"), "ms-settings:sound", look, cx));
+        if detail_link_available(Detail::Outputs) {
+            rows.push(self.detail_link("cc-sound-settings", t!("Ses ayarları"), "ms-settings:sound", look, cx));
+        }
         (self.detail_head(t!("Çıkış aygıtları").to_string(), None, look, cx), rows)
     }
 
@@ -2259,7 +2266,9 @@ impl CcView {
             };
             rows.push(self.detail_row(("cc-net-row", i), None, r.name, Some(r.value), mark, look, click, cx));
         }
-        rows.push(self.detail_link("cc-net-settings", t!("Ağ ayarları"), "ms-settings:network", look, cx));
+        if detail_link_available(Detail::Network) {
+            rows.push(self.detail_link("cc-net-settings", t!("Ağ ayarları"), "ms-settings:network", look, cx));
+        }
         (self.detail_head(cc_model::network_text(&n, words).title, None, look, cx), rows)
     }
 
@@ -2400,6 +2409,32 @@ impl CcView {
         Some(self.card(look).flex_shrink_0().px(px(12.)).py(px(12.)).child(row).child(div().mt(px(4.)).h(px(16.)).pl(px(4.)).text_xs().text_color(secondary).child(t!("Parlaklık"))).into_any_element())
     }
 
+    // The Linux desktop owns the radio, theme, and display switches. Hand
+    // these buttons to its installed settings panels instead of simulating them.
+    #[cfg(target_os = "linux")]
+    fn render_bottom(&self, panel_width: f32, look: &Look, _words: Words, cx: &mut Context<Self>) -> AnyElement {
+        let pages = [
+            (L::Network, t!("Ağ ayarları"), "ms-settings:network"),
+            (L::Volume2, t!("Ses ayarları"), "ms-settings:sound"),
+            (L::Languages, t!("Dil ve klavye ayarları"), "ms-settings:regionlanguage"),
+            (L::Bell, t!("Bildirimler"), "ms-settings:notifications"),
+            (L::Settings, t!("Ayarlar"), "ms-settings:"),
+        ];
+        let pages: Vec<_> = pages.into_iter().filter(|(_, _, uri)| rf_win::dock::desktop::has_page(uri)).collect();
+        let (size, gap) = cc_model::bottom_buttons(pages.len() + 1, (panel_width - 2.0 * cc_model::PAD).max(0.0));
+        let mut left = h_flex().items_center().gap(px(gap));
+        for (i, (icon, tip, uri)) in pages.into_iter().enumerate() {
+            let focus = self.stop("cc-desktop", i, cx);
+            left = left.child(self.round_button(("cc-desktop", i), icon, size, false, look, (Some(&focus), Some(tip)))
+                .on_click(cx.listener(move |this, _, _, cx| this.open_settings(uri, cx))));
+        }
+        let focus = self.stop("cc-edit", 0, cx);
+        let edit = self.round_button("cc-edit", L::SlidersHorizontal, size, false, look, (Some(&focus), Some(t!("Dock ayarları"))))
+            .on_click(cx.listener(|this, _, _, cx| this.open_edit(cx)));
+        h_flex().h(px(cc_model::BOTTOM_H)).flex_shrink_0().items_center().justify_between().child(left).child(edit).into_any_element()
+    }
+
+    #[cfg(not(target_os = "linux"))]
     /// The bottom row: the quick buttons at the left (lit while the thing is on, each with its name under the pointer), the panel's
     /// own three at the right. All of one size, which gets smaller when the user shows more buttons than fit at the full one.
     fn render_bottom(
@@ -2457,12 +2492,29 @@ pub(crate) fn art_image(a: &Artwork) -> Option<Arc<RenderImage>> {
     Some(Arc::new(RenderImage::new(vec![image::Frame::new(buf)])))
 }
 
+fn detail_link_available(detail: Detail) -> bool {
+    #[cfg(target_os = "linux")]
+    match detail {
+        Detail::Outputs | Detail::Inputs => rf_win::dock::desktop::has_page("ms-settings:sound"),
+        Detail::Network => rf_win::dock::desktop::has_page("ms-settings:network"),
+        _ => true,
+    }
+    #[cfg(not(target_os = "linux"))]
+    { let _ = detail; true }
+}
+
 /// The Wi-Fi in use wants a sign-in on its own page before it lets anything through (`Reach::SignIn`).
 fn wants_sign_in(cx: &App) -> bool {
     sysstate::network(cx).is_some_and(|n| matches!(n.link, Link::WiFi { .. }) && n.reach == network::Reach::SignIn)
 }
 
 /// Opens a Windows page (`ms-settings:...`) through the shell, on the one shell thread and from a thread that may wait for it.
+#[cfg(target_os = "linux")]
+fn open_uri(uri: &'static str) {
+    super::panel_parts::open_uri(uri);
+}
+
+#[cfg(not(target_os = "linux"))]
 fn open_uri(uri: &'static str) {
     std::thread::spawn(move || {
         super::panel_parts::open_now(&format!("control centre: cannot open {uri}"), move || rf_win::shell::open(Path::new(uri)));

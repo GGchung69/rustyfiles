@@ -254,6 +254,7 @@ fn linux_items(mut items: Vec<Item>, monitor: bool, has_page: impl Fn(&str) -> b
     items.retain(|item| match item {
         Item::Row(Row::EmptyBin | Row::DesktopStrip | Row::ShowDesktop | Row::AutoHide
             | Row::TrayCompact | Row::TrayTwoRows | Row::TrayAllIcons) => false,
+        Item::Row(Row::Shown(Status::Security | Status::Language | Status::ImeMode)) => false,
         Item::Row(Row::TaskManager) => monitor,
         Item::Row(Row::Page(p)) => has_page(p.uri()),
         _ => true,

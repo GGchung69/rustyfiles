@@ -1485,7 +1485,7 @@ fn volume_opens_mixer(cx: &App) -> bool {
 /// open: a user who had EarTrumpet for that wanted it in the one button he already clicks. The wheel over the symbol is the
 /// system's volume either way (`RightIsland::volume_scrolled`).
 fn open_volume(cx: &mut App) {
-    if own_control_centre(cx) && volume_opens_mixer(cx) {
+    if !cfg!(target_os = "linux") && own_control_centre(cx) && volume_opens_mixer(cx) {
         super::panel::toggle_mixer_on(MonId::HOME, cx);
     } else {
         open_controls(cx);
