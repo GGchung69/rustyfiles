@@ -37,6 +37,8 @@ pub fn layer_shell_anchor(edge: DockEdge) -> u32 {
     match edge {
         DockEdge::Bottom => BOTTOM | LEFT,
         DockEdge::Right => RIGHT | TOP,
+        DockEdge::Top => TOP | LEFT,
+        DockEdge::Left => LEFT | TOP,
     }
 }
 
@@ -45,6 +47,8 @@ pub fn layer_shell_margins(glass: Rect, monitor: Rect, edge: DockEdge) -> (i32, 
     match edge {
         DockEdge::Bottom => (0, 0, monitor.bottom - glass.bottom, glass.left - monitor.left),
         DockEdge::Right => (glass.top - monitor.top, monitor.right - glass.right, 0, 0),
+        DockEdge::Top => (glass.top - monitor.top, 0, 0, glass.left - monitor.left),
+        DockEdge::Left => (glass.top - monitor.top, 0, 0, glass.left - monitor.left),
     }
 }
 
@@ -127,6 +131,16 @@ fn apply_struts(conn: &RustConnection, win: u32) -> anyhow::Result<()> {
                     values[1] = thickness.max(0) as u32;
                     values[6] = m.top.max(0) as u32;
                     values[7] = (m.bottom - 1).max(m.top).max(0) as u32;
+                }
+                DockEdge::Top => {
+                    values[2] = thickness.max(0) as u32;
+                    values[8] = m.left.max(0) as u32;
+                    values[9] = (m.right - 1).max(m.left).max(0) as u32;
+                }
+                DockEdge::Left => {
+                    values[0] = thickness.max(0) as u32;
+                    values[4] = m.top.max(0) as u32;
+                    values[5] = (m.bottom - 1).max(m.top).max(0) as u32;
                 }
             }
             (Struts { left: values[0], right: values[1], top: values[2], bottom: values[3] }, values)

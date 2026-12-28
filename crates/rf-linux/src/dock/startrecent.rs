@@ -121,6 +121,10 @@ pub fn gather(links: &[(i64, PathBuf)], batch: usize, want: usize, mut resolve_b
     out
 }
 
-pub fn recent_candidates() -> Vec<Candidate> {
+pub fn taken_off(c: &Candidate, removed: &[(PathBuf, i64)]) -> bool {
+    removed.iter().any(|(p, at)| c.at_ms <= *at && same(&c.source, &Source::File(p.clone())))
+}
+
+pub fn recent_candidates(_wanted: impl Fn(&Candidate) -> bool) -> Vec<Candidate> {
     Vec::new()
 }

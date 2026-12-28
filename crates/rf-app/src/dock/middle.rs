@@ -979,8 +979,11 @@ impl MiddleIsland {
     /// after the icon's click.
     fn click_after_double(&mut self, ix: usize, cx: &mut Context<Self>) {
         let Some(item) = self.items.get(ix).cloned() else { return };
+        #[cfg(windows)]
         // SAFETY: it reads a system setting and takes nothing.
         let wait = unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime() }.min(GAP_WAIT_MS);
+        #[cfg(not(windows))]
+        let wait = 500u32.min(GAP_WAIT_MS);
         self.gap_click = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(Duration::from_millis(u64::from(wait))).await;
             let _ = this.update(cx, |me, cx| {

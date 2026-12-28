@@ -45,8 +45,8 @@ pub fn place(glass: Rect, size: (f32, f32), scale: f32, side: Side, work: Rect) 
 
 pub fn place_on_edge(glass: Rect, size: (f32, f32), scale: f32, side: Side, work: Rect, edge: DockEdge) -> Rect {
     match edge {
-        DockEdge::Bottom => place(glass, size, scale, side, work),
-        DockEdge::Right => {
+        DockEdge::Bottom | DockEdge::Top => place(glass, size, scale, side, work),
+        DockEdge::Right | DockEdge::Left => {
             let right = (glass.left - px(GAP, scale)).min(work.right).max(work.left + 1);
             let w = px(size.0, scale).clamp(1, right - work.left);
             let h = px(size.1, scale).clamp(1, work.height().max(1));
@@ -69,7 +69,7 @@ pub fn centred_in(rect: Rect, work: Rect) -> Rect {
 pub fn clear_of_islands(panel: Rect, others: &[Rect], scale: f32, work: Rect, edge: DockEdge) -> Rect {
     let gap = px(GAP, scale);
     match edge {
-        DockEdge::Bottom => {
+        DockEdge::Bottom | DockEdge::Top => {
             let bottom = others
                 .iter()
                 .filter(|o| o.width() > 0 && o.height() > 0 && o.left < panel.right && o.right > panel.left)
@@ -79,7 +79,7 @@ pub fn clear_of_islands(panel: Rect, others: &[Rect], scale: f32, work: Rect, ed
             let top = (bottom - panel.height()).max(work.top);
             Rect::from_xywh(panel.left, top, panel.width(), (bottom - top).max(1))
         }
-        DockEdge::Right => {
+        DockEdge::Right | DockEdge::Left => {
             let right = others
                 .iter()
                 .filter(|o| o.width() > 0 && o.height() > 0 && o.top < panel.bottom && o.bottom > panel.top)

@@ -1304,7 +1304,6 @@ mod tests {
 
     use rf_core::propcols::{PropCell, PropValue};
     use rf_core::{SortDir, SortKey, SortSpec};
-    use rf_core::propcols::{PropCell, PropValue};
 
     // (not `use super::*`: that brings gpui's `test` attribute macro into scope and #[test] then loops)
     use super::{

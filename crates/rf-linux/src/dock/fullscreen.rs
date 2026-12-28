@@ -105,3 +105,8 @@ pub fn on_primary() -> bool {
 pub fn foreground_is_fullscreen() -> bool {
     false
 }
+
+/// What the full-screen check saw on a monitor, for the dock's log line. Empty on Linux: there is no window scan.
+pub fn seen_on(_monitor: Rect) -> String {
+    String::new()
+}

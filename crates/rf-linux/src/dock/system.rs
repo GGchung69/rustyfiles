@@ -99,6 +99,8 @@ pub enum SystemEvent {
     TimeChanged,
     ShellChanged(ShellMode),
     DisplayWake,
+    /// A window moved to another monitor. Linux has no window event for this yet.
+    WindowChangedMonitor,
 }
 
 /// What the dock asked to keep free at the monitor's edge (device px); the X11 struts follow on the next island placement,

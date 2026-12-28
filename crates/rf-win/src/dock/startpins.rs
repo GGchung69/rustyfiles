@@ -439,6 +439,7 @@ fn program_in(app: &App, programs: &Programs, read: impl FnOnce(&App) -> Option<
 }
 
 /// `{GUID}\rest` of an "All apps" id as a path: the known folder's place joined with the rest. `None` for any other id.
+#[cfg(windows)]
 fn known_folder_id(id: &str) -> Option<String> {
     use windows::Win32::UI::Shell::{KF_FLAG_DEFAULT, SHGetKnownFolderPath};
     let (guid, rest) = id.strip_prefix('{')?.split_once("}\\")?;
@@ -456,6 +457,10 @@ fn known_folder_id(id: &str) -> Option<String> {
     });
     let base = base.clone()?;
     Some(format!("{}\\{rest}", base.trim_end_matches('\\')))
+}
+#[cfg(not(windows))]
+fn known_folder_id(_id: &str) -> Option<String> {
+    None
 }
 
 #[cfg(test)]
@@ -755,6 +760,7 @@ mod tests {
         assert_eq!(dock_app_in(r"d:\tools\x.exe", "GitHub - Chrome - some window title", Some(&portable), &apps, expand, |_| None), None, "a window title is not a name to match by");
     }
 
+    #[cfg(windows)]
     #[test]
     fn a_per_user_install_is_found_by_its_name_only_when_its_target_confirms_the_full_path() {
         let apps = [
@@ -795,6 +801,7 @@ mod tests {
         );
     }
 
+    #[cfg(windows)]
     #[test]
     fn cached_targets_disambiguate_same_named_per_user_apps_in_either_order() {
         let a = app("Tool", "VendorA.Tool");
@@ -810,6 +817,7 @@ mod tests {
         }
     }
 
+    #[cfg(windows)]
     #[test]
     fn full_paths_and_cached_targets_accept_case_and_slash_variants() {
         let path = r"c:/vendora/tool/TOOL.exe";
@@ -829,6 +837,7 @@ mod tests {
         assert_eq!(dock_app_in(r"C:\VendorA\Tool\tool.exe", "Tool", None, &apps, expand, |_| panic!("a different explicit folder already rules this app out")), None);
     }
 
+    #[cfg(windows)]
     #[test]
     fn extended_program_paths_compare_with_shell_targets_without_losing_the_vendor() {
         let a = r"C:\VendorA\Tool\tool.exe";
@@ -956,6 +965,7 @@ mod tests {
         assert!(matches!(memo[&key].1, ProgramState::Pending));
     }
 
+    #[cfg(windows)]
     #[test]
     fn equivalent_program_spellings_share_pending_and_completed_targets() {
         use std::sync::mpsc;

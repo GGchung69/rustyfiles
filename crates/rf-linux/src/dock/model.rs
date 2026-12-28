@@ -427,6 +427,39 @@ pub fn shape(items: Vec<DockItem>, hidden_places: HiddenPlaces, ignored: &str, d
 }
 
 /// The separator stands between the apps and the places: with no app before it, it separates nothing and goes.
+/// Whether `found` is `program` or the program it hands over to, by their file names. Pure.
+fn is_program_or_its_copy(found: &str, program: &str) -> bool {
+    let stem = |n: &str| n.to_lowercase().trim_end_matches(".exe").to_string();
+    let (found, program) = (stem(found), stem(program));
+    !program.is_empty() && found.strip_prefix(program.as_str()).is_some_and(|rest| rest.is_empty() || rest.starts_with('-'))
+}
+
+/// The running Task Manager stands where its place stands (`Settings::dock_show_task_manager`): the place only starts it, so while its
+/// window was open the island had two icons of it, the place and the running app. One the user pinned keeps its pin. Pure.
+pub fn task_manager_in_its_place(items: &mut Vec<DockItem>, program: &str) {
+    if !items.iter().any(|i| matches!(i, DockItem::Place(Place::TaskManager))) {
+        return;
+    }
+    let is_it = |a: &DockApp| matches!(&a.launch, Some(Launch::Exe { path, .. }) if path.file_name().is_some_and(|n| is_program_or_its_copy(&n.to_string_lossy(), program)));
+    let mut open = None;
+    items.retain(|i| match i {
+        DockItem::App(a) if !a.pinned && is_it(a) => {
+            if open.is_none() && a.running() {
+                open = Some(i.clone());
+            }
+            false
+        }
+        _ => true,
+    });
+    items.dedup_by(|b, a| matches!(a, DockItem::Separator) && matches!(b, DockItem::Separator));
+    if matches!(items.first(), Some(DockItem::Separator)) {
+        items.remove(0);
+    }
+    if let (Some(app), Some(at)) = (open, items.iter().position(|i| matches!(i, DockItem::Place(Place::TaskManager)))) {
+        items[at] = app;
+    }
+}
+
 pub fn drop_lone_separator(items: &mut Vec<DockItem>) {
     if !items.iter().any(|i| matches!(i, DockItem::App(_))) {
         items.retain(|i| !matches!(i, DockItem::Separator));

@@ -554,6 +554,56 @@ pub mod desktop {
         pub fn user_desktop_dir() -> Option<PathBuf> { dirs::home_dir().map(|h| h.join("Desktop")) }
         pub fn public_desktop_dir() -> Option<PathBuf> { None }
     }
+    pub mod monitors {
+        use rf_core::desktop::geom::{Rect, Size};
+        use rf_core::desktop::layout::MonitorSpec;
+
+        #[derive(Debug, Clone, PartialEq, Eq)]
+        pub struct MonitorInfo {
+            pub device_key: String,
+            pub adapter_name: String,
+            pub rect: Rect,
+            pub work: Rect,
+            pub primary: bool,
+            pub dpi: u32,
+            pub scale_percent: u32,
+        }
+
+        impl MonitorInfo {
+            pub fn spec(&self) -> MonitorSpec {
+                MonitorSpec {
+                    device: self.device_key.clone(),
+                    size: Size::new(self.rect.width().max(0) as u32, self.rect.height().max(0) as u32),
+                    scale_percent: self.scale_percent,
+                    work: self.work.offset(-self.rect.left, -self.rect.top).intersect(&Rect::from_size(0, 0, self.rect.width().max(0) as u32, self.rect.height().max(0) as u32)),
+                    primary: self.primary,
+                    rect: self.rect,
+                }
+            }
+        }
+
+        pub fn ensure_unique_keys(_monitors: &mut [MonitorInfo]) {}
+
+        /// The displays the dock knows about, primary first.
+        pub fn list() -> Vec<MonitorInfo> {
+            crate::dock::monitors::displays()
+                .into_iter()
+                .map(|d| {
+                    let r = d.info.rect;
+                    let w = d.info.work;
+                    MonitorInfo {
+                        device_key: d.name.clone(),
+                        adapter_name: d.name,
+                        rect: Rect::new(r.left, r.top, r.right, r.bottom),
+                        work: Rect::new(w.left, w.top, w.right, w.bottom),
+                        primary: d.primary,
+                        dpi: d.info.dpi,
+                        scale_percent: (d.info.dpi * 100 + 48) / 96,
+                    }
+                })
+                .collect()
+        }
+    }
 }
 
 pub mod desktop_colour {
@@ -898,7 +948,7 @@ pub mod glass {
     pub enum CaptureMode { #[default] Off, Affinity, Legacy }
     #[derive(Debug, Clone, PartialEq, Eq, Default)]
     pub enum GlassState { #[default] Off, Starting, Running, Failed(String) }
-    #[derive(Debug, Clone, Copy, PartialEq)] 
+    #[derive(Debug, Clone, Copy, PartialEq)]
     pub struct LookParams {
         pub frost: f32,
         pub tint: f32,
@@ -1859,17 +1909,12 @@ pub mod stayup {
     pub fn forget(_hwnd: isize) {}
 }
 
+// The dock and the switcher order the same windows and fit the same previews (#4875).
+#[path = "../../rf-win/src/switcher"]
 pub mod switcher {
-    pub mod layout {
-        pub fn fit_picture(src: (i32, i32), boxr: crate::dock::layout::Rect) -> crate::dock::layout::Rect {
-            if src.0 <= 0 || src.1 <= 0 {
-                return boxr;
-            }
-            let k = (boxr.width() as f32 / src.0 as f32).min(boxr.height() as f32 / src.1 as f32).min(1.0);
-            let (w, h) = (((src.0 as f32 * k).round() as i32).max(1), ((src.1 as f32 * k).round() as i32).max(1));
-            crate::dock::layout::Rect::from_xywh(boxr.left + (boxr.width() - w) / 2, boxr.top + (boxr.height() - h) / 2, w, h)
-        }
-    }
+    pub mod mru;
+    pub mod rules;
+    pub mod layout;
     pub mod activate {
         pub trait ActivateOps {}
         #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2058,6 +2103,10 @@ pub mod tasklist {
     }
     pub fn relaunch_of(_command: &str, _name: Option<String>) -> Option<Relaunch> { None }
     pub fn watch(_on_change: impl Fn(Changes) + Send + 'static) -> anyhow::Result<TaskWatch> { Ok(TaskWatch) }
+    pub fn window_for_program_matching(_exe: &std::path::Path) -> Option<isize> { None }
+    pub fn hidden_main_window_of(_exe: &std::path::Path) -> Option<isize> { None }
+    pub fn has_running_windows_for_program(_exe: &std::path::Path) -> bool { false }
+    pub fn request_tray_reregister_for_program(_exe: &std::path::Path) -> usize { 0 }
 }
 
 

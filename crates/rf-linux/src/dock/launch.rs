@@ -117,6 +117,14 @@ pub fn activate(_hwnd: isize) {}
 /// Minimizes a window. No-op on Linux until window tracking arrives.
 pub fn minimize(_hwnd: isize) {}
 
+/// Resolves a tray-resident chat client's program (QQ, Weixin): window tracking is not here yet.
+pub fn resolve_tray_chat_program(_launch: &Launch) -> Option<PathBuf> {
+    None
+}
+
+/// Brings a hidden tray-resident main window back. No-op on Linux until window tracking arrives.
+pub fn restore_hidden_main_window(_hwnd: isize) {}
+
 /// What a click on an app does, once decided by [`super::model::click_action`]. `launch` is the app's way to start (needed for
 /// [`ClickAction::Start`]; an app that cannot be started again just does nothing).
 pub fn perform(action: ClickAction, launch: Option<&Launch>) -> anyhow::Result<()> {

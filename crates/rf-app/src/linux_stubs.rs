@@ -77,6 +77,8 @@ pub mod shell {
         pub fn run() -> i32 { 0 }
     }
     pub mod keylayer {
+        /// Linux has no keyboard hook that tells our own volume keys from the keyboard's.
+        pub fn volume_keys_ours() -> bool { false }
         #[derive(Debug, Clone, Copy, PartialEq, Eq)]
         pub enum Role {
             Dock,
@@ -170,6 +172,8 @@ pub mod shell {
 
 pub mod snip {
     use gpui::*;
+    /// The command-line flag a second start uses to ask the running dock to take a snip.
+    pub const ARG: &str = "--snip";
     pub fn active(_cx: &App) -> bool { false }
     pub fn start_after(wait: std::time::Duration, cx: &mut App) {
         cx.spawn(async move |cx| {

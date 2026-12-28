@@ -82,6 +82,12 @@ pub fn wanted(reserve: bool, fullscreen: bool, tucked: bool, maximized: bool, al
     reserve && !fullscreen && !tucked && if hide_maximized { maximized } else { always || maximized }
 }
 
+/// Whether the one Dock ("Tek ada") stands: a look at rest, so it stands while the dock is up, whatever the work area or a
+/// maximised window is, and hides only with the dock (a full-screen program, auto hide).
+pub fn wanted_unified(fullscreen: bool, tucked: bool) -> bool {
+    !fullscreen && !tucked
+}
+
 /// Smooth S-curve cubic ease-in-out (`0.0..=1.0` -> `0.0..=1.0`).
 #[inline]
 pub fn ease_in_out_cubic(t: f32) -> f32 {
@@ -101,7 +107,7 @@ pub fn wait_vsync() {
 /// Pure geometry: screen rectangle (device px) of the reserved band on `monitor`.
 pub fn band_rect(monitor: Rect, work: Rect, edge: DockEdge, fallback_thickness: i32) -> Rect {
     match edge {
-        DockEdge::Bottom => {
+        DockEdge::Bottom | DockEdge::Top => {
             if work.bottom < monitor.bottom && work.bottom > monitor.top {
                 Rect::new(monitor.left, work.bottom, monitor.right, monitor.bottom)
             } else {
@@ -109,7 +115,7 @@ pub fn band_rect(monitor: Rect, work: Rect, edge: DockEdge, fallback_thickness: 
                 Rect::new(monitor.left, monitor.bottom - t, monitor.right, monitor.bottom)
             }
         }
-        DockEdge::Right => {
+        DockEdge::Right | DockEdge::Left => {
             if work.right < monitor.right && work.right > monitor.left {
                 Rect::new(work.right, monitor.top, monitor.right, monitor.bottom)
             } else {
@@ -146,7 +152,7 @@ pub fn progressive_wipe_clips(
     let mid_clip = middle_win.map(|_| [0.0; 4]);
 
     let left_clip = left_win.and_then(|w| match edge {
-        DockEdge::Bottom => {
+        DockEdge::Bottom | DockEdge::Top => {
             let bar_l = bar_ltrb[0];
             if bar_l >= w.right as f32 {
                 None
@@ -156,7 +162,7 @@ pub fn progressive_wipe_clips(
                 Some([0.0, 0.0, (bar_l - w.left as f32).max(0.0), w.height().max(0) as f32])
             }
         }
-        DockEdge::Right => {
+        DockEdge::Right | DockEdge::Left => {
             let bar_t = bar_ltrb[1];
             if bar_t >= w.bottom as f32 {
                 None
@@ -169,7 +175,7 @@ pub fn progressive_wipe_clips(
     });
 
     let right_clip = right_win.and_then(|w| match edge {
-        DockEdge::Bottom => {
+        DockEdge::Bottom | DockEdge::Top => {
             let bar_r = bar_ltrb[2];
             if bar_r <= w.left as f32 {
                 None
@@ -179,7 +185,7 @@ pub fn progressive_wipe_clips(
                 Some([(bar_r - w.left as f32).max(0.0), 0.0, w.width().max(0) as f32, w.height().max(0) as f32])
             }
         }
-        DockEdge::Right => {
+        DockEdge::Right | DockEdge::Left => {
             let bar_b = bar_ltrb[3];
             if bar_b <= w.top as f32 {
                 None
@@ -221,8 +227,8 @@ pub fn pill_wipe_effects(
     let mut left_fx = GlassEffects::default();
     if let Some((g, w)) = left {
         let (bar_edge, g_outer, g_inner, w_origin, inner_rim_idx) = match edge {
-            DockEdge::Bottom => (bar_ltrb[0], g.left as f32, g.right as f32, w.left as f32, 2usize),
-            DockEdge::Right => (bar_ltrb[1], g.top as f32, g.bottom as f32, w.top as f32, 3usize),
+            DockEdge::Bottom | DockEdge::Top => (bar_ltrb[0], g.left as f32, g.right as f32, w.left as f32, 2usize),
+            DockEdge::Right | DockEdge::Left => (bar_ltrb[1], g.top as f32, g.bottom as f32, w.top as f32, 3usize),
         };
         left_fx.rim_edges[inner_rim_idx] = ((bar_edge - g_inner) / fade_dist).clamp(0.0, 1.0);
         let span = (g_inner - g_outer).max(1.0);
@@ -235,8 +241,8 @@ pub fn pill_wipe_effects(
         } else {
             let extent = (cut - w_origin).max(0.0);
             Some(match edge {
-                DockEdge::Bottom => [0.0, 0.0, extent, w.height().max(0) as f32],
-                DockEdge::Right => [0.0, 0.0, w.width().max(0) as f32, extent],
+                DockEdge::Bottom | DockEdge::Top => [0.0, 0.0, extent, w.height().max(0) as f32],
+                DockEdge::Right | DockEdge::Left => [0.0, 0.0, w.width().max(0) as f32, extent],
             })
         };
     }
@@ -244,8 +250,8 @@ pub fn pill_wipe_effects(
     let mut right_fx = GlassEffects::default();
     if let Some((g, w)) = right {
         let (bar_edge, g_inner, g_outer, w_origin, inner_rim_idx) = match edge {
-            DockEdge::Bottom => (bar_ltrb[2], g.left as f32, g.right as f32, w.left as f32, 0usize),
-            DockEdge::Right => (bar_ltrb[3], g.top as f32, g.bottom as f32, w.top as f32, 1usize),
+            DockEdge::Bottom | DockEdge::Top => (bar_ltrb[2], g.left as f32, g.right as f32, w.left as f32, 0usize),
+            DockEdge::Right | DockEdge::Left => (bar_ltrb[3], g.top as f32, g.bottom as f32, w.top as f32, 1usize),
         };
         right_fx.rim_edges[inner_rim_idx] = ((g_inner - bar_edge) / fade_dist).clamp(0.0, 1.0);
         let span = (g_outer - g_inner).max(1.0);
@@ -258,8 +264,8 @@ pub fn pill_wipe_effects(
         } else {
             let start = (cut - w_origin).max(0.0);
             Some(match edge {
-                DockEdge::Bottom => [start, 0.0, w.width().max(0) as f32, w.height().max(0) as f32],
-                DockEdge::Right => [0.0, start, w.width().max(0) as f32, w.height().max(0) as f32],
+                DockEdge::Bottom | DockEdge::Top => [start, 0.0, w.width().max(0) as f32, w.height().max(0) as f32],
+                DockEdge::Right | DockEdge::Left => [0.0, start, w.width().max(0) as f32, w.height().max(0) as f32],
             })
         };
     }
@@ -287,8 +293,8 @@ pub fn blur_under_weights(
     }
     let overlap_frac = |rect: Rect| -> f32 {
         let (bar_min, bar_max, isl_min, isl_max) = match edge {
-            DockEdge::Bottom => (bar_ltrb[0], bar_ltrb[2], rect.left as f32, rect.right as f32),
-            DockEdge::Right => (bar_ltrb[1], bar_ltrb[3], rect.top as f32, rect.bottom as f32),
+            DockEdge::Bottom | DockEdge::Top => (bar_ltrb[0], bar_ltrb[2], rect.left as f32, rect.right as f32),
+            DockEdge::Right | DockEdge::Left => (bar_ltrb[1], bar_ltrb[3], rect.top as f32, rect.bottom as f32),
         };
         let span = isl_max - isl_min;
         if !bar_min.is_finite() || !bar_max.is_finite() || span <= 0.0 {
@@ -343,7 +349,7 @@ pub fn merge_bar_frame(start: Rect, band: Rect, start_radius: f32, edge: DockEdg
     let cross_rim = 1.0 - smoothstep(0.25, 0.92, t);
 
     match edge {
-        DockEdge::Bottom => {
+        DockEdge::Bottom | DockEdge::Top => {
             let raw_l = lerp(start.left as f32, band.left as f32 - overshoot, e);
             let raw_r = lerp(start.right as f32, band.right as f32 + overshoot, e);
             let l = raw_l.clamp(band.left as f32, band.right as f32);
@@ -357,7 +363,7 @@ pub fn merge_bar_frame(start: Rect, band: Rect, start_radius: f32, edge: DockEdg
             let rim = [smoothstep(0.0, 1.0, l_rem), cross_rim, smoothstep(0.0, 1.0, r_rem), cross_rim];
             ([l, top, r, bottom], radius, rim)
         }
-        DockEdge::Right => {
+        DockEdge::Right | DockEdge::Left => {
             let raw_t = lerp(start.top as f32, band.top as f32 - overshoot, e);
             let raw_b = lerp(start.bottom as f32, band.bottom as f32 + overshoot, e);
             let top = raw_t.clamp(band.top as f32, band.bottom as f32);
@@ -372,6 +378,15 @@ pub fn merge_bar_frame(start: Rect, band: Rect, start_radius: f32, edge: DockEdg
             ([l, top, r, bottom], radius, rim)
         }
     }
+}
+
+/// Pure unified-island frame for the "Tek ada" style: from the middle island's own pill out to `pill`, the bounding rectangle of the
+/// three islands' glasses. Unlike [`merge_bar_frame`] nothing is dissolved: this is still an island (its rim all round, its corner
+/// radius), only one wide enough to hold the three.
+pub fn unified_frame(start: Rect, pill: Rect, radius: f32, t: f32) -> ([f32; 4], f32, [f32; 4]) {
+    let r = radius.max(0.0);
+    let (ltrb, rad) = morph_rect(start, pill, r, r, t.clamp(0.0, 1.0));
+    (ltrb, rad, [1.0; 4])
 }
 
 /// Converts a screen-space `[left, top, right, bottom]` rectangle into window-local `[x, y, w, h]` relative to `win`.
@@ -427,8 +442,8 @@ pub fn render_solid_pixels_themed(width: usize, height: usize, edge: DockEdge, d
         let border = premul_bgra(((border_rgb >> 16) & 0xFF) as u8, ((border_rgb >> 8) & 0xFF) as u8, (border_rgb & 0xFF) as u8, 255);
         let mut pixels = vec![fill; width * height];
         match edge {
-            DockEdge::Bottom => pixels[0..width].fill(border),
-            DockEdge::Right => {
+            DockEdge::Bottom | DockEdge::Top => pixels[0..width].fill(border),
+            DockEdge::Right | DockEdge::Left => {
                 for y in 0..height {
                     pixels[y * width] = border;
                 }
@@ -443,14 +458,14 @@ pub fn render_solid_pixels_themed(width: usize, height: usize, edge: DockEdge, d
     };
     let mut pixels = vec![0u32; width * height];
     match edge {
-        DockEdge::Bottom => {
+        DockEdge::Bottom | DockEdge::Top => {
             let den = height.saturating_sub(1);
             for y in 0..height {
                 let px = premul_bgra(lerp_u8(start.0, end.0, y, den), lerp_u8(start.1, end.1, y, den), lerp_u8(start.2, end.2, y, den), lerp_u8(start.3, end.3, y, den));
                 pixels[y * width..(y + 1) * width].fill(px);
             }
         }
-        DockEdge::Right => {
+        DockEdge::Right | DockEdge::Left => {
             let den = width.saturating_sub(1);
             let mut row_colors = vec![0u32; width];
             for (x, slot) in row_colors.iter_mut().enumerate() {
@@ -483,6 +498,9 @@ pub fn needs_wake_retry() -> bool {
 }
 
 /// Makes the backdrop windows match `want`. No-op on Linux in stage 1.
+/// Moves an existing backdrop window to `(left, top)`. Linux draws its backdrop in the app, so nothing moves here.
+pub fn move_monitor_pos(_mon: u32, _left: i32, _top: i32) {}
+
 pub fn sync(_want: &[Spec]) {}
 
 /// Removes every backdrop window. No-op on Linux in stage 1.
@@ -559,8 +577,8 @@ mod tests {
                 assert_eq!(pixels.len(), 16 * 12);
                 let expected_start = if dark { premul_bgra(18, 19, 24, 255) } else { premul_bgra(243, 244, 247, 255) };
                 match edge {
-                    DockEdge::Bottom => assert!(pixels[..16].iter().all(|&p| p == expected_start)),
-                    DockEdge::Right => assert!((0..12).all(|y| pixels[y * 16] == expected_start)),
+                    DockEdge::Bottom | DockEdge::Top => assert!(pixels[..16].iter().all(|&p| p == expected_start)),
+                    DockEdge::Right | DockEdge::Left => assert!((0..12).all(|y| pixels[y * 16] == expected_start)),
                 }
                 for &p in &pixels {
                     let a = (p >> 24) & 0xff;

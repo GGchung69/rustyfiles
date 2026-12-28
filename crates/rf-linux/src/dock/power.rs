@@ -16,6 +16,8 @@ pub enum Action {
     Sleep,
     /// Only where Windows' own power menu has it: see [`hibernate_offered`]. Issue 129.
     Hibernate,
+    /// To the sign-in screen, with this user's programs left running. Only where Windows offers it: see [`switch_user_offered`].
+    SwitchUser,
     SignOut,
     Restart,
     Shutdown,
@@ -23,7 +25,8 @@ pub enum Action {
 
 impl Action {
     /// Every item the menu can have, top to bottom ([`items`] leaves out what this PC does not offer).
-    pub const ALL: [Action; 6] = [Action::Lock, Action::Sleep, Action::Hibernate, Action::SignOut, Action::Restart, Action::Shutdown];
+    pub const ALL: [Action; 7] =
+        [Action::Lock, Action::Sleep, Action::Hibernate, Action::SwitchUser, Action::SignOut, Action::Restart, Action::Shutdown];
 
     /// Restart and shut down close every program: they ask first. Lock, sleep and sign out are what the user asked for with the
     /// click (a sign out asks for unsaved work through the programs themselves).
@@ -32,9 +35,10 @@ impl Action {
     }
 }
 
-/// The items of the menu on this PC, top to bottom: Hibernate only when `hibernate` (see [`hibernate_offered`]).
-pub fn items(hibernate: bool) -> Vec<Action> {
-    Action::ALL.into_iter().filter(|a| hibernate || *a != Action::Hibernate).collect()
+/// The items of the menu on this PC, top to bottom: Hibernate only when `hibernate` (see [`hibernate_offered`]), Switch user only when
+/// `switch_user` (see [`switch_user_offered`]).
+pub fn items(hibernate: bool, switch_user: bool) -> Vec<Action> {
+    Action::ALL.into_iter().filter(|a| (hibernate || *a != Action::Hibernate) && (switch_user || *a != Action::SwitchUser)).collect()
 }
 
 /// What the panel shows of the power button.
@@ -114,6 +118,11 @@ pub fn hibernate_offered() -> bool {
     false
 }
 
+/// Whether Windows itself offers Switch user here. False on Linux: not offered yet.
+pub fn switch_user_offered() -> bool {
+    false
+}
+
 /// Whether sleep here is Modern Standby: the PC has S0 low power idle (`aoac`) and none of the classic states S1 to S3 (`classic`).
 /// `SetSuspendState` asks for a classic state and is refused on such a PC. Issue 4201.
 fn sleeps_by_modern_standby(aoac: bool, classic: [bool; 3]) -> bool {
@@ -153,7 +162,7 @@ mod tests {
     #[test]
     fn restart_and_shutdown_run_at_once_when_confirmation_is_skipped_and_other_actions_are_unaffected() {
         for skip in [false, true] {
-            for a in [Action::Lock, Action::Sleep, Action::Hibernate, Action::SignOut] {
+            for a in [Action::Lock, Action::Sleep, Action::Hibernate, Action::SwitchUser, Action::SignOut] {
                 assert!(!a.needs_confirmation());
                 assert_eq!(Menu::Open.choose(a, skip), (Menu::Closed, Step::Run(a)));
                 assert_eq!(Menu::Confirming(Action::Restart).choose(a, skip), (Menu::Closed, Step::Run(a)));
@@ -217,11 +226,17 @@ mod tests {
 
     #[test]
     fn the_items_in_the_order_of_the_menu_hibernate_only_where_windows_offers_it() {
-        assert_eq!(items(false), [Action::Lock, Action::Sleep, Action::SignOut, Action::Restart, Action::Shutdown]);
-        assert_eq!(items(true), [Action::Lock, Action::Sleep, Action::Hibernate, Action::SignOut, Action::Restart, Action::Shutdown]);
+        assert_eq!(items(false, false), [Action::Lock, Action::Sleep, Action::SignOut, Action::Restart, Action::Shutdown]);
+        assert_eq!(items(true, false), [Action::Lock, Action::Sleep, Action::Hibernate, Action::SignOut, Action::Restart, Action::Shutdown]);
+        assert_eq!(items(false, true), [Action::Lock, Action::Sleep, Action::SwitchUser, Action::SignOut, Action::Restart, Action::Shutdown]);
+        assert_eq!(
+            items(true, true),
+            [Action::Lock, Action::Sleep, Action::Hibernate, Action::SwitchUser, Action::SignOut, Action::Restart, Action::Shutdown]
+        );
         assert!(!Action::Hibernate.needs_confirmation(), "Windows' own Hibernate does not ask either");
         // read-only
         eprintln!("hibernate offered here: {}", hibernate_offered());
+        eprintln!("switch user offered here: {}", switch_user_offered());
     }
 
     /// Issue 4201: `SetSuspendState` is refused where S0 low power idle is the only kind of sleep.

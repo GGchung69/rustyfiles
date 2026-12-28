@@ -2,7 +2,7 @@
 //! notification list itself is not read in stage 1 (no desktop notification service binding yet).
 
 use std::fmt;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 pub const POLL_EVERY: Duration = Duration::from_secs(2);
 pub const PRIVACY_PAGE: &str = "ms-settings:privacy-notifications";
@@ -301,6 +301,13 @@ impl RemoveWatch {
     }
 }
 
+pub mod activate {
+    /// Activating a notification's own action. Linux has no notification service binding yet.
+    pub fn activate_toast(_id: u32, _app_id: &str) -> bool {
+        false
+    }
+}
+
 pub mod hint {
     use super::Access;
 
@@ -357,6 +364,8 @@ pub mod listener {
     pub fn count_now() -> Option<(super::Access, usize)> {
         None
     }
+
+    pub fn remove_one(_id: u32) {}
 }
 
 pub mod mute {

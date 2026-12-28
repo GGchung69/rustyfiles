@@ -29,10 +29,15 @@ use crate::apps::App;
 
 /// How far the pointer must move from the press before it is a drag: Windows' own drag distance (`SM_CXDRAG`, `SM_CYDRAG`, 4 px by
 /// default, in device px), at least 1.
+#[cfg(windows)]
 pub fn drag_distance() -> (i32, i32) {
     use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXDRAG, SM_CYDRAG};
     let (x, y) = unsafe { (GetSystemMetrics(SM_CXDRAG), GetSystemMetrics(SM_CYDRAG)) };
     (x.max(1), y.max(1))
+}
+#[cfg(not(windows))]
+pub fn drag_distance() -> (i32, i32) {
+    (4, 4)
 }
 
 /// Whether a press that has moved by (`dx`, `dy`) is a drag and not a click. `limit` is the drag distance in the same unit as the
@@ -707,6 +712,7 @@ fn ini_text(bytes: &[u8]) -> String {
 }
 
 /// A resource string reference (`@file,-id`) as text, by the shell's own loader. No COM, any thread.
+#[cfg(windows)]
 fn resolve_resource(reference: &str) -> Option<String> {
     use windows::Win32::UI::Shell::SHLoadIndirectString;
     use windows::core::PCWSTR;
@@ -714,6 +720,10 @@ fn resolve_resource(reference: &str) -> Option<String> {
     let mut buf = [0u16; 260];
     unsafe { SHLoadIndirectString(PCWSTR(from.as_ptr()), &mut buf, None).ok()? };
     Some(crate::wide::from_wide(&buf)).filter(|s| !s.is_empty())
+}
+#[cfg(not(windows))]
+fn resolve_resource(_reference: &str) -> Option<String> {
+    None
 }
 
 fn collect_shortcuts(dir: &Path, depth: u32, out: &mut Vec<Listed>) {
@@ -1471,6 +1481,7 @@ mod tests {
         Listed { path: PathBuf::from(path), shown: shown.map(str::to_string) }
     }
 
+    #[cfg(windows)]
     #[test]
     fn a_shortcut_is_found_by_the_apps_name_without_regard_to_case_and_the_users_own_wins() {
         let files = vec![
@@ -1490,6 +1501,7 @@ mod tests {
         assert_eq!(pick_shortcut(&[], "Paint"), None);
     }
 
+    #[cfg(windows)]
     #[test]
     fn a_shared_shortcut_name_is_settled_by_the_target_it_starts() {
         // Issue 2889 has two vendors each shipping a Configurator shortcut for a different program.
@@ -1527,6 +1539,7 @@ mod tests {
         assert_eq!(ini_text(b"[LocalizedFileNames]"), "[LocalizedFileNames]");
     }
 
+    #[cfg(windows)]
     #[test]
     fn a_resource_name_is_loaded_from_windows_own_files() {
         // a reference into Windows' own resources gives some text; a reference to nothing gives none
