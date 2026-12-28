@@ -67,14 +67,23 @@ pub fn recycle_bin_icon(_full: bool) -> Option<IconSource> {
     None
 }
 
+// A minimal desktop may have no user-dirs.dirs. Prefer the user's actual
+// download folder, then ~/Downloads if present. Never create a folder on click.
+fn downloads(configured: Option<PathBuf>, home: Option<PathBuf>, exists: impl Fn(&Path) -> bool) -> PathBuf {
+    if let Some(path) = configured.filter(|p| p.is_absolute() && exists(p)) {
+        return path;
+    }
+    let Some(home) = home else { return PathBuf::from("/") };
+    let folder = home.join("Downloads");
+    if exists(&folder) { folder } else { home }
+}
+
 impl Place {
     /// The icon source the dock asks for.
     pub fn icon_source(self) -> IconSource {
         match self {
             Place::RecycleBin => IconSource::Shell("user-trash".into()),
-            Place::Downloads => dirs::download_dir()
-                .map(IconSource::File)
-                .unwrap_or_else(|| IconSource::Shell("folder-download".into())),
+            Place::Downloads => IconSource::Shell("folder-download".into()),
             Place::TaskManager => IconSource::Shell("utilities-system-monitor".into()),
         }
     }
@@ -83,9 +92,7 @@ impl Place {
     pub fn open_argument(self) -> String {
         match self {
             Place::RecycleBin => "shell:RecycleBinFolder".into(),
-            Place::Downloads => dirs::download_dir()
-                .map(|p| p.to_string_lossy().into_owned())
-                .unwrap_or_else(|| "shell:Downloads".into()),
+            Place::Downloads => downloads(dirs::download_dir(), dirs::home_dir(), Path::is_dir).to_string_lossy().into_owned(),
             Place::TaskManager => "taskmgr".into(),
         }
     }
@@ -516,6 +523,16 @@ pub fn slots(items: &[DockItem]) -> Vec<super::hover::Slot> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn downloads_opens_an_existing_folder_with_or_without_an_xdg_entry() {
+        let home = || Some(PathBuf::from("/home/test"));
+        let both = |path: &Path| path == Path::new("/media/Downloads") || path == Path::new("/home/test/Downloads");
+        assert_eq!(downloads(Some("/media/Downloads".into()), home(), both), Path::new("/media/Downloads"));
+        assert_eq!(downloads(Some("/mnt/offline".into()), home(), both), Path::new("/home/test/Downloads"));
+        assert_eq!(downloads(None, home(), both), Path::new("/home/test/Downloads"));
+        assert_eq!(downloads(None, home(), |_| false), Path::new("/home/test"));
+    }
 
     #[test]
     fn click_actions_follow_the_foreground_window() {

@@ -18,7 +18,12 @@ pub fn place_args(place: Place) -> Vec<String> {
 }
 
 pub(crate) fn run_rustyfiles(args: Vec<String>) {
+    run_rustyfiles_with(move || args);
+}
+
+fn run_rustyfiles_with(arguments: impl FnOnce() -> Vec<String> + Send + 'static) {
     std::thread::spawn(move || {
+        let args = arguments();
         let exe = match std::env::current_exe() {
             Ok(e) => e,
             Err(e) => {
@@ -64,7 +69,7 @@ pub fn show_in_folder_args(path: &std::path::Path) -> Vec<String> {
 pub fn open_place(place: Place) {
     match place {
         Place::TaskManager => open_task_manager(),
-        _ => run_rustyfiles(place_args(place)),
+        _ => run_rustyfiles_with(move || place_args(place)),
     }
 }
 
