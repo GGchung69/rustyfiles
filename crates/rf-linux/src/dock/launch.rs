@@ -25,20 +25,23 @@ fn start_desktop_id(id: &str, args: &str) -> anyhow::Result<()> {
 }
 
 /// Starts the `.desktop` file at `path` directly (a link or a pin from outside the data folders).
-fn start_desktop_file(path: &Path, args: &str) -> anyhow::Result<()> {
+fn start_desktop_file(path: &Path, args: &str, files: &[PathBuf]) -> anyhow::Result<()> {
     let id = path.file_name().and_then(|n| n.to_str()).unwrap_or("app.desktop");
     let text = std::fs::read_to_string(path).with_context(|| format!("{}: cannot read the desktop entry", path.display()))?;
     let entry = crate::openwith::parse_entry(id, path, &text, &super::pins::desktop_lang())
         .ok_or_else(|| anyhow::anyhow!("{}: not a runnable desktop entry", path.display()))?;
-    let mut argv = crate::openwith::command_lines(&entry, &[]).into_iter().next().unwrap_or_default();
-    if !args.trim().is_empty() {
-        argv.extend(crate::thumbnails::split_args(args));
+    let dir = Some(Path::new(&entry.folder)).filter(|d| d.is_dir()).or_else(|| files.first()?.parent());
+    // Match Open with: %F opens the whole drop, %f needs one launch per file.
+    for mut argv in crate::openwith::command_lines(&entry, files) {
+        anyhow::ensure!(argv.first().is_some_and(|p| !p.trim().is_empty()), "{id}: empty Exec=");
+        if !args.trim().is_empty() {
+            argv.extend(crate::thumbnails::split_args(args));
+        }
+        let argv = if entry.terminal { crate::shell::in_terminal(argv)? } else { argv };
+        let (program, argv) = argv.split_first().ok_or_else(|| anyhow::anyhow!("{id}: empty Exec="))?;
+        crate::shell::spawn_detached(Path::new(program), argv, dir)?;
     }
-    let program = argv.first().ok_or_else(|| anyhow::anyhow!("{id}: empty Exec="))?;
-    if program.trim().is_empty() {
-        anyhow::bail!("{id}: empty Exec=");
-    }
-    crate::shell::spawn_detached(Path::new(program), argv.iter().skip(1), None)
+    Ok(())
 }
 
 /// Starts an app: a `.desktop` id (`Launch::Packaged` or an `Exe` whose path is the id), a `.desktop` file, or a program.
@@ -53,7 +56,7 @@ pub fn start(launch: &Launch) -> anyhow::Result<()> {
             }
             if path.is_file() {
                 if is_desktop_file(path) {
-                    return start_desktop_file(path, args);
+                    return start_desktop_file(path, args, &[]);
                 }
                 return crate::shell::run_program(path, args, path.parent());
             }
@@ -70,7 +73,7 @@ pub fn start(launch: &Launch) -> anyhow::Result<()> {
             if !is_desktop_file(path) {
                 anyhow::bail!("{}: not a desktop entry", path.display());
             }
-            start_desktop_file(path, "")
+            start_desktop_file(path, "", &[])
         }
     }
 }
@@ -80,11 +83,35 @@ pub fn start_and_activate(launch: &Launch, _front: isize) -> anyhow::Result<()> 
     start(launch)
 }
 
-/// Opens `files` with an app. Files cannot be handed to apps on Linux in stage 1.
-pub fn open_files(_launch: &Launch, files: &[PathBuf]) -> anyhow::Result<()> {
+/// Open a drop with the pinned program. Keep each file in its own argument,
+/// including names containing spaces, quotes or shell metacharacters (#4875).
+pub fn open_files(launch: &Launch, files: &[PathBuf]) -> anyhow::Result<()> {
     anyhow::ensure!(!files.is_empty(), "no files");
-    log::debug!("launch: opening files with an app is not supported on Linux yet");
-    Ok(())
+    let by_id = |id: &str, args: &str| {
+        let path = crate::apps::entry_path(id).ok_or_else(|| anyhow::anyhow!("{id}: no application entry"))?;
+        start_desktop_file(&path, args, files)
+    };
+    match launch {
+        Launch::Packaged(id) => by_id(id, ""),
+        Launch::Link(path) => {
+            anyhow::ensure!(is_desktop_file(path), "{}: not a desktop entry", path.display());
+            start_desktop_file(path, "", files)
+        }
+        Launch::Exe { path, args } if is_desktop_file(path) => {
+            if path.components().count() == 1 || !path.is_file() {
+                let id = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+                by_id(id, args)
+            } else {
+                start_desktop_file(path, args, files)
+            }
+        }
+        Launch::Exe { path, args } => {
+            anyhow::ensure!(path.is_file(), "{}: no such program", path.display());
+            let mut argv: Vec<_> = crate::thumbnails::split_args(args).into_iter().map(std::ffi::OsString::from).collect();
+            argv.extend(files.iter().map(|p| p.as_os_str().to_owned()));
+            crate::shell::spawn_detached(path, argv, path.parent())
+        }
+    }
 }
 
 /// The program behind a running window. None on Linux until window tracking arrives.
@@ -228,6 +255,40 @@ mod linux_launch_tests {
         }
         assert_eq!(std::fs::read_to_string(&mark).unwrap(), "hi\n");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_drop_keeps_filenames_separate_and_uses_the_desktop_working_directory() {
+        let root = std::env::temp_dir().join(format!("rf-dock-drop-{}", std::process::id()));
+        let dir = root.join("working folder");
+        std::fs::create_dir_all(&dir).unwrap();
+        let exec = root.join("receiver");
+        let entry = root.join("app.desktop");
+        std::fs::write(&exec, "#!/bin/sh\nprintf '%s\\n' \"$PWD\" \"$@\" > \"$1\"\n").unwrap();
+        let files = [root.join("a file.txt"), root.join("$(echo b) & 'c'.txt")];
+        for (name, desktop) in [("from-entry", true), ("from-exe", false)] {
+            let out = root.join(name);
+            let (launch, cwd) = if desktop {
+                std::fs::write(&entry, format!(
+                    "[Desktop Entry]\nType=Application\nName=Receiver\nPath={}\nExec=/bin/sh \"{}\" \"{}\" %F\n",
+                    dir.display(), exec.display(), out.display()
+                )).unwrap();
+                (Launch::Link(entry.clone()), dir.clone())
+            } else {
+                let args = format!("\"{}\" \"{}\"", exec.display(), out.display());
+                (Launch::Exe { path: "/bin/sh".into(), args }, PathBuf::from("/bin"))
+            };
+            assert!(open_files(&launch, &[]).is_err());
+            open_files(&launch, &files).unwrap();
+            let expected = format!("{}\n{}\n{}\n{}\n", cwd.canonicalize().unwrap().display(), out.display(), files[0].display(), files[1].display());
+            for _ in 0..100 {
+                if std::fs::read_to_string(&out).is_ok_and(|text| text == expected) { break }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            assert_eq!(std::fs::read_to_string(&out).unwrap(), expected);
+        }
+        assert!(open_files(&Launch::Packaged("no-such.desktop".into()), &files).is_err());
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
