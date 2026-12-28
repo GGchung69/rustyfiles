@@ -858,34 +858,14 @@ pub mod media {
         }
     }
 
-    /// What the user's transport buttons ask of the media watcher. Dropping it stops the watcher on Windows; here it does nothing.
-    pub struct Media {
-        _private: (),
-    }
-
-    impl Media {
-        pub fn transport(&self, _t: Transport) {}
-        pub fn seek(&self, _ms: u64) {}
-        pub fn next_source(&self) {}
-    }
-
-    pub fn subscribe(_callback: impl Fn(&MediaSnapshot) + Send + Sync + 'static) -> Media {
-        Media { _private: () }
-    }
-
-    pub fn read_once() -> MediaSnapshot {
-        MediaSnapshot::default()
-    }
+    mod mpris;
+    pub use mpris::{Media, open_player, read_once, subscribe};
 
     pub fn is_program_of(aumid: &str, exe: &std::path::Path) -> bool {
         let want = aumid.to_lowercase();
         let full = exe.to_string_lossy().to_lowercase();
         let file = full.rsplit(['\\', '/']).next().unwrap_or(&full);
         !want.is_empty() && (want == full || want == file || Some(want.as_str()) == file.strip_suffix(".exe"))
-    }
-
-    pub fn open_player(aumid: &str) {
-        log::debug!("media: opening the player {aumid} is not supported on Linux yet");
     }
 
     pub fn next_source(count: usize, shown: Option<usize>) -> Option<usize> {
@@ -908,7 +888,7 @@ pub mod media {
         pub actions: Vec<Transport>,
     }
 
-    /// The preview controls of a window's media session. Linux has no media session binding yet.
+    /// The preview controls of a window's media session. MPRIS identifies the program, not which of its windows is playing.
     pub fn preview_media(_win: crate::dock::winops::WinRef, _key: &str, _action: Option<(&PreviewMedia, Transport)>) -> Option<PreviewMedia> {
         None
     }

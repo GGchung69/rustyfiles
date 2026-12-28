@@ -139,6 +139,11 @@ impl Writer {
         self.buf.extend_from_slice(&v.to_le_bytes());
     }
 
+    pub(crate) fn i64(&mut self, v: i64) {
+        self.pad(8);
+        self.buf.extend_from_slice(&v.to_le_bytes());
+    }
+
     pub(crate) fn f64(&mut self, v: f64) {
         self.pad(8);
         self.buf.extend_from_slice(&v.to_le_bytes());
@@ -279,6 +284,13 @@ impl<'a> Reader<'a> {
         Some(if self.le { u32::from_le_bytes(bytes) } else { u32::from_be_bytes(bytes) })
     }
 
+    pub(crate) fn i64(&mut self) -> Option<i64> {
+        self.pad(8)?;
+        let bytes: [u8; 8] = self.buf.get(self.pos..self.pos + 8)?.try_into().ok()?;
+        self.pos += 8;
+        Some(if self.le { i64::from_le_bytes(bytes) } else { i64::from_be_bytes(bytes) })
+    }
+
     pub(crate) fn string(&mut self) -> Option<&'a str> {
         let len = self.u32()? as usize;
         let end = self.pos.checked_add(len)?;
@@ -300,6 +312,49 @@ impl<'a> Reader<'a> {
         }
         self.pos = end + 1;
         Some(s)
+    }
+
+    /// Visit an a{sv} without allocating a second copy of the property map.
+    /// The callback reads exactly one value of the supplied type.
+    pub(crate) fn properties(&mut self, mut read: impl FnMut(&str, &str, &mut Self) -> Option<()>) -> Option<()> {
+        let len = self.u32()? as usize;
+        self.pad(8)?;
+        let end = self.pos.checked_add(len)?;
+        if end > self.buf.len() { return None; }
+        while self.pos < end {
+            self.pad(8)?;
+            let key = self.string()?;
+            let ty = self.signature()?;
+            read(key, ty, self)?;
+        }
+        (self.pos == end).then_some(())
+    }
+
+    /// A player can include extra metadata. Skip whole arrays by their byte
+    /// length, including the padding before the first item but not in the length.
+    pub(crate) fn skip_property(&mut self, ty: &str) -> Option<()> {
+        let (align, bytes) = match ty {
+            "y" => (1, 1),
+            "n" | "q" => (2, 2),
+            "i" | "u" | "b" | "h" => (4, 4),
+            "x" | "t" | "d" => (8, 8),
+            "s" | "o" => return self.string().map(|_| ()),
+            "g" => return self.signature().map(|_| ()),
+            _ => {
+                let element = ty.strip_prefix('a')?.as_bytes().first()?;
+                let align = match element {
+                    b'y' | b'g' | b'v' => 1,
+                    b'n' | b'q' => 2,
+                    b'i' | b'u' | b'b' | b'h' | b'a' | b's' | b'o' => 4,
+                    b'x' | b't' | b'd' | b'(' | b'{' => 8,
+                    _ => return None,
+                };
+                (align, self.u32()? as usize)
+            }
+        };
+        self.pad(align)?;
+        self.pos = self.pos.checked_add(bytes)?;
+        (self.pos <= self.buf.len()).then_some(())
     }
 
     pub(crate) fn string_array(&mut self) -> Option<Vec<String>> {
@@ -534,6 +589,17 @@ impl SessionBus {
         let msg = encode_message(MSG_ERROR, FLAG_NO_REPLY_EXPECTED, serial, &fields, &bw.into_bytes());
         self.stream.write_all(&msg)?;
         self.stream.flush()
+    }
+
+    pub(crate) fn name_owner(&mut self, name: &str) -> Option<String> {
+        // Use the current owner so a read never starts a service and a late click cannot reach its replacement.
+        let mut args = Writer::new();
+        args.string(name);
+        let id = self.send_call("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus",
+            "GetNameOwner", Some("s"), &args.into_bytes()).ok()?;
+        let reply = self.wait_reply(id).ok()?;
+        let name = Reader::new(&reply.body, reply.le).string()?;
+        name.starts_with(':').then(|| name.to_owned())
     }
 
     pub(crate) fn request_name(&mut self, name: &str, flags: u32) -> io::Result<u32> {

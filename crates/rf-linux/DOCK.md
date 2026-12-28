@@ -21,6 +21,8 @@ the switch in Settings to stop future starts.
   follows GNOME's laptop backlight or the displays reported by PowerDevil on
   Plasma 6. Turn off external monitor brightness in Dock settings to use only
   the built-in screen on Plasma.
+- The control centre shows playing or paused MPRIS players. Click the player
+  name to switch sources. The player decides which controls are available.
 - Choose which monitors show the dock, its edge and whether maximized
   windows should leave room for it. When your desktop already has a panel
   at the bottom, try the right edge.

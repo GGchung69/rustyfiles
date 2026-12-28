@@ -50,17 +50,6 @@ const PLASMA: &str = "org.kde.ScreenBrightness";
 const DISPLAY: &str = "org.kde.ScreenBrightness.Display";
 const DISPLAYS: &str = "/org/kde/ScreenBrightness";
 
-fn owner(bus: &mut SessionBus, name: &str) -> Option<String> {
-    // Only ask a running daemon. Looking at the slider must not start a power manager.
-    let mut args = Writer::new();
-    args.string(name);
-    let id = bus.send_call("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus",
-        "GetNameOwner", Some("s"), &args.into_bytes()).ok()?;
-    let reply = bus.wait_reply(id).ok()?;
-    let name = Reader::new(&reply.body, reply.le).string()?;
-    name.starts_with(':').then(|| name.to_owned())
-}
-
 fn get(bus: &mut SessionBus, dest: &str, path: &str, interface: &str, key: &str) -> Option<Message> {
     let mut args = Writer::new();
     args.string(interface);
@@ -123,12 +112,12 @@ pub fn supports_external() -> bool {
 
 fn read(bus: &mut SessionBus, external: bool) -> Option<Vec<Screen>> {
     if !supports_external() {
-        let dest = owner(bus, GNOME)?;
+        let dest = bus.name_owner(GNOME)?;
         let r = get(bus, &dest, POWER, SCREEN, "Brightness")?;
         // GNOME returns a signed -1 on a machine without a backlight.
         return Some(vec![Screen::new(&dest, None, number(&r.body, r.le, "i")?, 100)?]);
     }
-    let dest = owner(bus, PLASMA)?;
+    let dest = bus.name_owner(PLASMA)?;
     let r = get(bus, &dest, DISPLAYS, PLASMA, "DisplaysDBusNames")?;
     let mut names = Reader::new(&r.body, r.le);
     if names.signature()? != "as" { return None; }
