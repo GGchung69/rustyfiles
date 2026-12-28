@@ -30,6 +30,7 @@ pub mod badges;
 pub mod band_backdrop;
 #[path = "../../../rf-win/src/dock/calendar.rs"]
 pub mod calendar;
+mod calendar_locale;
 pub mod corners;
 pub mod covered;
 pub mod gaps;

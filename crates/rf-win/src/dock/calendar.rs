@@ -319,11 +319,34 @@ pub struct LocalizedLabels {
     month_title: String,
     long_date: String,
     weekdays: [String; 7],
+    #[cfg(target_os = "linux")]
+    linux: Option<super::calendar_locale::Names>,
 }
 
 impl LocalizedLabels {
+    /// The Linux locale may require reading a language file. Load it off the UI thread (#2350).
+    #[cfg(target_os = "linux")]
+    pub fn for_linux(lang: CalendarLocale) -> Self {
+        let Some(names) = super::calendar_locale::Names::load(lang) else { return Self::default() };
+        Self { lang: Some(lang), weekdays: names.weekdays(), linux: Some(names), ..Self::default() }
+    }
+
     pub fn update(&mut self, lang: CalendarLocale, year: i32, month: u8, today: Date) {
+        #[cfg(target_os = "linux")]
+        if let Some(names) = &self.linux && self.lang == Some(lang) {
+            if self.month_key != Some((year, month)) {
+                self.month_title = names.title(year, month);
+                self.month_key = Some((year, month));
+            }
+            if self.date_key != Some(today) {
+                self.long_date = names.date(today);
+                self.date_key = Some(today);
+            }
+            return;
+        }
         if self.lang != Some(lang) {
+            #[cfg(target_os = "linux")]
+            { self.linux = None; }
             self.weekdays = std::array::from_fn(|weekday| {
                 windows_weekday_short(lang, weekday as u8)
                     .unwrap_or_else(|| day_short(weekday as u8, fallback_lang(lang)).to_owned())
@@ -359,6 +382,8 @@ impl LocalizedLabels {
 fn fallback_lang(lang: CalendarLocale) -> Lang {
     match lang {
         CalendarLocale::Turkish => Lang::Tr,
+        #[cfg(target_os = "linux")]
+        CalendarLocale::Named("es-ES" | "es-419") => Lang::Es,
         CalendarLocale::English | CalendarLocale::System | CalendarLocale::Named(_) => Lang::En,
     }
 }

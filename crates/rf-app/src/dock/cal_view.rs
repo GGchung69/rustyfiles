@@ -220,6 +220,8 @@ pub struct CalView {
     model: CalModel,
     first_dow: u8,
     labels: calendar::LocalizedLabels,
+    #[cfg(target_os = "linux")]
+    requested: Option<CalendarLocale>,
     /// The user's time pattern with seconds, and the AM / PM words, read when the panel opens.
     pattern: String,
     am: String,
@@ -248,6 +250,8 @@ impl CalView {
             model: CalModel::new(calendar::today()),
             first_dow: 0,
             labels: calendar::LocalizedLabels::default(),
+            #[cfg(target_os = "linux")]
+            requested: None,
             pattern: "HH:mm:ss".into(),
             am: "AM".into(),
             pm: "PM".into(),
@@ -269,7 +273,8 @@ impl CalView {
         self.anim = Some((Instant::now(), true));
         self.model = CalModel::new(calendar::today());
         self.first_dow = calendar::first_day_of_week();
-        self.labels = calendar::LocalizedLabels::default();
+        #[cfg(not(target_os = "linux"))]
+        { self.labels = calendar::LocalizedLabels::default(); }
         self.pattern = calendar::long_time_pattern();
         let f = clock::system_formats();
         self.am = f.am;
@@ -629,7 +634,25 @@ impl Render for CalView {
         }
         let pal = super::panel::palette(cx);
         let look = Look::of(pal);
-        let lang = calendar_lang(cx.global::<crate::settings::Settings>().language);
+        let language = cx.global::<crate::settings::Settings>().language;
+        #[cfg(target_os = "linux")]
+        let language = language.resolve();
+        let lang = calendar_lang(language);
+        #[cfg(target_os = "linux")]
+        if self.requested != Some(lang) {
+            self.requested = Some(lang);
+            if matches!(lang, CalendarLocale::Named(_)) {
+                cx.spawn(async move |this, cx| {
+                    let labels = cx.background_spawn(async move { calendar::LocalizedLabels::for_linux(lang) }).await;
+                    let _ = this.update(cx, |me, cx| {
+                        if me.requested == Some(lang) {
+                            me.labels = labels;
+                            cx.notify();
+                        }
+                    });
+                }).detach();
+            }
+        }
         self.labels.update(lang, self.model.chosen.year, self.model.chosen.month, self.model.today);
         let labels = &self.labels;
         // The island's glass is growing into this panel (`grow_host.rs`): the motion decides what is seen, the 120 ms easing stays out of it.
