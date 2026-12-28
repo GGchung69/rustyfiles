@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Duration;
 
-const MSG_METHOD_CALL: u8 = 1;
+pub(crate) const MSG_METHOD_CALL: u8 = 1;
 const MSG_METHOD_RETURN: u8 = 2;
 const MSG_ERROR: u8 = 3;
 const MSG_SIGNAL: u8 = 4;
@@ -28,7 +28,7 @@ const HDR_DESTINATION: u8 = 6;
 const HDR_SENDER: u8 = 7;
 const HDR_SIGNATURE: u8 = 8;
 
-const FLAG_NO_REPLY_EXPECTED: u8 = 0x01;
+pub(crate) const FLAG_NO_REPLY_EXPECTED: u8 = 0x01;
 
 const MAX_HEADER_BYTES: usize = 1 << 20;
 const MAX_BODY_BYTES: usize = 16 << 20;
@@ -431,6 +431,7 @@ pub(crate) fn read_message(r: &mut impl Read) -> io::Result<Message> {
 // ---------------------------------------------------------------------------------------------------------------------
 
 pub(crate) struct SessionBus {
+    pub(crate) unique_name: String,
     pub(crate) stream: UnixStream,
     next_serial: u32,
     pub(crate) pending: VecDeque<Message>,
@@ -459,9 +460,11 @@ impl SessionBus {
         stream.write_all(b"BEGIN\r\n")?;
         stream.flush()?;
 
-        let mut bus = Self { stream, next_serial: 1, pending: VecDeque::new() };
+        let mut bus = Self { stream, next_serial: 1, pending: VecDeque::new(), unique_name: String::new() };
         let hello_serial = bus.send_call("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "Hello", None, &[])?;
-        bus.wait_reply(hello_serial)?;
+        let hello = bus.wait_reply(hello_serial)?;
+        bus.unique_name = Reader::new(&hello.body, hello.le).string()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing D-Bus name"))?.to_owned();
         Ok(bus)
     }
 

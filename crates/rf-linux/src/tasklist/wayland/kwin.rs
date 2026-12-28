@@ -1,0 +1,206 @@
+//! A session-only KWin 6 script for Plasma's task list (#4875). KWin does not expose
+//! wlr-foreign-toplevel. Its scripting API supplies window notifications and lets the
+//! user activate, minimize and close normal windows. No persistent plugin or global key.
+use super::{WaylandCommand, WaylandWindow};
+use crate::dbus::{FLAG_NO_REPLY_EXPECTED, MSG_METHOD_CALL, Message, Reader, SessionBus, Writer, read_message};
+use anyhow::{Context, Result, ensure};
+use crossbeam_channel::Receiver;
+use std::collections::HashMap;
+use std::io::Write;
+use std::os::unix::fs::OpenOptionsExt;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+const KWIN: &str = "org.kde.KWin";
+const SCRIPTING: &str = "org.kde.kwin.Scripting";
+const PATH: &str = "/com/rustyfiles/Dock";
+const IFACE: &str = "com.rustyfiles.Dock";
+
+type Windows = Arc<Mutex<HashMap<u32, WaylandWindow>>>;
+
+#[derive(serde::Deserialize)]
+struct Row {
+    id: u32,
+    title: String,
+    app: String,
+    active: bool,
+    minimized: bool,
+}
+
+fn windows(json: &str) -> Result<HashMap<u32, WaylandWindow>> {
+    let rows: Vec<Row> = serde_json::from_str(json)?;
+    let mut out = HashMap::with_capacity(rows.len());
+    for row in rows {
+        ensure!(row.id != 0 && !out.contains_key(&row.id), "invalid KWin window id");
+        out.insert(row.id, WaylandWindow {
+            id: row.id as isize,
+            title: row.title,
+            app_id: (!row.app.is_empty()).then_some(row.app),
+            minimized: row.minimized,
+            activated: row.active,
+        });
+    }
+    Ok(out)
+}
+
+fn action(command: Option<WaylandCommand>) -> (&'static str, u32) {
+    match command {
+        Some(WaylandCommand::Activate(id) | WaylandCommand::Minimize(id, false)) => ("activate", id),
+        Some(WaylandCommand::Minimize(id, true)) => ("minimize", id),
+        Some(WaylandCommand::Close(id)) => ("close", id),
+        None => ("", 0),
+    }
+}
+
+/// The script names this connection's unique D-Bus name. It cannot send window data
+/// to another process that happens to start after the Dock exits.
+fn script(service: &str, plugin: &str) -> Result<String> {
+    ensure!(service.starts_with(':') && service.len() > 1, "expected a unique D-Bus name");
+    Ok(format!("const service = {};\nconst plugin = {};\nconst objectPath = '{PATH}';\nconst iface = '{IFACE}';\n{}",
+        serde_json::to_string(service)?, serde_json::to_string(plugin)?, include_str!("kwin.js")))
+}
+
+fn load(bus: &mut SessionBus, name: &str) -> Result<String> {
+    let runtime = std::env::var_os("XDG_RUNTIME_DIR").context("no session directory")?;
+    let path = std::path::PathBuf::from(runtime).join(format!("{name}.js"));
+    ensure!(path.is_absolute(), "expected an absolute runtime path");
+    let mut file = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path)?;
+    let result = (|| {
+        file.write_all(script(&bus.unique_name, name)?.as_bytes())?;
+        drop(file);
+        let mut args = Writer::new();
+        args.string(path.to_str().context("invalid session directory")?);
+        args.string(name);
+        let serial = bus.send_call(KWIN, "/Scripting", SCRIPTING, "loadScript", Some("ss"), &args.into_bytes())?;
+        let reply = bus.wait_reply(serial)?;
+        let owner = reply.sender.context("missing KWin sender")?;
+        let id = Reader::new(&reply.body, reply.le).u32().context("missing KWin script id")?;
+        ensure!(id <= i32::MAX as u32, "KWin declined the dock script");
+        let path = format!("/Scripting/Script{id}");
+        if let Err(e) = bus.send_call(&owner, &path, "org.kde.kwin.Script", "run", None, &[])
+            .and_then(|serial| bus.wait_reply(serial))
+        {
+            unload(bus, &owner, name);
+            return Err(e.into());
+        }
+        Ok(owner)
+    })();
+    // run() has read the file. Only the script in this session lives until the dock exits.
+    let _ = std::fs::remove_file(path);
+    result
+}
+
+fn reply(bus: &mut SessionBus, owner: &str, serial: u32, command: Option<WaylandCommand>) -> Result<()> {
+    let (word, id) = action(command);
+    let mut args = Writer::new();
+    args.string(word);
+    args.u32(id);
+    bus.send_reply(serial, Some(owner), Some("su"), &args.into_bytes())?;
+    Ok(())
+}
+
+fn serve(bus: &mut SessionBus, owner: &str, shared: &Windows, commands: &Receiver<WaylandCommand>) -> Result<()> {
+    // Read independently so incoming window changes and clicks both wake this worker.
+    // With the desktop idle the only traffic is a keepalive every few seconds.
+    let mut stream = bus.stream.try_clone()?;
+    stream.set_read_timeout(None)?;
+    let (tx, messages) = crossbeam_channel::bounded::<Message>(16);
+    for message in bus.pending.drain(..) {
+        tx.try_send(message).map_err(|_| anyhow::anyhow!("too many pending D-Bus requests"))?;
+    }
+    std::thread::Builder::new().name("rf-kwin-events".into()).spawn(move || {
+        while let Ok(message) = read_message(&mut stream) {
+            if tx.send(message).is_err() { break }
+        }
+    })?;
+    let tick = crossbeam_channel::tick(Duration::from_secs(4));
+    let never = crossbeam_channel::never();
+    let mut next = None;
+    let mut seen = Instant::now();
+    loop {
+        let ready = if next.is_some() { commands } else { &never };
+        crossbeam_channel::select! {
+            recv(messages) -> message => {
+                let m = message?;
+                if m.msg_type != MSG_METHOD_CALL || m.sender.as_deref() != Some(owner)
+                    || m.path.as_deref() != Some(PATH) || m.interface.as_deref() != Some(IFACE)
+                {
+                    continue;
+                }
+                match m.member.as_deref() {
+                    Some("Windows") => {
+                        let json = Reader::new(&m.body, m.le).string().context("missing KWin window list")?;
+                        let updated = windows(json)?;
+                        *shared.lock().unwrap_or_else(|p| p.into_inner()) = updated;
+                        if m.flags & FLAG_NO_REPLY_EXPECTED == 0 {
+                            bus.send_reply(m.serial, Some(owner), None, &[])?;
+                        }
+                    }
+                    Some("Next") if next.is_none() => {
+                        next = Some(m.serial);
+                        seen = Instant::now();
+                    }
+                    _ => {}
+                }
+            }
+            recv(ready) -> command => {
+                if let Some(serial) = next.take() {
+                    reply(bus, owner, serial, Some(command?))?;
+                }
+            }
+            recv(tick) -> _ => {
+                ensure!(seen.elapsed() < Duration::from_secs(15), "KWin script stopped");
+                if let Some(serial) = next.take() {
+                    reply(bus, owner, serial, None)?;
+                }
+            }
+        }
+    }
+}
+
+pub(super) fn run(shared: Windows, commands: Receiver<WaylandCommand>) -> Result<()> {
+    let mut bus = SessionBus::connect()?;
+    let name = format!("rustyfiles-dock-{}", std::process::id());
+    let owner = load(&mut bus, &name)?;
+    let result = serve(&mut bus, &owner, &shared, &commands);
+    shared.lock().unwrap_or_else(|p| p.into_inner()).clear();
+    unload(&mut bus, &owner, &name);
+    let _ = bus.stream.shutdown(std::net::Shutdown::Both);
+    result
+}
+
+fn unload(bus: &mut SessionBus, owner: &str, name: &str) {
+    let mut args = Writer::new();
+    args.string(name);
+    let _ = bus.send_call(owner, "/Scripting", SCRIPTING, "unloadScript", Some("s"), &args.into_bytes());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn kwin_snapshots_preserve_titles_and_window_identity() {
+        let tasks = windows(r#"[{"id":16,"title":"A \"file\" | /tmp/å","app":"org.kde.kate","active":true,"minimized":false},
+            {"id":2,"title":"second","app":"","active":false,"minimized":true}]"#).unwrap();
+        assert_eq!(tasks[&16].title, "A \"file\" | /tmp/å");
+        assert_eq!(tasks[&16].app_id.as_deref(), Some("org.kde.kate"));
+        assert!(tasks[&16].activated && tasks[&2].minimized);
+        assert_eq!(tasks[&2].app_id, None);
+        assert!(windows("[]").unwrap().is_empty());
+        assert!(windows("garbage").is_err());
+        let row = |id| format!(r#"{{"id":{id},"title":"x","app":"x","active":false,"minimized":false}}"#);
+        assert!(windows(&format!("[{}]", row(0))).is_err());
+        assert!(windows(&format!("[{},{}]", row(7), row(7))).is_err());
+    }
+
+    #[test]
+    fn only_the_dock_connection_receives_updates_and_actions_use_numeric_ids() {
+        assert!(script("org.example.Name", "dock").is_err());
+        assert!(script(":1.4", "dock").unwrap().contains("const service = \":1.4\";"));
+        assert_eq!(action(None), ("", 0));
+        assert_eq!(action(Some(WaylandCommand::Activate(5))), ("activate", 5));
+        assert_eq!(action(Some(WaylandCommand::Minimize(5, true))), ("minimize", 5));
+        assert_eq!(action(Some(WaylandCommand::Close(12))), ("close", 12));
+    }
+}
