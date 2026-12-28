@@ -1774,28 +1774,5 @@ pub mod wifi {
     pub fn connect_with_password(_ssid: &str, _password: &str, _auto: bool) {}
 }
 
-
-pub mod netspeed {
-    /// One reading of the network counters.
-    #[derive(Clone, Debug)]
-    pub struct Counters {
-        _private: (),
-    }
-
-    /// Bytes a second.
-    #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
-    pub struct Rate {
-        pub down: u64,
-        pub up: u64,
-    }
-
-    /// Reads the counters now. Linux has no network-speed reader in stage 1.
-    pub fn read() -> Option<Counters> {
-        None
-    }
-
-    /// The speed between two readings. Linux has no readings yet.
-    pub fn rate(_before: &Counters, _now: &Counters) -> Option<Rate> {
-        None
-    }
-}
+#[path = "../../rf-win/src/sysstatus/netspeed.rs"]
+pub mod netspeed;

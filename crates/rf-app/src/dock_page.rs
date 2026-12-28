@@ -178,7 +178,7 @@ pub(crate) fn entries() -> Vec<Entry> {
             | "dock_hover_previews" | "dock_preview_size" | "dock_preview_close_ms"
             | "dock_hide_recycle_bin" | "dock_hide_downloads" | "dock_running_divider"
             | "dock_clock_seconds" | "dock_clock_hide_date" | "dock_calendar_weeks"
-            | "dock_battery_level" | "dock_battery_block"
+            | "dock_battery_level" | "dock_battery_block" | "dock_network_speed"
         ));
         if let Some(switch) = all.iter_mut().find(|e| e.field == "dock_enabled") {
             switch.desc = Some(t!("Dock, oturum açtığınızda kendiliğinden başlar."));
@@ -3338,6 +3338,7 @@ mod tests {
         let sections: Vec<_> = grouped(&rows).into_iter().map(|(section, _)| section).collect();
         assert_eq!(sections, [Section::Dock, Section::Look, Section::Start, Section::Apps, Section::Tray]);
         assert!(rows.iter().all(|e| crate::settings_nav::on_this_system(e.section.sub())));
+        assert!(rows.iter().any(|e| e.field == "dock_network_speed"));
         assert!(rows.iter().all(|e| !matches!(e.field, "dock_windows_font" | "dock_tray_all_icons" | "dock_win_search")));
         let mut s = Settings::default();
         let [switch] = rows.iter().filter(|e| e.field == "dock_enabled").collect::<Vec<_>>()[..] else { panic!("one switch") };
