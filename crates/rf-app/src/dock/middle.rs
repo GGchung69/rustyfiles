@@ -894,7 +894,7 @@ impl MiddleIsland {
         }
     }
 
-    fn pointer_left(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn pointer_left(&mut self, cx: &mut Context<Self>) {
         self.finish_pointer_left(true, cx);
     }
 

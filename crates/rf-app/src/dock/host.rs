@@ -2319,6 +2319,28 @@ fn on_system_event(ev: SystemEvent, cx: &mut App) {
         SystemEvent::FullscreenHint => {
             look_for_fullscreen(cx);
         }
+        #[cfg(target_os = "linux")]
+        SystemEvent::PointerLeft => {
+            // GPUI's X11 backend keeps the last in-window point until another
+            // X event. Clear its hit test as well as the dock's hover state.
+            let windows: Vec<_> = cx.try_global::<Host>().into_iter().flat_map(|h| &h.docks)
+                .flat_map(|d| d.placed.iter().map(|p| p.handle)).collect();
+            for handle in windows {
+                let _ = handle.update(cx, |_, w, cx| {
+                    if w.is_window_hovered() {
+                        let event = MouseMoveEvent { position: point(px(-1.), px(-1.)), modifiers: w.modifiers(), pressed_button: None };
+                        w.dispatch_event(PlatformInput::MouseMove(event), cx);
+                    }
+                });
+            }
+            super::tray_tip::hover(None, cx);
+            for (_, middle) in middle_islands(cx) {
+                middle.update(cx, |v, cx| v.pointer_left(cx));
+            }
+            if super::hover_preview::is_shown(cx) {
+                super::hover_preview::dismiss(cx);
+            }
+        }
         SystemEvent::WindowChangedMonitor => super::task_feed::window_changed_monitor(),
         SystemEvent::ShellChanged(mode) => crate::shell::live::on_shell_changed(mode, cx),
         SystemEvent::TimeChanged => {

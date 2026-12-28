@@ -344,7 +344,7 @@ fn tick(cx: &mut App) {
 }
 
 /// Closes the preview now, whatever the pointer is doing.
-fn dismiss(cx: &mut App) {
+pub(super) fn dismiss(cx: &mut App) {
     if !cx.has_global::<PreviewHost>() {
         return;
     }

@@ -183,6 +183,12 @@ fn serve(bus: &mut SessionBus, owner: &str, shared: &Windows, commands: &Receive
                         if gnome { DATE_MENU.store(true, Ordering::Relaxed) }
                         seen = Some(Instant::now());
                     }
+                    Some("PointerLeft") if gnome => {
+                        crate::dock::system::notify(crate::dock::SystemEvent::PointerLeft);
+                        if m.flags & FLAG_NO_REPLY_EXPECTED == 0 {
+                            bus.send_reply(m.serial, Some(owner), None, &[])?;
+                        }
+                    }
                     Some("Detached") if gnome => {
                         DATE_MENU.store(false, Ordering::Relaxed);
                         shared.lock().unwrap_or_else(|p| p.into_inner()).clear();

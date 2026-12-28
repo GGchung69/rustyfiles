@@ -42,12 +42,18 @@ export default class Dock extends Extension {
         this._owner = owner;
         this._cancel = new Gio.Cancellable();
         this._windows = new Map();
+        this._islands = new Map();
         this._signals = [
-            global.display.connect('window-created', (_display, win) => this._add(win)),
+            global.display.connect('window-created', (_display, win) => {
+                this._add(win);
+                if (win.get_client_type() === Meta.WindowClientType.X11)
+                    this._watchIslands();
+            }),
             global.display.connect('notify::focus-window', () => this._changed()),
         ];
         for (const actor of global.get_window_actors())
             this._add(actor.meta_window);
+        this._watchIslands();
         this._changed();
         this._next();
     }
@@ -64,9 +70,60 @@ export default class Dock extends Extension {
         for (const id of this._signals)
             global.display.disconnect(id);
         this._signals = [];
+        if (this._scan)
+            GLib.Source.remove(this._scan);
+        this._scan = 0;
+        if (this._leave)
+            GLib.Source.remove(this._leave);
+        this._leave = 0;
+        for (const [surface, ids] of this._islands) {
+            for (const id of ids)
+                surface.disconnect(id);
+        }
+        this._islands = null;
         for (const id of this._windows.keys())
             this._remove(id);
         this._windows = null;
+    }
+
+    // On a direct move to a Wayland client XWayland can retain its last
+    // pointer position indefinitely. Follow only the dock's own surfaces.
+    // GPUI sets their dock type just after mapping the X11 windows.
+    _watchIslands() {
+        if (this._scan)
+            return;
+        this._scan = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 100, () => {
+            this._scan = 0;
+            const actors = global.get_window_actors();
+            const panels = actors.filter(({meta_window: w}) =>
+                w?.get_window_type() === Meta.WindowType.DOCK && w.get_wm_class() === 'RustyFiles');
+            const pids = new Set(panels.map(a => a.meta_window.get_pid()).filter(pid => pid > 0));
+            for (const actor of actors) {
+                const win = actor.meta_window;
+                // The dock's passive previews are separate X11 notification windows.
+                if (!panels.includes(actor) && !(win?.get_window_type() === Meta.WindowType.NOTIFICATION &&
+                    pids.has(win.get_pid())))
+                    continue;
+                for (const surface of actor.get_children()) {
+                    if (this._islands.has(surface))
+                        continue;
+                    const leave = surface.connect('notify::has-pointer', () => {
+                        if (surface.has_pointer || this._leave)
+                            return;
+                        // Give the pointer time to cross the gap to a preview.
+                        this._leave = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 120, () => {
+                            this._leave = 0;
+                            if (![...this._islands.keys()].some(s => s.has_pointer))
+                                this._send('PointerLeft', null);
+                            return GLib.SOURCE_REMOVE;
+                        });
+                    });
+                    const gone = surface.connect('destroy', () => this._islands.delete(surface));
+                    this._islands.set(surface, [leave, gone]);
+                }
+            }
+            return GLib.SOURCE_REMOVE;
+        });
     }
 
     _add(win) {

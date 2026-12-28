@@ -8,6 +8,7 @@ GNOME Shell 48.
 The extension sends application IDs, window titles and window state to
 `com.rustyfiles.LinuxDock` on the local session bus while the dock is running.
 It handles requests from that bus name to activate, minimize or close a window.
+It tells the dock when the pointer leaves an island without sending coordinates.
 The bell opens GNOME's notification list. Notification contents stay in GNOME.
 Enable it only in a trusted session. It adds no global shortcuts or panel.
 

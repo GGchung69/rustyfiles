@@ -2,7 +2,7 @@
 //! `DockSystem` API the dock host talks to. Stage 1 has no system watcher; when the app has not reported displays yet, the primary
 //! monitor is read from X11 (RandR, or the root window) and a Wayland session without a reported display has none.
 
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, Weak};
 
 use super::layout::{DockEdge, Rect, placement_area_on_edge};
 use crate::shellhost::ShellMode;
@@ -126,6 +126,8 @@ pub fn primary_monitor() -> Option<MonitorInfo> {
 /// What changed on the system, for the dock to react to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SystemEvent {
+    /// XWayland can miss the last leave when the pointer moves to a native surface.
+    PointerLeft,
     LayoutChanged,
     ThemeChanged,
     Fullscreen(bool),
@@ -159,13 +161,24 @@ pub(crate) fn reserved() -> (Option<i32>, DockEdge) {
     (r.want, r.edge)
 }
 
-/// The stage 1 system layer: no toolbar band and no Windows hidden window. It keeps the dock's reservation request for the
-/// window layer and reports the primary monitor's work area.
-pub struct DockSystem;
+type Listener = dyn Fn(SystemEvent) + Send + Sync;
+static EVENTS: Mutex<Option<Weak<Listener>>> = Mutex::new(None);
+
+pub(crate) fn notify(event: SystemEvent) {
+    let send = EVENTS.lock().unwrap_or_else(|p| p.into_inner()).as_ref().and_then(Weak::upgrade);
+    if let Some(send) = send { send(event) }
+}
+
+/// Keep the app's event channel alive only while it has a dock.
+pub struct DockSystem {
+    _listener: Arc<Listener>,
+}
 
 impl DockSystem {
-    pub fn start(_on_event: impl Fn(SystemEvent) + Send + 'static) -> anyhow::Result<DockSystem> {
-        Ok(DockSystem)
+    pub fn start(on_event: impl Fn(SystemEvent) + Send + Sync + 'static) -> anyhow::Result<DockSystem> {
+        let listener: Arc<Listener> = Arc::new(on_event);
+        *EVENTS.lock().unwrap_or_else(|p| p.into_inner()) = Some(Arc::downgrade(&listener));
+        Ok(DockSystem { _listener: listener })
     }
 
     /// Keeps `thickness_px` free above the bottom edge (X11 struts; Wayland exclusive zones come with the compositor work).
