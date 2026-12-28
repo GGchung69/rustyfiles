@@ -1,14 +1,13 @@
-//! Starting Task Manager from the dock on Linux: stage 1 keeps the pure StartGate (the shared UI starts it once) and returns a
-//! placeholder command; the real system monitor launcher arrives with the desktop integration.
+//! The system monitor installed on this Linux desktop.
 
 use std::path::{Path, PathBuf};
 
 use super::model::Launch;
 
-/// What is started: Task Manager's usual program name.
-pub const PROGRAM: &str = "taskmgr.exe";
+/// A fallback for callers outside the dock process.
+pub const PROGRAM: &str = "gnome-system-monitor";
 
-/// The system folder: `/usr/bin` on Linux in stage 1.
+/// The system folder: `/usr/bin` on Linux.
 pub fn system_dir() -> PathBuf {
     PathBuf::from("/usr/bin")
 }
@@ -20,10 +19,13 @@ pub fn launch_in(system_dir: &Path) -> Launch {
 
 /// [`launch_in`] of the default system folder.
 pub fn launch() -> Launch {
-    launch_in(&system_dir())
+    match super::desktop::system_monitor() {
+        Some(path) => Launch::Exe { path: path.to_path_buf(), args: String::new() },
+        None => launch_in(&system_dir()),
+    }
 }
 
-/// Whether a failed start only means that the user declined a prompt. Never on Linux in stage 1.
+/// Whether a failed start only means that the user declined a prompt. Never on Linux.
 pub fn was_cancelled(_e: &anyhow::Error) -> bool {
     false
 }

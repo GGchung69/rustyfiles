@@ -26,8 +26,12 @@ pub(crate) fn run_rustyfiles(args: Vec<String>) {
                 return;
             }
         };
-        if let Err(e) = std::process::Command::new(exe).args(&args).spawn() {
-            log::warn!("dock: cannot start rustyfiles {args:?}: {e}");
+        match std::process::Command::new(exe).args(&args).spawn() {
+            #[cfg(target_os = "linux")]
+            Ok(mut child) => { let _ = child.wait(); }
+            #[cfg(not(target_os = "linux"))]
+            Ok(_) => {}
+            Err(e) => log::warn!("dock: cannot start rustyfiles {args:?}: {e}"),
         }
     });
 }
@@ -169,6 +173,9 @@ pub fn task_manager_file_name() -> String {
     match crate::settings::task_manager_program() {
         Some(path) => path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
         None if crate::settings::dock_hypertask() => format!("{HYPERTASK_ADDON}.exe"),
+        #[cfg(target_os = "linux")]
+        None => rf_win::dock::desktop::system_monitor().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
+        #[cfg(not(target_os = "linux"))]
         None => rf_win::dock::taskmgr::PROGRAM.into(),
     }
 }

@@ -68,6 +68,7 @@ pub(super) fn dock_application(app: gpui::Application) -> gpui::Application {
         app
     };
     rf_win::dock::system::prepare_x11();
+    rf_win::dock::desktop::prepare();
     app
 }
 

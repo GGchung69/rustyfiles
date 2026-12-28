@@ -18,6 +18,7 @@ pub mod startapps;
 pub mod startrecent;
 pub mod startuser;
 pub mod system;
+pub mod desktop;
 #[path = "../../../rf-win/src/dock/thin.rs"]
 pub mod thin;
 #[path = "../../../rf-win/src/dock/tray_strip.rs"]

@@ -894,7 +894,7 @@ impl LeftIsland {
     fn sync_custom_icon(&mut self, path: &str, px_size: u32, cx: &mut Context<Self>) {
         let trimmed = path.trim();
         let is_svg = std::path::Path::new(trimmed).extension().is_some_and(|e| e.eq_ignore_ascii_case("svg"));
-        let key_px = if is_svg { px_size.clamp(24, 256) } else { 0 };
+        let key_px = if is_svg || (cfg!(target_os = "linux") && trimmed.is_empty()) { px_size.clamp(24, 256) } else { 0 };
         if self.custom_icon_key.0 == trimmed && self.custom_icon_key.1 == key_px {
             return;
         }
@@ -902,7 +902,7 @@ impl LeftIsland {
         self.custom_icon_key = (trimmed.to_string(), key_px);
         self.custom_icon_gen = self.custom_icon_gen.wrapping_add(1);
         let seq = self.custom_icon_gen;
-        if trimmed.is_empty() {
+        if trimmed.is_empty() && !cfg!(target_os = "linux") {
             self.custom_icon = None;
             return;
         }
@@ -912,7 +912,15 @@ impl LeftIsland {
         let path_owned = trimmed.to_string();
         let decode_px = px_size.clamp(24, 256);
         cx.spawn(async move |this, cx| {
-            let media = cx.background_executor().spawn(async move { start_button::load_custom_icon_media(&path_owned, decode_px) }).await;
+            let media = cx.background_executor().spawn(async move {
+                #[cfg(target_os = "linux")]
+                if path_owned.is_empty() {
+                    let image = crate::brand::small_logo_image(decode_px)?;
+                    let frame = start_button::CustomIconFrame { image, delay_ms: 0 };
+                    return Some(start_button::CustomIcon { frames: vec![frame].into(), total_ms: 0 });
+                }
+                start_button::load_custom_icon_media(&path_owned, decode_px)
+            }).await;
             let _ = this.update(cx, |me, cx| {
                 if me.custom_icon_gen == seq {
                     me.custom_icon = media;

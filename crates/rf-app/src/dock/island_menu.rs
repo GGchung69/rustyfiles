@@ -247,6 +247,22 @@ pub fn items(spot: Spot, right: bool, home: bool, offered: &[Status], tray: bool
     v
 }
 
+// Linux trash has no shell confirmation dialog for Empty. Keep that action
+// in the file manager, where the user can review the files before deleting.
+#[cfg(target_os = "linux")]
+fn linux_items(mut items: Vec<Item>, monitor: bool, has_page: impl Fn(&str) -> bool) -> Vec<Item> {
+    items.retain(|item| match item {
+        Item::Row(Row::EmptyBin | Row::DesktopStrip | Row::ShowDesktop | Row::AutoHide
+            | Row::TrayCompact | Row::TrayTwoRows | Row::TrayAllIcons) => false,
+        Item::Row(Row::TaskManager) => monitor,
+        Item::Row(Row::Page(p)) => has_page(p.uri()),
+        _ => true,
+    });
+    items.dedup_by(|a, b| *a == Item::Separator && *b == Item::Separator);
+    if items.first() == Some(&Item::Separator) { items.remove(0); }
+    items
+}
+
 /// The menu's height, logical px.
 pub fn height(items: &[Item]) -> f32 {
     2.0 * PAD
@@ -485,6 +501,8 @@ fn open_now(req: MenuRequest, cx: &mut App) {
             items.splice(0..0, rows);
         }
     }
+    #[cfg(target_os = "linux")]
+    let items = linux_items(items, rf_win::dock::desktop::system_monitor().is_some(), rf_win::dock::desktop::has_page);
     let (w, h) = (width(&items), height(&items));
     let ime = req.ime.clone();
     let _ = handle.update(cx, |v, _, cx| v.on_open(items, ime, req.glass.clone(), cx));
@@ -1077,6 +1095,16 @@ impl Render for MenuView {
 #[cfg(test)]
 mod tests {
     use super::{DockMagnify, Item, PAD, Page, ROW_H, Row, SEPARATOR_H, Spot, Status, height, items, offered, step};
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_menus_leave_out_unavailable_actions_and_extra_separators() {
+        let trim = |spot| super::linux_items(items(spot, true, true, &[], false), false, |_| false);
+        assert_eq!(rows(&trim(Spot::RecycleBin)), [Row::OpenBin, Row::RestoreLastDeleted,
+            Row::HidePlace(rf_win::dock::Place::RecycleBin), Row::DockSettings]);
+        assert_eq!(trim(Spot::Clock), [Item::Row(Row::DockSettings)]);
+        assert!(!rows(&trim(Spot::Glass)).contains(&Row::TaskManager));
+    }
 
     fn rows(items: &[Item]) -> Vec<Row> {
         items.iter().filter_map(|i| if let Item::Row(r) = i { Some(*r) } else { None }).collect()

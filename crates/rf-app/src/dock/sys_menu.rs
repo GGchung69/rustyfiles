@@ -100,6 +100,31 @@ pub fn rows() -> Vec<Row> {
     ]
 }
 
+fn visible_rows() -> Vec<Row> {
+    let rows = rows();
+    #[cfg(target_os = "linux")]
+    let rows = linux_rows(rows, rf_win::dock::desktop::system_monitor().is_some(), rf_win::dock::desktop::has_page);
+    rows
+}
+
+#[cfg(target_os = "linux")]
+fn linux_rows(mut rows: Vec<Row>, monitor: bool, has_page: impl Fn(&str) -> bool) -> Vec<Row> {
+    for row in &mut rows {
+        match row.act {
+            Act::Uri("ms-settings:") => row.label = t!("Ayarlar"),
+            Act::Open("ncpa.cpl") => row.act = Act::Uri("ms-settings:network"),
+            _ => {}
+        }
+    }
+    rows.retain(|r| match r.act {
+        Act::Open(_) | Act::TerminalAdmin => false,
+        Act::TaskManager => monitor,
+        Act::Uri(uri) => has_page(uri),
+        _ => true,
+    });
+    rows
+}
+
 /// The row Windows' own Win+X menu reaches with this letter (its English access keys, which people type blind: Win+X, U, U shuts
 /// the PC down). The rows Windows has no letter for (Services, the Control Panel, rustyfiles' own) have none here either.
 fn letter_act(key: &str) -> Option<Act> {
@@ -467,7 +492,7 @@ impl MenuView {
             anim: None,
             focus: cx.focus_handle(),
             scroll: ScrollHandle::new(),
-            rows: rows(),
+            rows: visible_rows(),
             hot: 0,
             power: PowerMenu::Closed,
             power_items: Vec::new(),
@@ -480,7 +505,7 @@ impl MenuView {
 
     fn on_open(&mut self, island: Rc<RefCell<IslandGlass>>, cx: &mut Context<Self>) {
         self.island = island;
-        self.rows = rows();
+        self.rows = visible_rows();
         self.hot = 0;
         self.power = PowerMenu::Closed;
         self.power_items.clear();
@@ -967,6 +992,14 @@ mod tests {
     // (not `super::*`: the toolkit's glob brings a `test` macro that would shadow `#[test]`)
     use super::{Act, PAD, SEPARATOR_H, height, letter_act, letter_power, rows, scroll_child_index, step_index};
     use rf_win::dock::power::Action as PowerAction;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_only_offers_the_desktop_tools_it_can_launch() {
+        let rows = super::linux_rows(rows(), false, |uri| uri == "ms-settings:network");
+        let actions: Vec<_> = rows.iter().map(|r| r.act).collect();
+        assert_eq!(actions, [Act::Uri("ms-settings:network"), Act::Terminal, Act::OwnSettings, Act::Files, Act::Power]);
+    }
 
     #[test]
     fn windows_access_keys_reach_their_rows_and_u_u_shuts_down() {
