@@ -1,4 +1,4 @@
-//! The island windows on Linux: X11 window properties (dock type, always on top, skip taskbar, placement, visibility and
+//! The island windows on Linux: X11 window properties (dock type, skip taskbar, placement, visibility and
 //! struts) through a separate `x11rb` connection, plus the pure layer-shell placement helpers the Wayland window options use.
 //! The app gives Wayland surfaces negative keys for local bookkeeping. Only positive XIDs reach X11.
 
@@ -151,7 +151,9 @@ pub fn make_island(hwnd: isize) -> anyhow::Result<()> {
         let dock = atom(conn, b"_NET_WM_WINDOW_TYPE_DOCK")?;
         conn.change_property32(PropMode::REPLACE, win, wm_type, AtomEnum::ATOM, &[dock]).context("X11 _NET_WM_WINDOW_TYPE")?;
         let state = atom(conn, b"_NET_WM_STATE")?;
-        let states = [atom(conn, b"_NET_WM_STATE_ABOVE")?, atom(conn, b"_NET_WM_STATE_SKIP_TASKBAR")?, atom(conn, b"_NET_WM_STATE_SKIP_PAGER")?];
+        // The dock type already places us above normal windows. An explicit
+        // ABOVE would put the dock over full-screen clients under Mutter.
+        let states = [atom(conn, b"_NET_WM_STATE_SKIP_TASKBAR")?, atom(conn, b"_NET_WM_STATE_SKIP_PAGER")?];
         conn.change_property32(PropMode::REPLACE, win, state, AtomEnum::ATOM, &states).context("X11 _NET_WM_STATE")?;
         let net_name = atom(conn, b"_NET_WM_NAME")?;
         let utf8 = atom(conn, b"UTF8_STRING")?;
@@ -169,7 +171,6 @@ pub fn make_island(hwnd: isize) -> anyhow::Result<()> {
         };
         request(desktop, [u32::MAX, 1, 0, 0, 0])?;
         request(state, [1, states[0], states[1], 1, 0])?;
-        request(state, [1, states[2], 0, 1, 0])?;
         conn.flush().context("X11 flush")?;
         Ok(())
     })

@@ -58,7 +58,9 @@ pub(super) fn island(kind: Kind, rect: Rect, monitor: Rect, edge: DockEdge, scal
     let gap = |side, margin: i32| px(if anchor.contains(side) { margin as f32 / scale } else { 0. });
     WindowKind::LayerShell(LayerShellOptions {
         namespace: "rustyfiles-dock".into(),
-        layer: Layer::Overlay,
+        // The compositor keeps Top panels over ordinary windows but below a
+        // full-screen client on that output. Overlay would cover games too.
+        layer: Layer::Top,
         anchor,
         // The centre gets the actual band when the settings and monitor layout are ready.
         exclusive_zone: Some(px(-1.)),
