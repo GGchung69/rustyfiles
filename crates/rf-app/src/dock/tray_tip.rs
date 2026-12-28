@@ -169,7 +169,7 @@ fn act(out: TipOutput<IconKey>, cx: &mut App) {
                 // Hiding makes Windows send the window messages at once, and the toolkit answers them by updating the app: the call is
                 // made here, from the message loop and outside any update (as the hover preview's is).
                 let Some((handle, hwnd)) = cx.update(hide_begin) else { return };
-                geo::hide(hwnd);
+                popup_win::hide(hwnd, cx);
                 cx.update(|cx| {
                     let _ = handle.update(cx, |v, _, cx| v.on_hidden(cx));
                 });
@@ -214,13 +214,15 @@ fn ensure_window(island_glass: &Rc<RefCell<IslandGlass>>, cx: &mut App) -> Optio
         return Some((m.handle, m.hwnd, false));
     }
     let (scale, _, glass) = popup_win::anchor_basis(cx)?;
+    #[cfg(target_os = "linux")]
+    let glass = host::visible_glass_rect(host::Kind::Right, cx).unwrap_or(glass);
     let display = cx.primary_display().map(|d| d.id());
     let isl = island_glass.clone();
     let initial = rules::size(0.0, 1);
-    let handle = popup_win::open_hidden(initial, display, glass, scale, on_window_close, move |_, _| TipView::new(isl), cx)?;
+    let handle = popup_win::open_hidden(false, initial, display, glass, scale, on_window_close, move |_, _| TipView::new(isl), cx)?;
     let hwnd = handle
         .update(cx, |v, window, _| {
-            let h = crate::look::window::hwnd_of(window);
+            let h = popup_win::hwnd_of(window);
             v.hwnd = h;
             h
         })
@@ -291,7 +293,7 @@ fn show_now(key: IconKey, started: Instant, cx: &mut App) {
             return;
         }
         rf_win::window::set_dark_mode(hwnd, dark);
-        geo::show_at(hwnd, rect);
+        popup_win::show_at(hwnd, rect, cx);
         cx.update(|cx| {
             let _ = handle.update(cx, |v, _, cx| v.on_shown(dark, cx));
             log::debug!("tray: tip shown in {:?}{}", started.elapsed(), if made_now { "; window made for it" } else { "" });
@@ -362,6 +364,11 @@ fn look_once(generation: u64, icon: Rect, cx: &mut App) -> bool {
         return false;
     }
     if host::is_fullscreen(cx) {
+        dismiss(cx);
+        return false;
+    }
+    #[cfg(target_os = "linux")]
+    if super::linux::wayland() && !super::linux::hovering(host::Kind::Right, cx) {
         dismiss(cx);
         return false;
     }

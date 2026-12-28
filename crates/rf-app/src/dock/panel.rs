@@ -206,7 +206,7 @@ fn open_hidden<V: Render + 'static>(
     build: impl FnOnce(&mut Window, &mut Context<V>) -> V + 'static,
     cx: &mut App,
 ) -> Option<WindowHandle<V>> {
-    super::popup_win::open_hidden(initial, display, near, scale, |cx| close(CloseCause::WindowClose, cx), build, cx)
+    super::popup_win::open_hidden(true, initial, display, near, scale, |cx| close(CloseCause::WindowClose, cx), build, cx)
 }
 
 // ---------------------------------------------------------------- the Start panel
@@ -288,7 +288,7 @@ fn create_start(cx: &mut App) -> bool {
     let display = cx.primary_display().map(|d| d.id());
     let d = super::start::dims(cx);
     let Some(handle) = open_hidden((d.w, d.max_h), display, near, scale, StartView::new, cx) else { return false };
-    let Ok(hwnd) = handle.update(cx, |_, window, _| crate::look::window::hwnd_of(window)) else { return false };
+    let Ok(hwnd) = handle.update(cx, |_, window, _| super::popup_win::hwnd_of(window)) else { return false };
     let Ok(view) = handle.entity(cx) else { return false };
     let window = handle.window_id();
     let p = host_global(cx);
@@ -350,7 +350,7 @@ fn create_control_centre(cx: &mut App) -> bool {
     let Some(island) = panel(cx).and_then(|p| p.right_island.clone()) else { return false };
     let display = cx.primary_display().map(|d| d.id());
     let Some(handle) = open_hidden((super::cc_model::WIDTH, 300.0), display, near, scale, CcView::new, cx) else { return false };
-    let Ok(hwnd) = handle.update(cx, |_, window, _| crate::look::window::hwnd_of(window)) else { return false };
+    let Ok(hwnd) = handle.update(cx, |_, window, _| super::popup_win::hwnd_of(window)) else { return false };
     let Ok(view) = handle.entity(cx) else { return false };
     let window = handle.window_id();
     let p = host_global(cx);
@@ -359,6 +359,34 @@ fn create_control_centre(cx: &mut App) -> bool {
 }
 
 // ---------------------------------------------------------------- opening, watching, closing
+
+#[cfg(target_os = "linux")]
+pub(super) fn leave_other_island(pressed: Option<Kind>, cx: &mut App) {
+    let Some(slot) = panel(cx).and_then(|p| p.slot(p.open?)) else { return };
+    if Some(panel_anchor(slot.id, slot.kind, cx).0) != pressed {
+        put_away_now(slot.id, cx);
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn open_window_id(cx: &App) -> Option<WindowId> {
+    let p = panel(cx)?;
+    Some(p.slot(p.open?)?.window)
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn window_closed(window: WindowId, cx: &mut App) {
+    let Some(p) = panel(cx) else { return };
+    let Some(id) = p.slots.iter().find(|s| s.window == window).map(|s| s.id) else { return };
+    if p.open == Some(id) {
+        close(CloseCause::ForegroundLost, cx);
+    }
+    let p = host_global(cx);
+    p.slots.retain(|s| s.window != window);
+    if id == PanelId::START {
+        p.start = None;
+    }
+}
 
 fn panel(cx: &App) -> Option<&PanelHost> {
     cx.try_global::<PanelHost>()
@@ -675,6 +703,8 @@ fn open_panel(id: PanelId, cx: &mut App) {
     let panel_rect = centred_for_start(kind, geo::place_on_edge(glass, size, scale, side, work, host::dock_edge(cx)), work, cx);
     // (a panel grows upwards out of its island, so only from a dock at the bottom; not where the grown glass would lie under another island: that screen opens the panel the ordinary way, see `grow_host::fits`)
     let grow_cfg = grow_host::config(id, kind, cx).filter(|_| host::dock_edge(cx) == rf_win::dock::layout::DockEdge::Bottom).filter(|cfg| grow_host::fits(*cfg, glass, panel_rect, scale, cx));
+    #[cfg(target_os = "linux")]
+    let grow_cfg = grow_cfg.filter(|_| hwnd >= 0);
     // (a panel that grows gives up its own bottom row, the island's row is its bottom row: placed with the smaller height)
     let panel_rect = match grow_cfg {
         Some(cfg) => placed(kind, glass, grow_host::panel_size(cfg, size), scale, side, work, true, cx),
@@ -748,7 +778,7 @@ fn open_panel(id: PanelId, cx: &mut App) {
     cx.spawn(async move |cx| {
         rf_win::window::set_dark_mode(hwnd, dark);
         geo::prepare_panel_window(hwnd);
-        geo::show_at(hwnd, rect);
+        super::popup_win::show_at(hwnd, rect, cx);
         if is_grown {
             // Applied after `show_at` so `SetWindowRgn` targets the already-visible, already-sized frameless window.
             if let Some(prepare_window) = cx.update(grow_host::before_show) {
@@ -892,11 +922,11 @@ fn refit(id: PanelId, size: Option<(f32, f32)>, cx: &mut App) {
         let island_above = if overflow { None } else { grown.and_then(|_| grow_host::island_to_raise(cx)) };
         // The glass and region move in the same task as their window.
         let resend = grown.and_then(|_| grow_host::after_move(cx));
-        cx.spawn(async move |_| {
+        cx.spawn(async move |cx| {
             if overflow {
                 geo::reposition(hwnd, rect);
             } else {
-                geo::show_at(hwnd, rect);
+                super::popup_win::show_at(hwnd, rect, cx);
                 if let Some(island) = island_above {
                     rf_win::dock::island::raise(island);
                 }
@@ -1126,7 +1156,7 @@ pub fn close(cause: CloseCause, cx: &mut App) {
             return;
         }
         let fg = rf_win::dock::foreground_root();
-        geo::hide(hwnd);
+        super::popup_win::hide(hwnd, cx);
         // a panel waits for this one to be gone (a press on another button of the island's row): it opens now, and the window that had
         // the keyboard before this one is not given it back in between: the next panel is handed it as the window to go back to (the
         // foreground at this moment is whatever Windows activated when this window went, not the user's window), takes the keyboard and
@@ -1175,6 +1205,8 @@ fn put_away_now(id: PanelId, cx: &mut App) {
     }
     geo::hide(hwnd);
     hooks.on_hidden(cx);
+    #[cfg(target_os = "linux")]
+    super::linux::remove_popup(hwnd, cx);
 }
 
 /// The Start panel opened or closed: the logo on the left island keeps its "active" plate while it is open and plays the press and

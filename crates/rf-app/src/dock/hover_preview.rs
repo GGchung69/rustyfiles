@@ -290,7 +290,7 @@ fn act(out: Output<String>, cx: &mut App) {
                 // made here, from the message loop and outside any update, as the panels do. Made inside an update it left "RefCell
                 // already borrowed" errors in the log and the toolkit's idea of the window out of step (seen live).
                 let Some((handle, hwnd)) = cx.update(hide_begin) else { return };
-                geo::hide(hwnd);
+                super::popup_win::hide(hwnd, cx);
                 cx.update(|cx| {
                     let _ = handle.update(cx, |v, window, cx| v.on_hidden(window, cx));
                 });
@@ -347,9 +347,9 @@ fn ensure_window(island: &Rc<RefCell<IslandGlass>>, cx: &mut App) -> Option<(Win
     let (scale, _, glass) = popup_win::anchor_basis(cx)?;
     let display = cx.primary_display().map(|d| d.id());
     let isl = island.clone();
-    let handle = popup_win::open_hidden(preview::layout(&[None], 1000.0).size(), display, glass, scale, on_window_close, move |_, _| PreviewView::new(isl), cx)?;
+    let handle = popup_win::open_hidden(false, preview::layout(&[None], 1000.0).size(), display, glass, scale, on_window_close, move |_, _| PreviewView::new(isl), cx)?;
     let hwnd = handle.update(cx, |v, window, _| {
-        let h = crate::look::window::hwnd_of(window);
+        let h = super::popup_win::hwnd_of(window);
         v.hwnd = h;
         h
     }).ok().filter(|h| *h != 0)?;
@@ -440,7 +440,7 @@ fn show_now(key: String, started: Instant, cx: &mut App) {
     // show without activating (never brought to the front: the program in front keeps the keyboard), then glass and pictures
     cx.spawn(async move |cx| {
         rf_win::window::set_dark_mode(hwnd, dark);
-        geo::show_at(hwnd, rect);
+        super::popup_win::show_at(hwnd, rect, cx);
         // (the pointer inside the window, logical px: it may be resting on a card already, and then no hover event comes)
         let pointer = geo::cursor().map(|(x, y)| ((x - rect.left) as f32 / scale, (y - rect.top) as f32 / scale));
         cx.update(|cx| {
@@ -505,6 +505,19 @@ fn look_once(generation: u64, cx: &mut App) -> bool {
         return false;
     }
     let Some(key) = key else { return false };
+    #[cfg(target_os = "linux")]
+    if super::linux::wayland() {
+        let handle = h.made.as_ref().map(|m| m.handle);
+        let over_preview = handle.is_some_and(|w| w.update(cx, |_, w, _| w.is_window_hovered()).unwrap_or(false));
+        let over_apps = super::linux::hovering(host::Kind::Middle, cx) || super::linux::hovering(host::Kind::Left, cx);
+        if !over_apps {
+            feed(Input::Icon(None), cx);
+        }
+        feed(Input::Preview(over_preview), cx);
+        if cx.try_global::<PreviewHost>().is_none_or(|h| h.generation != generation || h.machine.shown().is_none()) {
+            return false;
+        }
+    }
     // The pointer. Windows tells a window that the pointer left it but sends no last move, so a pointer that goes from a card out of
     // the preview, or from an icon up out of the dock's window, is never reported by the toolkit's hover events. Read it here; the
     // machine ignores a repeat of what it already knows.

@@ -126,7 +126,8 @@ impl CloseCause {
 }
 
 pub fn lost_foreground(panel: isize, foreground: isize, been_front: bool, since_open_ms: u64) -> bool {
-    if foreground == 0 || foreground == panel {
+    // Native Wayland popups are not foreign toplevels. The compositor dismisses them itself.
+    if panel < 0 || foreground == 0 || foreground == panel {
         return false;
     }
     been_front || since_open_ms >= FOREGROUND_GRACE_MS
@@ -168,7 +169,7 @@ pub fn cursor() -> Option<(i32, i32)> {
     Some((i32::from(reply.root_x), i32::from(reply.root_y)))
 }
 
-/// Whether `hwnd` is an X11 window that still exists. Wayland window handles are 0 here.
+/// Whether `hwnd` is an X11 window that still exists. Wayland surface keys are never XIDs.
 pub fn exists(hwnd: isize) -> bool {
     use x11rb::protocol::xproto::ConnectionExt as _;
     let Some(win) = x11_window(hwnd) else { return false };

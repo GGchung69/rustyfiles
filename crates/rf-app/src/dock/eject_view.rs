@@ -111,7 +111,7 @@ impl EjectView {
             }
         });
         EjectView {
-            hwnd: crate::look::window::hwnd_of(window),
+            hwnd: super::popup_win::hwnd_of(window),
             popup: None,
             _watch: None,
             shown: false,

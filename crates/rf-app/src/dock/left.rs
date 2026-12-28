@@ -1054,7 +1054,15 @@ impl Render for LeftIsland {
             .cursor_pointer()
             .child(div().relative().flex_shrink_0().size(px(logo_size * k)).flex().items_center().justify_center().child(logo_el))
             .child(canvas(|_, _, _| (), move |bounds, _, window, _| pointer_probe(me, bounds, window)).absolute().top_0().left_0().size_full())
-            .on_mouse_down(MouseButton::Left, cx.listener(|me, _, _, cx| me.logo_press(cx)))
+            .on_mouse_down(MouseButton::Left, cx.listener(move |me, _, _, cx| {
+                me.logo_press(cx);
+                #[cfg(target_os = "linux")]
+                if super::linux::wayland() {
+                    // Open with the button serial still valid and after the island update
+                    // ends. Closing Start also updates this island.
+                    cx.defer(move |cx| press_start(mon, cx));
+                }
+            }))
             // A right click opens the Start button's own menu of system tools in a standalone pop-up window (issue 156).
             .on_mouse_up(MouseButton::Right, move |ev: &MouseUpEvent, _, cx| {
                 // Shift+Right-click anywhere on the island opens the dock's own menu instead of Start's.
@@ -1069,6 +1077,10 @@ impl Render for LeftIsland {
             // the user's click is the only thing that ever sends the Windows key (and only when our own Start is switched off);
             // right-clicking the logo opens `sys_menu` above, so ignore non-left clicks here (issue 3470)
             .on_click(move |ev, _, cx| {
+                #[cfg(target_os = "linux")]
+                if super::linux::wayland() && matches!(ev, ClickEvent::Mouse(_)) {
+                    return;
+                }
                 if is_left_click(ev) {
                     press_start(mon, cx);
                 }
@@ -1121,15 +1133,23 @@ impl Render for LeftIsland {
                 })
             })
             .when(!field_hidden, |d| {
-                d.on_click(move |ev, _, cx| {
-                    if !is_left_click(ev) {
-                        return;
-                    }
+                let search = move |cx: &mut App| {
                     // (HyperSearch when the setting says so: issue 41)
                     if own_start(cx) && !cx.global::<crate::settings::Settings>().dock_search_hypersearch {
                         super::panel::toggle_start_on(mon, cx);
                     } else {
                         super::actions::open_quick_search();
+                    }
+                };
+                #[cfg(target_os = "linux")]
+                let d = d.when(super::linux::wayland(), |d| d.on_mouse_down(MouseButton::Left, move |_, _, cx| search(cx)));
+                d.on_click(move |ev, _, cx| {
+                    #[cfg(target_os = "linux")]
+                    if super::linux::wayland() && matches!(ev, ClickEvent::Mouse(_)) {
+                        return;
+                    }
+                    if is_left_click(ev) {
+                        search(cx);
                     }
                 })
                 // The search pill is a button (not a text input while Start is closed), so right-clicking it offers an easy

@@ -2,6 +2,7 @@
 //! island separate from its fixed anchor, and reserve the edge only once per monitor (#4875).
 
 use gpui::{App, Bounds, DisplayId, Pixels, Window, WindowKind, point, px, size};
+use gpui::popup::{PopupAnchor as A, PopupGravity as G};
 use gpui::layer_shell::{Anchor, KeyboardInteractivity, Layer, LayerShellOptions};
 use rf_win::dock::{Rect, hit, layout::DockEdge};
 use super::host::Kind;
@@ -60,7 +61,12 @@ pub(super) fn island(kind: Kind, rect: Rect, monitor: Rect, edge: DockEdge, scal
             gap(Anchor::TOP, rect.top - monitor.top), gap(Anchor::RIGHT, monitor.right - rect.right),
             gap(Anchor::BOTTOM, monitor.bottom - rect.bottom), gap(Anchor::LEFT, rect.left - monitor.left),
         )),
-        keyboard_interactivity: KeyboardInteractivity::None,
+        // The compositor forwards keys to popups only if the parent accepts focus.
+        // The app strip must leave focus on the window its click is about to toggle.
+        keyboard_interactivity: match kind {
+            Kind::Middle => KeyboardInteractivity::None,
+            _ => KeyboardInteractivity::OnDemand,
+        },
     })
 }
 
@@ -74,9 +80,140 @@ pub(super) fn input_region(window: &Window, parts: &[hit::Part], scale: f32) {
     window.set_input_region(Some(&regions));
 }
 
+fn popup_placement(edge: DockEdge, kind: Kind) -> (A, G, f32, f32) {
+    match (edge, kind) {
+        (DockEdge::Bottom, Kind::Left) => (A::TopLeft, G::TopRight, 0., -6.),
+        (DockEdge::Bottom, Kind::Right) => (A::TopRight, G::TopLeft, 0., -6.),
+        (DockEdge::Bottom, Kind::Middle) => (A::Top, G::Top, 0., -6.),
+        (DockEdge::Top, Kind::Left) => (A::BottomLeft, G::BottomRight, 0., 6.),
+        (DockEdge::Top, Kind::Right) => (A::BottomRight, G::BottomLeft, 0., 6.),
+        (DockEdge::Top, Kind::Middle) => (A::Bottom, G::Bottom, 0., 6.),
+        (DockEdge::Right, Kind::Left) => (A::TopLeft, G::BottomLeft, -6., 0.),
+        (DockEdge::Right, Kind::Right) => (A::BottomLeft, G::TopLeft, -6., 0.),
+        (DockEdge::Right, Kind::Middle) => (A::Left, G::Left, -6., 0.),
+        (DockEdge::Left, Kind::Left) => (A::TopRight, G::BottomRight, 6., 0.),
+        (DockEdge::Left, Kind::Right) => (A::BottomRight, G::TopRight, 6., 0.),
+        (DockEdge::Left, Kind::Middle) => (A::Right, G::Right, 6., 0.),
+    }
+}
+
+/// Use a native child of the clicked island. A regular Wayland top-level becomes a tile
+/// and does not follow the panel when the compositor moves it to another output.
+pub(super) fn popup(near: Rect, scale: f32, grab: bool, cx: &App) -> Option<WindowKind> {
+    use gpui::popup::{PopupConstraintAdjustment as C, PopupOptions};
+    let (parent, kind, rect) = super::host::popup_parent(near, cx)?;
+    let (x, y, w, h) = super::plan::logical(rect, scale);
+    let (anchor, gravity, dx, dy) = popup_placement(super::host::dock_edge(cx), kind);
+    Some(WindowKind::AnchoredPopup(PopupOptions {
+        parent,
+        anchor_rect: Bounds::new(point(px(x), px(y)), size(px(w.max(1.)), px(h.max(1.)))),
+        anchor, gravity, grab, offset: point(px(dx), px(dy)),
+        constraint_adjustment: C::SLIDE_X | C::SLIDE_Y,
+    }))
+}
+
+// A click on another surface of the same client does not always send popup_done. Close
+// the old menu before the new panel takes its grab, even across monitors.
+pub(super) fn island_press(mon: super::host::MonId, kind: Kind, button: gpui::MouseButton, cx: &mut App) {
+    use super::{app_menu, host, hover_preview, island_menu, panel, sys_menu};
+    if app_menu::is_open(cx) {
+        app_menu::shutdown(cx);
+        hover_preview::block(false, cx);
+    }
+    if sys_menu::is_open(cx) {
+        sys_menu::shutdown(cx);
+    }
+    if island_menu::is_open(cx) {
+        island_menu::shutdown(cx);
+    }
+    let same = host::active(cx) == mon && button == gpui::MouseButton::Left;
+    panel::leave_other_island(same.then_some(kind), cx);
+    host::set_active(mon, cx);
+}
+
+// Wayland reports enter/leave on each surface, but has no global cursor position.
+pub(super) fn hovering(kind: Kind, cx: &mut App) -> bool {
+    use super::host;
+    host::island_window_on(host::active(cx), kind, cx)
+        .is_some_and(|(handle, _)| handle.update(cx, |_, window, _| window.is_window_hovered()).unwrap_or(false))
+}
+
+pub(super) fn popup_key(key: gpui::Keystroke, cx: &mut App) {
+    use super::{app_menu, island_menu, panel, sys_menu};
+    let target = if app_menu::is_open(cx) {
+        app_menu::window_ids(cx).first().copied()
+    } else if sys_menu::is_open(cx) {
+        sys_menu::window_ids(cx).first().copied()
+    } else if island_menu::is_open(cx) {
+        island_menu::window_ids(cx).first().copied()
+    } else {
+        panel::open_window_id(cx)
+    };
+    let Some(id) = target else { return };
+    cx.stop_propagation();
+    cx.defer(move |cx| {
+        if let Some(handle) = cx.windows().into_iter().find(|w| w.window_id() == id) {
+            let _ = handle.update(cx, |_, window, cx| window.dispatch_keystroke(key, cx));
+        }
+    });
+}
+
+pub(super) fn resize_popup(hwnd: isize, rect: Rect, cx: &mut App) {
+    let Some(handle) = cx.windows().into_iter().find(|w| w.window_id().as_u64() == (-hwnd) as u64) else { return };
+    let _ = handle.update(cx, |_, window, _| {
+        let wanted = size(px(rect.width().max(1) as f32), px(rect.height().max(1) as f32));
+        // XDG reposition is valid only after the initial configure.
+        window.on_next_frame(move |w, _| {
+            if w.viewport_size() != wanted {
+                w.resize(wanted);
+            }
+        });
+        window.refresh();
+    });
+}
+
+pub(super) fn remove_popup(hwnd: isize, cx: &mut App) {
+    if hwnd < 0 && let Some(handle) = cx.windows().into_iter().find(|w| w.window_id().as_u64() == (-hwnd) as u64) {
+        let _ = handle.update(cx, |_, window, _| window.remove_window());
+    }
+}
+
+/// Unlike a Win32 or X11 popup, a dismissed XDG popup cannot be mapped again. Forget
+/// its handle on both application-initiated and compositor-initiated dismissals.
+pub(super) fn closed(id: gpui::WindowId, cx: &mut App) {
+    use super::{app_menu, hover_preview, island_menu, panel, sys_menu};
+    rf_win::dock::island::forget(-(id.as_u64() as isize));
+    panel::window_closed(id, cx);
+    if app_menu::window_ids(cx).contains(&id) {
+        app_menu::shutdown(cx);
+        hover_preview::block(false, cx);
+    } else if sys_menu::window_ids(cx).contains(&id) {
+        sys_menu::shutdown(cx);
+    } else if island_menu::window_ids(cx).contains(&id) {
+        island_menu::shutdown(cx);
+    } else if hover_preview::window_ids(cx).contains(&id) {
+        hover_preview::shutdown(cx);
+    } else if super::tray_tip::window_ids(cx).contains(&id) {
+        super::tray_tip::shutdown(cx);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn popups_open_toward_the_desktop_and_grow_away_from_the_corners() {
+        use DockEdge::*;
+        assert_eq!(popup_placement(Bottom, Kind::Left), (A::TopLeft, G::TopRight, 0., -6.));
+        assert_eq!(popup_placement(Bottom, Kind::Right), (A::TopRight, G::TopLeft, 0., -6.));
+        assert_eq!(popup_placement(Right, Kind::Middle), (A::Left, G::Left, -6., 0.));
+        assert_eq!(popup_placement(Right, Kind::Left), (A::TopLeft, G::BottomLeft, -6., 0.));
+        assert_eq!(popup_placement(Right, Kind::Right), (A::BottomLeft, G::TopLeft, -6., 0.));
+        assert_eq!(popup_placement(Left, Kind::Middle), (A::Right, G::Right, 6., 0.));
+        assert_eq!(popup_placement(Top, Kind::Middle), (A::Bottom, G::Bottom, 0., 6.));
+    }
+
     #[test]
     fn one_centred_island_reserves_each_edge_and_the_sides_stay_at_its_ends() {
         for edge in [DockEdge::Top, DockEdge::Left, DockEdge::Right, DockEdge::Bottom] {

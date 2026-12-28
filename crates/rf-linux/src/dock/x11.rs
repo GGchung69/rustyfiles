@@ -13,6 +13,10 @@ use x11rb::rust_connection::RustConnection;
 pub fn conn() -> anyhow::Result<&'static RustConnection> {
     static CONN: OnceLock<Result<RustConnection, String>> = OnceLock::new();
     match CONN.get_or_init(|| {
+        // An XWayland pointer or focus belongs to X clients, not the Wayland layer surfaces.
+        if std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty()) {
+            return Err("the dock is using Wayland".into());
+        }
         if std::env::var_os("DISPLAY").is_none_or(|v| v.is_empty()) {
             return Err("no X11 display (DISPLAY is empty)".into());
         }

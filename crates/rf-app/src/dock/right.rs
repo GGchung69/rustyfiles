@@ -1630,6 +1630,13 @@ impl Render for RightIsland {
                         .on_hover(cx.listener(move |me, on: &bool, _, cx| me.own_hover(OwnTip::Status(which), *on, cx)))
                         .on_mouse_down(MouseButton::Left, cx.listener(move |me, e: &MouseDownEvent, _, cx| {
                             super::tray_tip::press(cx);
+                            // Wayland only reports pointer events on our surfaces. Polling a global
+                            // cursor position would discard the press before it reaches the button.
+                            #[cfg(target_os = "linux")]
+                            if super::linux::wayland() {
+                                cx.defer(move |cx| run_status(which, cx));
+                                return;
+                            }
                             me.status_down(which, e.click_count, cx)
                         }))
                         // a right click on the volume symbol with its menu switch off: the output devices, to choose from

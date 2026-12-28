@@ -17,9 +17,29 @@ pub fn hwnd_of(window: &Window) -> isize {
     hwnd
 }
 
+pub fn show_at(hwnd: isize, rect: Rect, _cx: &mut AsyncApp) {
+    #[cfg(target_os = "linux")]
+    if hwnd < 0 {
+        _cx.update(|cx| super::linux::resize_popup(hwnd, rect, cx));
+        return;
+    }
+    rf_win::dock::panel::show_at(hwnd, rect);
+}
+
+pub fn hide(hwnd: isize, _cx: &mut AsyncApp) {
+    #[cfg(target_os = "linux")]
+    if hwnd < 0 {
+        _cx.update(|cx| super::linux::remove_popup(hwnd, cx));
+        return;
+    }
+    rf_win::dock::panel::hide(hwnd);
+}
+
 /// Makes a hidden pop-up window of `initial` logical px near `near` (device px; the real place is set by `show_at`). `on_close` is
 /// what Alt+F4 does in it: the window is never destroyed by the user (a destroyed window is never opened again), only put away.
+#[allow(clippy::too_many_arguments)]
 pub fn open_hidden<V: Render + 'static>(
+    _grab: bool,
     initial: (f32, f32),
     display: Option<DisplayId>,
     near: Rect,
@@ -29,13 +49,17 @@ pub fn open_hidden<V: Render + 'static>(
     cx: &mut App,
 ) -> Option<WindowHandle<V>> {
     let (x, y, _, _) = super::plan::logical(near, scale);
+    #[cfg(target_os = "linux")]
+    let kind = if super::linux::wayland() { super::linux::popup(near, scale, _grab, cx)? } else { WindowKind::PopUp };
+    #[cfg(not(target_os = "linux"))]
+    let kind = WindowKind::PopUp;
     let opts = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(Bounds::new(point(px(x), px(y)), size(px(initial.0), px(initial.1))))),
         display_id: display,
         titlebar: None,
         focus: false,
         show: false,
-        kind: WindowKind::PopUp,
+        kind,
         is_movable: false,
         is_resizable: false,
         is_minimizable: false,

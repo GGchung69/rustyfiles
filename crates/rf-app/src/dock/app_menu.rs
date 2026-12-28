@@ -153,8 +153,8 @@ fn ensure_window(island: &Rc<RefCell<IslandGlass>>, cx: &mut App) -> Option<(Win
     let (scale, _, glass) = popup_win::anchor_basis(cx)?;
     let display = cx.primary_display().map(|d| d.id());
     let isl = island.clone();
-    let handle = popup_win::open_hidden((model::WIDTH, 160.0), display, glass, scale, on_window_close, move |window, cx| MenuView::new(isl, window, cx), cx)?;
-    let hwnd = handle.update(cx, |_, window, _| crate::look::window::hwnd_of(window)).ok().filter(|h| *h != 0)?;
+    let handle = popup_win::open_hidden(true, (model::WIDTH, 160.0), display, glass, scale, on_window_close, move |window, cx| MenuView::new(isl, window, cx), cx)?;
+    let hwnd = handle.update(cx, |_, window, _| super::popup_win::hwnd_of(window)).ok().filter(|h| *h != 0)?;
     host_g(cx).made = Some(Made { handle, hwnd, window: handle.window_id() });
     Some((handle, hwnd, true))
 }
@@ -208,7 +208,7 @@ fn open_now(req: MenuRequest, started: Instant, cx: &mut App) {
     // show, bring to the front, then glass (in this order: the engine attaches to a window that is on the screen)
     cx.spawn(async move |cx| {
         rf_win::window::set_dark_mode(hwnd, dark);
-        geo::show_at(hwnd, rect);
+        super::popup_win::show_at(hwnd, rect, cx);
         // (the quiet kind: no tap of the Alt key into the window that is in front; the click that opened the menu was ours)
         rf_win::window::bring_to_front_quietly(hwnd);
         cx.update(|cx| {
@@ -277,8 +277,8 @@ fn sections_arrived(serial: u64, sections: Vec<Section>, cx: &mut App) {
         return;
     }
     cx.global_mut::<MenuHost>().rect = rect;
-    cx.spawn(async move |_| {
-        geo::show_at(hwnd, rect);
+    cx.spawn(async move |cx| {
+        super::popup_win::show_at(hwnd, rect, cx);
     })
     .detach();
 }
@@ -365,7 +365,7 @@ pub fn close(cause: CloseCause, cx: &mut App) {
             return;
         }
         let fg = rf_win::dock::foreground_root();
-        geo::hide(hwnd);
+        super::popup_win::hide(hwnd, cx);
         cx.update(|cx| {
             let _ = handle.update(cx, |v, window, cx| v.on_hidden(window, cx));
             super::hover_preview::block(false, cx);
@@ -419,7 +419,7 @@ impl MenuView {
     fn new(island: Rc<RefCell<IslandGlass>>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         MenuView {
             island,
-            hwnd: crate::look::window::hwnd_of(window),
+            hwnd: super::popup_win::hwnd_of(window),
             popup: None,
             _watch: None,
             shown: false,

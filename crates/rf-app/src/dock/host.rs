@@ -941,6 +941,19 @@ pub fn weather_room(cx: &App) -> Option<(f32, f32, f32)> {
     Some((geo.area_width as f32 / u, home.widths.right * geo.side_unit / u, home.widths.middle * geo.unit / u))
 }
 
+/// The compositor places an XDG popup relative to the layer surface it belongs to (#4875).
+#[cfg(target_os = "linux")]
+pub(super) fn popup_parent(near: Rect, cx: &App) -> Option<(AnyWindowHandle, Kind, Rect)> {
+    let dock = cx.try_global::<Host>()?.active_dock();
+    let geo = dock.geo?;
+    let p = dock.placed.iter().min_by_key(|p| {
+        let r = geo.glass(p.kind);
+        r.left.abs_diff(near.left) + r.top.abs_diff(near.top) + r.right.abs_diff(near.right) + r.bottom.abs_diff(near.bottom)
+    })?;
+    let r = geo.placement(p.kind).window;
+    Some((p.handle, p.kind, shift_rect(near, (-r.left, -r.top))))
+}
+
 /// An island's window on the home monitor: for the tray strip, which takes the keyboard for the home dock's right island.
 pub fn home_island_window(kind: Kind, cx: &App) -> Option<(AnyWindowHandle, isize)> {
     cx.try_global::<Host>()?.home().placed_of(kind).map(|p| (p.handle, p.hwnd))
@@ -1183,7 +1196,13 @@ impl<V: Render + 'static> Render for Frame<V> {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let [l, t, r, b] = if self.inset { insets_on(self.mon, self.kind, cx).margins } else { [0.0; 4] };
         let font = dock_font(cx);
-        div().size_full().when_some(font, |d, f| d.font_family(f)).pl(px(l)).pt(px(t)).pr(px(r)).pb(px(b)).child(self.inner.clone())
+        let frame = div().size_full().when_some(font, |d, f| d.font_family(f)).pl(px(l)).pt(px(t)).pr(px(r)).pb(px(b));
+        #[cfg(target_os = "linux")]
+        let frame = frame.when(super::linux::wayland(), |frame| {
+            let (mon, kind) = (self.mon, self.kind);
+            frame.capture_any_mouse_down(move |ev, _, cx| super::linux::island_press(mon, kind, ev.button, cx))
+        });
+        frame.child(self.inner.clone())
     }
 }
 
@@ -4431,8 +4450,25 @@ pub fn run(messages: Option<UnboundedReceiver<String>>, cx: &mut App) {
     })
     .detach();
 
+    // Some compositors leave keyboard focus on the layer rather than its child popup (#4875).
+    // Forward only events addressed to our islands. A popup that already has focus gets keys once.
+    #[cfg(target_os = "linux")]
+    if super::linux::wayland() {
+        cx.intercept_keystrokes(|event, window, cx| {
+            let source = window.window_handle().window_id();
+            let Some(host) = cx.try_global::<Host>() else { return };
+            if host.active_dock().placed.iter().any(|p| p.handle.window_id() == source) {
+                super::linux::popup_key(event.keystroke.clone(), cx);
+            }
+        }).detach();
+    }
+
     // all islands gone for some other reason: nothing left to run
-    cx.on_window_closed(|cx, _| {
+    cx.on_window_closed(|cx, _id| {
+        #[cfg(target_os = "linux")]
+        if cx.has_global::<Host>() && super::linux::wayland() {
+            super::linux::closed(_id, cx);
+        }
         if super::panel::only_panels_left(cx) {
             crate::shell::exits::log_exit(crate::shell::exits::Exit::IslandsClosed, "");
             shutdown(cx);

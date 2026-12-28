@@ -236,7 +236,7 @@ pub struct CalView {
 impl CalView {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         CalView {
-            hwnd: crate::look::window::hwnd_of(window),
+            hwnd: super::popup_win::hwnd_of(window),
             popup: None,
             _watch: None,
             shown: false,

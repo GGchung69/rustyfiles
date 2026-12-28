@@ -292,13 +292,15 @@ fn open_now(mon: MonId, glass: Rc<RefCell<IslandGlass>>, cx: &mut App) {
         Some(m) => m,
         None => {
             let Some((_, _, near)) = popup_win::anchor_basis(cx) else { return };
+            #[cfg(target_os = "linux")]
+            let near = host::visible_glass_rect_on(mon, Kind::Left, cx).unwrap_or(near);
             let display = cx.primary_display().map(|d| d.id());
             let isl = glass.clone();
-            let Some(handle) = popup_win::open_hidden((MIN_WIDTH, 300.0), display, near, basis.scale, on_window_close, move |window, cx| MenuView::new(isl, window, cx), cx) else {
+            let Some(handle) = popup_win::open_hidden(true, (MIN_WIDTH, 300.0), display, near, basis.scale, on_window_close, move |window, cx| MenuView::new(isl, window, cx), cx) else {
                 log::warn!("dock: cannot make the Start menu's pop-up window");
                 return;
             };
-            let Some(hwnd) = handle.update(cx, |_, window, _| crate::look::window::hwnd_of(window)).ok().filter(|h| *h != 0) else { return };
+            let Some(hwnd) = handle.update(cx, |_, window, _| super::popup_win::hwnd_of(window)).ok().filter(|h| *h != 0) else { return };
             host_g(cx).made = Some(Made { handle, hwnd, window: handle.window_id() });
             (handle, hwnd)
         }
@@ -331,7 +333,7 @@ fn open_now(mon: MonId, glass: Rc<RefCell<IslandGlass>>, cx: &mut App) {
     host_g(cx).rect = rect;
     cx.spawn(async move |cx| {
         rf_win::window::set_dark_mode(hwnd, dark);
-        geo::show_at(hwnd, rect);
+        super::popup_win::show_at(hwnd, rect, cx);
         rf_win::window::bring_to_front_quietly(hwnd);
         cx.update(|cx| {
             let _ = handle.update(cx, |v, window, cx| v.on_shown(dark, window, cx));
@@ -358,8 +360,8 @@ fn reposition_to(size: (f32, f32), cx: &mut App) {
         return;
     }
     cx.global_mut::<MenuHost>().rect = rect;
-    cx.spawn(async move |_| {
-        geo::show_at(hwnd, rect);
+    cx.spawn(async move |cx| {
+        super::popup_win::show_at(hwnd, rect, cx);
     })
     .detach();
 }
@@ -420,7 +422,7 @@ pub fn close(cause: CloseCause, cx: &mut App) {
             return;
         }
         let fg = rf_win::dock::foreground_root();
-        geo::hide(hwnd);
+        super::popup_win::hide(hwnd, cx);
         cx.update(|cx| {
             let _ = handle.update(cx, |v, _, cx| v.on_hidden(cx));
         });
@@ -457,7 +459,7 @@ impl MenuView {
     fn new(island: Rc<RefCell<IslandGlass>>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         MenuView {
             island,
-            hwnd: crate::look::window::hwnd_of(window),
+            hwnd: super::popup_win::hwnd_of(window),
             popup: None,
             _watch: None,
             shown: false,

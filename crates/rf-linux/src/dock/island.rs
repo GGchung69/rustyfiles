@@ -1,6 +1,6 @@
 //! The island windows on Linux: X11 window properties (dock type, always on top, skip taskbar, placement, visibility and
 //! struts) through a separate `x11rb` connection, plus the pure layer-shell placement helpers the Wayland window options use.
-//! On Wayland the surface is a layer-shell surface made by the app; its window handle is 0 here and the calls are safe no-ops.
+//! The app gives Wayland surfaces negative keys for local bookkeeping. Only positive XIDs reach X11.
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -70,6 +70,10 @@ fn remembered_rects() -> std::sync::MutexGuard<'static, HashMap<isize, Rect>> {
 
 pub fn remember(hwnd: isize, client: Rect) {
     remembered_rects().insert(hwnd, client);
+}
+
+pub fn forget(hwnd: isize) {
+    remembered_rects().remove(&hwnd);
 }
 
 pub fn remembered(hwnd: isize) -> Option<Rect> {
