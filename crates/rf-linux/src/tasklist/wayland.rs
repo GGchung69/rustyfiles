@@ -29,6 +29,17 @@ pub(crate) fn uses_wayland(wayland_display: Option<&OsStr>) -> bool {
     wayland_display.is_some_and(|v| !v.is_empty())
 }
 
+/// The dock needs a panel surface, not just a regular Wayland toplevel (#4875).
+/// Check the registry once, before GPUI starts. Never take its inherited socket.
+pub(super) fn has_layer_shell() -> Option<bool> {
+    if std::env::var_os("WAYLAND_SOCKET").is_some() {
+        return None;
+    }
+    let conn = Connection::connect_to_env().ok()?;
+    let (globals, _queue) = registry_queue_init::<State>(&conn).ok()?;
+    Some(globals.contents().with_list(|list| list.iter().any(|g| g.interface == "zwlr_layer_shell_v1")))
+}
+
 /// One open Wayland toplevel as the task list sees it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct WaylandWindow {

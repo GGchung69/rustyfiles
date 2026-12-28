@@ -27,8 +27,36 @@ impl MonitorInfo {
 
 static DISPLAYS: Mutex<Vec<super::monitors::Display>> = Mutex::new(Vec::new());
 
-/// Replaces the cached display list with what GPUI reported at dock start.
+type Screen = (Rect, Vec<super::monitors::Display>);
+static X11_SCREEN: std::sync::OnceLock<Screen> = std::sync::OnceLock::new();
+
+/// Read RandR and the desktop's work area before opening any dock windows or
+/// starting the UI. Our own strut must not shrink the next placement a second time.
+pub fn prepare_x11() {
+    if let Some(screen) = x11_screen() {
+        let _ = X11_SCREEN.set(screen);
+    }
+}
+
+// GPUI gives the X screen in logical pixels. X11 ConfigureWindow, pointer
+// positions and struts all use physical pixels, including under XWayland.
+fn screen_dpi(screen: Rect, logical: Rect) -> u32 {
+    if logical.width() <= 0 || screen.width() <= 0 {
+        return 96;
+    }
+    (96. * screen.width() as f32 / logical.width() as f32).round().max(1.) as u32
+}
+
 pub fn set_displays(mut list: Vec<super::monitors::Display>) {
+    if let Some((root, monitors)) = X11_SCREEN.get()
+        && let Some(display) = list.iter().find(|d| d.primary).or_else(|| list.first())
+    {
+        let dpi = screen_dpi(*root, display.info.rect);
+        list = monitors.clone();
+        for d in &mut list {
+            d.info.dpi = dpi;
+        }
+    }
     super::monitors::order(&mut list);
     *DISPLAYS.lock().unwrap_or_else(|p| p.into_inner()) = list;
 }
@@ -37,14 +65,11 @@ pub(crate) fn cached_displays() -> Vec<super::monitors::Display> {
     DISPLAYS.lock().unwrap_or_else(|p| p.into_inner()).clone()
 }
 
-fn wayland_session() -> bool {
-    std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty())
-}
-
-/// Reads the primary monitor from X11 when the app has reported none: RandR's primary active monitor, else the root window's
-/// geometry. On a Wayland session an empty cache is left empty: an X11 connection there would only be XWayland's view.
-fn x11_primary_monitor() -> Option<MonitorInfo> {
-    if wayland_session() || std::env::var_os("DISPLAY").is_none_or(|v| v.is_empty()) {
+/// Read the X screen and active RandR monitors. Fall back to the root window
+/// where the X server cannot enumerate individual outputs.
+fn x11_screen() -> Option<Screen> {
+    use super::monitors::Display;
+    if crate::tasklist::wayland_session() || std::env::var_os("DISPLAY").is_none_or(|v| v.is_empty()) {
         return None;
     }
     use x11rb::connection::Connection;
@@ -66,18 +91,26 @@ fn x11_primary_monitor() -> Option<MonitorInfo> {
         let (right, bottom) = (work.right.min(rect.right), work.bottom.min(rect.bottom));
         if right > left && bottom > top { Rect::new(left, top, right, bottom) } else { rect }
     };
-    if let Ok(cookie) = conn.randr_get_monitors(root, true)
-        && let Ok(reply) = cookie.reply()
-        && let Some(monitor) = reply.monitors.iter().find(|m| m.primary).or_else(|| reply.monitors.first())
-    {
-        let rect = Rect::from_xywh(monitor.x as i32, monitor.y as i32, monitor.width as i32, monitor.height as i32);
-        if rect.width() > 0 && rect.height() > 0 {
-            return Some(MonitorInfo { handle: monitor.name as isize, rect, work: work_for(rect), dpi: 96 });
+    let geom = conn.get_geometry(root).ok()?.reply().ok()?;
+    let screen = Rect::new(0, 0, geom.width as i32, geom.height as i32);
+    if screen.width() <= 0 || screen.height() <= 0 {
+        return None;
+    }
+    let mut monitors = Vec::new();
+    if let Ok(cookie) = conn.randr_get_monitors(root, true) && let Ok(reply) = cookie.reply() {
+        for m in reply.monitors.into_iter().filter(|m| m.width > 0 && m.height > 0) {
+            let rect = Rect::from_xywh(m.x as i32, m.y as i32, m.width as i32, m.height as i32);
+            let info = MonitorInfo { handle: m.name as isize, rect, work: work_for(rect), dpi: 96 };
+            monitors.push(Display { name: format!("x11-{}", m.name), info, primary: m.primary });
         }
     }
-    let geom = conn.get_geometry(root).ok()?.reply().ok()?;
-    let rect = Rect::new(0, 0, geom.width as i32, geom.height as i32);
-    (rect.width() > 0 && rect.height() > 0).then(|| MonitorInfo { handle: root as isize, rect, work: work_for(rect), dpi: 96 })
+    if monitors.is_empty() {
+        let info = MonitorInfo { handle: root as isize, rect: screen, work: work_for(screen), dpi: 96 };
+        monitors.push(Display { name: format!("x11-{root}"), info, primary: true });
+    } else if !monitors.iter().any(|d| d.primary) {
+        monitors[0].primary = true;
+    }
+    Some((screen, monitors))
 }
 
 /// The primary monitor now, from the display list the app reported, or from X11 when nothing was reported yet.
@@ -86,7 +119,8 @@ pub fn primary_monitor() -> Option<MonitorInfo> {
     if let Some(d) = displays.iter().find(|d| d.primary) {
         return Some(d.info);
     }
-    if displays.is_empty() { x11_primary_monitor() } else { None }
+    if !displays.is_empty() { return None }
+    x11_screen()?.1.into_iter().find(|d| d.primary).map(|d| d.info)
 }
 
 /// What changed on the system, for the dock to react to.
@@ -185,6 +219,15 @@ pub(super) fn aware_thread() {}
 mod tests {
     use super::*;
     use crate::dock::layout::Rect;
+
+    #[test]
+    fn x11_dpi_uses_the_whole_logical_screen_even_with_multiple_monitors() {
+        let rect = |w, h| Rect::new(0, 0, w, h);
+        assert_eq!(screen_dpi(rect(1500, 900), rect(819, 491)), 176);
+        assert_eq!(screen_dpi(rect(3840, 1080), rect(2560, 720)), 144);
+        assert_eq!(screen_dpi(rect(1920, 1080), rect(1920, 1080)), 96);
+        assert_eq!(screen_dpi(rect(1920, 1080), rect(0, 0)), 96);
+    }
 
     fn reported() -> Vec<(String, Rect, Rect, bool)> {
         vec![

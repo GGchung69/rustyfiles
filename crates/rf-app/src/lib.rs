@@ -1538,7 +1538,10 @@ fn run_ui(interface: rf_ui::Interface, launch: impl FnOnce(&mut App) + 'static) 
     // (before the first swap chain of the process, or it does nothing: issue 6053)
     #[cfg(windows)]
     rf_win::vblank::follow_real_rate();
-    gpui_platform::application().with_assets(rf_ui::IconAssets).run(move |cx| {
+    let app = gpui_platform::application();
+    #[cfg(target_os = "linux")]
+    let app = if background::DOCK_PROCESS.load(std::sync::atomic::Ordering::Relaxed) { xwayland::dock_application(app) } else { app };
+    app.with_assets(rf_ui::IconAssets).run(move |cx| {
         // (the shell's launches go off this thread: see rf_win::shell::off_ui)
         rf_win::shell::mark_ui_thread();
         start_mark("app running");

@@ -8,7 +8,7 @@ use rf_win::dock::{Rect, hit, layout::DockEdge};
 use super::host::Kind;
 
 pub(super) fn wayland() -> bool {
-    std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty())
+    rf_win::tasklist::wayland_session()
 }
 
 /// Two outputs can report identical bounds. Select the output by its GPUI id, even if it

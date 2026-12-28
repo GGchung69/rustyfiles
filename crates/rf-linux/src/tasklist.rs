@@ -10,12 +10,12 @@ use std::time::Duration;
 use crossbeam_channel::{RecvTimeoutError, Sender};
 
 mod wayland;
+mod x11;
 
 /// Called by the dock's background quit hook. No thread or bus is opened on other desktops.
 pub fn stop_dock() {
     wayland::stop_script();
 }
-mod x11;
 
 /// One taskbar button's window, as the dock sees it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -141,8 +141,17 @@ pub fn tasks() -> Vec<Task> {
     tasks_on(false)
 }
 
-fn wayland_session() -> bool {
-    wayland::uses_wayland(std::env::var_os("WAYLAND_DISPLAY").as_deref())
+static XWAYLAND_DOCK: OnceLock<bool> = OnceLock::new();
+
+/// Called only by the dock process before its first window, when both display
+/// servers are present. An XWayland dock must use the X11 task list and geometry
+/// too. Keep the original environment for the applications it launches.
+pub fn dock_needs_xwayland() -> bool {
+    *XWAYLAND_DOCK.get_or_init(|| wayland::has_layer_shell() == Some(false))
+}
+
+pub fn wayland_session() -> bool {
+    !XWAYLAND_DOCK.get().copied().unwrap_or(false) && wayland::uses_wayland(std::env::var_os("WAYLAND_DISPLAY").as_deref())
 }
 
 /// One read of the current backend's window list: tasks, their X11 `WM_CLASS` map (empty on Wayland) and the foreground id.
