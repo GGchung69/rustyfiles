@@ -1147,6 +1147,7 @@ pub mod dialogs {
     // GNOME, KDE Plasma, Xfce, Cinnamon, MATE and LXQt read at sign-in. It opens a window: with no tray icon on Linux yet, a start
     // in the background (`--background`, Windows') would leave nothing to see.
     const AUTOSTART_FILE: &str = "com.rustyfiles.linux.desktop";
+    const DOCK_AUTOSTART_FILE: &str = "com.rustyfiles.linux.dock.desktop";
 
     fn autostart_path() -> Option<PathBuf> {
         dirs::config_dir().map(|d| d.join("autostart").join(AUTOSTART_FILE))
@@ -1178,10 +1179,11 @@ pub mod dialogs {
         Some(quoted.replace('\\', "\\\\").replace('%', "%%"))
     }
 
-    fn autostart_entry(exe: &Path) -> anyhow::Result<String> {
+    fn autostart_entry(exe: &Path, dock: bool) -> anyhow::Result<String> {
+        let (name, args) = if dock { ("rustyfiles Dock", " --dock") } else { ("rustyfiles", "") };
         let exec = exec_arg(exe).ok_or_else(|| anyhow::anyhow!("the program's path cannot go in an autostart entry: {}", exe.display()))?;
         Ok(format!(
-            "[Desktop Entry]\nType=Application\nName=rustyfiles\nExec={exec}\nIcon=rustyfiles\nTerminal=false\nX-GNOME-Autostart-enabled=true\n"
+            "[Desktop Entry]\nType=Application\nName={name}\nExec={exec}{args}\nIcon=rustyfiles\nTerminal=false\nX-GNOME-Autostart-enabled=true\n"
         ))
     }
 
@@ -1191,17 +1193,35 @@ pub mod dialogs {
     pub fn starts_with_windows_as(_name: &str) -> bool { false }
     pub fn set_start_with_windows(exe: &Path, on: bool) -> anyhow::Result<()> {
         let path = autostart_path().ok_or_else(|| anyhow::anyhow!("no configuration folder"))?;
+        write_autostart(path, exe, on, false)
+    }
+
+    /// Starting the Dock at sign-in must not open a file manager window or change the
+    /// separate "Open rustyfiles at sign-in" setting (#4875).
+    pub fn set_dock_autostart(on: bool) -> anyhow::Result<()> {
+        let config = dirs::config_dir().ok_or_else(|| anyhow::anyhow!("no configuration folder"))?;
+        // A portable test profile must not register itself for the user's next session.
+        if let Some(dir) = std::env::var_os("RUSTYFILES_CONFIG_DIR").filter(|d| !d.is_empty())
+            && Path::new(&dir) != config.join("rustyfiles")
+        {
+            return Ok(());
+        }
+        let exe = crate::package::launch_path(&std::env::current_exe()?);
+        write_autostart(config.join("autostart").join(DOCK_AUTOSTART_FILE), &exe, on, true)
+    }
+
+    fn write_autostart(path: PathBuf, exe: &Path, on: bool, dock: bool) -> anyhow::Result<()> {
         if !on {
             return match std::fs::remove_file(&path) {
                 Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(anyhow::anyhow!("{}: {e}", path.display())),
                 _ => Ok(()),
             };
         }
-        let text = autostart_entry(exe)?;
+        let text = autostart_entry(exe, dock)?;
         let dir = path.parent().ok_or_else(|| anyhow::anyhow!("no autostart folder"))?;
         std::fs::create_dir_all(dir).map_err(|e| anyhow::anyhow!("{}: {e}", dir.display()))?;
         // (written beside it and renamed: a sign-in never reads half an entry)
-        let part = dir.join(format!(".{AUTOSTART_FILE}.part"));
+        let part = path.with_extension("desktop.part");
         std::fs::write(&part, text).and_then(|()| std::fs::rename(&part, &path)).map_err(|e| {
             let _ = std::fs::remove_file(&part);
             anyhow::anyhow!("{}: {e}", path.display())
@@ -1222,8 +1242,32 @@ pub mod dialogs {
         }
 
         #[test]
+        fn dock_sign_in_does_not_change_the_file_manager_entry() {
+            let root = std::env::temp_dir().join(format!("rf-dock-sign-in-{}", std::process::id()));
+            std::fs::create_dir(&root).unwrap();
+            let exe = Path::new("/opt/Test tools/rusty%files.AppImage");
+            let app = root.join(AUTOSTART_FILE);
+            let dock = root.join(DOCK_AUTOSTART_FILE);
+            write_autostart(app.clone(), exe, true, false).unwrap();
+            let original = std::fs::read_to_string(&app).unwrap();
+            assert!(!original.contains("--dock"));
+            write_autostart(dock.clone(), exe, true, true).unwrap();
+            let entry = std::fs::read_to_string(&dock).unwrap();
+            assert!(entry.contains("\nExec=\"/opt/Test tools/rusty%%files.AppImage\" --dock\n"));
+            assert!(autostart_is_on(&entry));
+            assert!(write_autostart(dock.clone(), Path::new("/bad\npath"), true, true).is_err());
+            assert_eq!(std::fs::read_to_string(&dock).unwrap(), entry);
+            write_autostart(dock.clone(), exe, false, true).unwrap();
+            write_autostart(dock.clone(), exe, false, true).unwrap();
+            assert!(!dock.exists());
+            assert_eq!(std::fs::read_to_string(&app).unwrap(), original);
+            std::fs::remove_file(app).unwrap();
+            std::fs::remove_dir(root).unwrap();
+        }
+
+        #[test]
         fn the_entry_says_whether_it_starts_the_app() {
-            let entry = autostart_entry(Path::new("/opt/rustyfiles/rustyfiles")).unwrap();
+            let entry = autostart_entry(Path::new("/opt/rustyfiles/rustyfiles"), false).unwrap();
             assert!(entry.starts_with("[Desktop Entry]\n") && entry.contains("\nExec=\"/opt/rustyfiles/rustyfiles\"\n"));
             assert!(autostart_is_on(&entry));
             assert!(!autostart_is_on(&entry.replace("X-GNOME-Autostart-enabled=true", "X-GNOME-Autostart-enabled=false")));

@@ -15,7 +15,7 @@ mod xwayland;
 pub use linux_stubs::{shell, video_thumb};
 #[cfg(target_os = "linux")]
 pub(crate) use linux_stubs::{
-    admin_helper, convert_video_helper, cursor_blur, desktop_page, dock_page, fast_start, glass,
+    admin_helper, convert_video_helper, cursor_blur, desktop_page, fast_start, glass,
     glass_watch, gpui_platform_windows, installer, picker, seer, shell_view, shellless, snip,
     taskbar_preview, update_splash, video_thumb_helper,
 };
@@ -76,7 +76,6 @@ mod disk_usage;
 pub mod dock;
 #[cfg(windows)]
 mod desktop_page;
-#[cfg(windows)]
 mod dock_page;
 mod fluent_menu;
 mod flyout;

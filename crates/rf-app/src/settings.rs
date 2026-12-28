@@ -368,7 +368,13 @@ pub fn update(cx: &mut App, f: impl FnOnce(&mut Settings)) {
     }
     let icon_pack_changed = s.icon_theme != old.icon_theme || s.icon_theme_pack != old.icon_theme_pack || s.theme_folder != old.theme_folder;
     let theme_changed = s.theme != old.theme;
+    #[cfg(target_os = "linux")]
+    let dock_changed = s.dock_enabled != old.dock_enabled && !crate::background::side_process();
     s.save_in_background(move |s| {
+        #[cfg(target_os = "linux")]
+        if dock_changed && let Err(e) = rf_win::dialogs::set_dock_autostart(s.dock_enabled) {
+            log::warn!("dock: could not change the sign-in entry: {e}");
+        }
         // after the save, or DirectLook reads the old value (two tray icons once background mode was turned on)
         if directlook_reload {
             crate::look::ipc::send(crate::look::ipc::Msg::Reload, false);

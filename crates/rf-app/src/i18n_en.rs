@@ -3375,6 +3375,7 @@ pub const EN: &[(&str, &str)] = &[
     ("tepsi simgeleri", "tray icons"),
     ("ses ve medya tuşları", "volume and media keys"),
     ("rustyfiles Dock'unu kullan", "Use the rustyfiles Dock"),
+    ("Dock, oturum açtığınızda kendiliğinden başlar.", "The Dock starts automatically when you sign in."),
     ("Başlat, arama ve denetim merkeziyle ekranın altında üç yüzen ada.\nKendi masaüstümüz (duvar kâğıdı ve simgeler), Explorer'ınkinin üstünde.\nProgramların tepsi simgeleri Dock'ta.\nDock çalıştığı sürece Windows görev çubuğu gizlenir; Dock durunca geri gelir.\nWindows tuşu ve Alt+Tab, Windows'unkini değil rustyfiles'ınkini açar.", "Three floating islands at the bottom of the screen, with Start, search and the control centre.\nOur own desktop (wallpaper and icons), over Explorer's.\nThe programs' tray icons are in the Dock.\nWhile the Dock runs, Windows' taskbar is hidden; it comes back when the Dock stops.\nThe Windows key and Alt+Tab open rustyfiles' Start and switcher, not Windows'."),
     ("Masaüstü Dock'la birlikte gelir: açıp kapatmak için Dock sayfasındaki Dock anahtarı kullanılır. Dock olmadan yalnızca masaüstü için aşağıdaki anahtar açılır.", "The desktop comes with the Dock: turn it on or off with the Dock switch on the Dock page. For the desktop on its own, without the Dock, turn on the switch below."),
     ("Görev çubuğu gizlenemedi: rustyfiles-shellguard.exe program dosyasının yanında bulunamadı.", "The taskbar could not be hidden: rustyfiles-shellguard.exe was not found next to the program."),

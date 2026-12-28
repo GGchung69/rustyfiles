@@ -803,14 +803,14 @@ fn build_page(page: Page, p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyEle
         Page::Dock => {
             let s = &*crate::dock_page::as_the_dock_is(s);
             let size = crate::dock::size_slider::control(p, s, cx);
-            let side = crate::dock::side_card::card(p, s, cx);
-            let opacity = crate::dock_page::opacity_slider(p, s, cx);
+            let side = cfg!(windows).then(|| crate::dock::side_card::card(p, s, cx));
+            let opacity = cfg!(windows).then(|| crate::dock_page::opacity_slider(p, s, cx));
             // a part of the dock that could not start tells the page so (a look in the background; not while the search builds pages)
-            if !collecting() {
+            if cfg!(windows) && !collecting() {
                 crate::dock::parts_status::poll(cx);
             }
             // (the weather-from-position card is part of the page, directly under the weather city's row: `dock_page::page`)
-            crate::dock_page::page(p, s, Some(size), Some(side), Some(opacity))
+            crate::dock_page::page(p, s, Some(size), side, opacity)
         }
         Page::Desktop => crate::desktop_page::page(p, s),
         Page::Layout => layout(p, s, cx),
@@ -10705,6 +10705,14 @@ mod search_tests {
             let p = Palette::light();
             let s = Settings { dock_enabled: true, ..Default::default() };
             let titles: Vec<String> = noted_on_the_dock_page(&s, &p).into_iter().map(|f| f.title).collect();
+            if cfg!(target_os = "linux") {
+                // Linux has neither the weather provider nor Windows location permissions.
+                assert!(!titles.iter().any(|t| t == "Hava durumu şehri" || t == "Konumumu kullan"));
+                for entry in crate::dock_page::entries() {
+                    assert!(titles.iter().any(|t| t == entry.title), "missing {}", entry.field);
+                }
+                return;
+            }
             let city = titles.iter().position(|t| t == "Hava durumu şehri").expect("the city row");
             assert_eq!(titles.get(city + 1).map(String::as_str), Some("Konumumu kullan"), "{titles:?}");
             // and it is in the left island's section, not after the last one: the next row after it is the middle island's first
@@ -10840,7 +10848,7 @@ mod search_tests {
         });
     }
 
-    // Linux has no Dock settings entries to search (#5071).
+    // This also checks the Windows shell controls and the desktop integration.
     #[cfg(windows)]
     #[test]
     fn the_dock_page_follows_the_look_page_and_the_search_finds_every_dock_setting_on_it() {

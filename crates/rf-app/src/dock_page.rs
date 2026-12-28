@@ -167,6 +167,28 @@ pub(crate) fn intro() -> &'static str {
 
 /// Every dock setting that has a control, in the order of the page.
 pub(crate) fn entries() -> Vec<Entry> {
+    // The same table drives navigation, search and reset. Only offer controls that the
+    // Linux islands implement. The desktop, global shortcuts and Alt+Tab belong to the compositor.
+    let mut all = catalog();
+    if cfg!(target_os = "linux") {
+        all.retain(|e| matches!(e.field,
+            "dock_enabled" | "dock_size" | "dock_position" | "dock_all_monitors" | "dock_reserve"
+            | "dock_corner_radius" | "dock_icon_gap" | "dock_magnify" | "dock_lock_icons"
+            | "dock_start_size" | "dock_start_app_overview" | "dock_search"
+            | "dock_hover_previews" | "dock_preview_size" | "dock_preview_close_ms"
+            | "dock_hide_recycle_bin" | "dock_hide_downloads" | "dock_running_divider"
+            | "dock_clock_seconds" | "dock_clock_hide_date" | "dock_calendar_weeks"
+            | "dock_battery_level" | "dock_battery_block"
+        ));
+        if let Some(switch) = all.iter_mut().find(|e| e.field == "dock_enabled") {
+            switch.desc = Some(t!("Dock, oturum açtığınızda kendiliğinden başlar."));
+        }
+    }
+    all
+}
+
+/// All controls, including the shell and taskbar controls available only on Windows.
+fn catalog() -> Vec<Entry> {
     let mut all = dock_rows();
     all.extend(look_rows());
     all.extend(start_rows());
@@ -1696,6 +1718,7 @@ pub(crate) fn page(p: &Palette, s: &Settings, size_slider: Option<AnyElement>, s
             }
             // what the one switch brings, each part with its own switch mirrored from its home (design 1.3.1, 6.1, M28): where the
             // file holds a part off, its switch shows it off (the "Turn all on" line these replace)
+            #[cfg(windows)]
             if e.field == "dock_enabled" {
                 out.extend(takes_over(p, s, shell_holds_dock));
             }
@@ -1740,7 +1763,7 @@ pub(crate) fn rows_of(p: &Palette, s: &Settings, sec: Section) -> Vec<AnyElement
 /// Whether a running Dock draws HyperGlass with these settings (its islands are glass): what the Glass page asks before it dims the
 /// HyperGlass sliders, which the Dock reads too. Here so that the Dock's fields are read by this table's code alone.
 pub(crate) fn draws_glass(s: &Settings) -> bool {
-    Needs::Glass.met(s)
+    cfg!(windows) && Needs::Glass.met(s)
 }
 
 /// The shell session does not change before sign-out. Cache the answer so drawing Settings does not scan processes each time.
@@ -2566,6 +2589,7 @@ pub(crate) fn run_mode_words(s: &Settings) -> &'static str {
     // mode says "Dock beside Explorer", issue 6009)
     match crate::shell::live::current().unwrap_or_else(rf_win::shellhost::mode::detect) {
         rf_win::shellhost::mode::ShellMode::Shell => "shell mode",
+        _ if cfg!(target_os = "linux") && s.dock_enabled => "Linux Dock",
         _ if s.dock_enabled => "Dock beside Explorer",
         _ => "file manager",
     }
@@ -2575,8 +2599,11 @@ pub(crate) fn run_mode_words(s: &Settings) -> &'static str {
 mod tests {
     use std::collections::HashSet;
 
+    // Exercise the complete settings schema on both systems. Rendering, search and reset
+    // use the controls available on the current system (super::entries).
+    use super::catalog as entries;
     // Explicit imports keep GPUI's test attribute from shadowing #[test].
-    use super::{Control, Entry, Needs, RowState, Section, apps_where_choices, city_line, entries, group_heading, grouped, intro, magnify_choices, maximized_backdrop_choices, page, reset_entry, row_menu, row_state, search_choices, value_words, while_turkish};
+    use super::{Control, Entry, Needs, RowState, Section, apps_where_choices, city_line, group_heading, grouped, intro, magnify_choices, maximized_backdrop_choices, page, reset_entry, row_menu, row_state, search_choices, value_words, while_turkish};
     use crate::settings_spec::{Changes, changed_tip, path_words, reset_label};
     use crate::dock::parts::{self, Part};
     use crate::dock::size_pref::DockSizePref;
@@ -2646,6 +2673,13 @@ mod tests {
         let d = Settings::default();
         let dock: Vec<&str> = entries().iter().map(|e| e.field).collect();
         let desktop: Vec<&str> = crate::desktop_page::entries().iter().map(|e| e.field).collect();
+        if cfg!(target_os = "linux") {
+            for p in Part::ALL {
+                assert!(!desktop.contains(&p.field()));
+                assert!(super::switch_of(&d, p.field()).is_none(), "{p:?} belongs to the Windows shell");
+            }
+            return;
+        }
         for p in Part::ALL {
             let f = p.field();
             let homes = dock.iter().filter(|x| **x == f).count() + desktop.iter().filter(|x| **x == f).count();
@@ -3094,8 +3128,12 @@ mod tests {
         // and that one field gives one line, the style's
         let s = Settings { dock_maximized_backdrop: crate::settings::DockMaximizedBackdrop::Blur, ..Default::default() };
         let rows = super::changed_rows(&s);
-        assert_eq!(rows.len(), 1, "{:?}", rows.iter().map(|r| r.0).collect::<Vec<_>>());
-        assert_eq!(rows[0].3, ["dock_backdrop_always", IN_TWO_ROWS, "dock_unified"]);
+        if cfg!(target_os = "linux") {
+            assert!(rows.is_empty(), "a Windows-only backdrop change has no Linux control");
+        } else {
+            assert_eq!(rows.len(), 1, "{:?}", rows.iter().map(|r| r.0).collect::<Vec<_>>());
+            assert_eq!(rows[0].3, ["dock_backdrop_always", IN_TWO_ROWS, "dock_unified"]);
+        }
     }
 
     /// The menu of a row: its default in words where a word says it, no reset for the Dock switch the shell holds on, and the path
@@ -3280,16 +3318,40 @@ mod tests {
         let s = Settings { dock_enabled: true, ..Default::default() };
         // (the HyperTask add-on's row is drawn on its add-on page, the two shell keys on Shortcuts everywhere, not on the Dock's; a
         // section that opens with a group shows that group's heading instead of its own)
+        let all = super::entries();
         let dock_pages = |e: &Entry| !matches!(e.section, Section::HyperTask | Section::Keys);
         let sections = grouped(&all).iter().filter(|(sec, rows)| !matches!(sec, Section::HyperTask | Section::Keys) && group_heading(rows[0].field).is_none()).count() + all.iter().filter(|e| group_heading(e.field).is_some()).count();
         let all: Vec<Entry> = all.into_iter().filter(dock_pages).collect();
         // (+ "What the Dock takes over": its heading and its card under the one switch, M28; + the card of the icons' menu rows;
         // + the Glass section's line under its heading)
-        let extras = 2 + crate::dock::weather_card::cards(&p, &s).len() + 3 + 1;
+        let extras = if cfg!(windows) { 2 + crate::dock::weather_card::cards(&p, &s).len() + 3 + 1 } else { 0 };
         let ungrouped = 1 + sections + all.len() + extras;
         assert_eq!(page(&p, &s, None, None, None).len(), ungrouped, "every entry is a row of its own: the style is no longer drawn inside the backdrop's card");
         let off = Settings { dock_enabled: false, ..Default::default() };
-        let off_extras = 2 + crate::dock::weather_card::cards(&p, &off).len() + 3 + 1;
+        let off_extras = if cfg!(windows) { 2 + crate::dock::weather_card::cards(&p, &off).len() + 3 + 1 } else { 0 };
         assert_eq!(page(&p, &off, None, None, None).len(), 1 + sections + all.len() + off_extras);
     }
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_shows_the_session_switch_and_only_the_working_dock_pages() {
+        let rows = super::entries();
+        let sections: Vec<_> = grouped(&rows).into_iter().map(|(section, _)| section).collect();
+        assert_eq!(sections, [Section::Dock, Section::Look, Section::Start, Section::Apps, Section::Tray]);
+        assert!(rows.iter().all(|e| crate::settings_nav::on_this_system(e.section.sub())));
+        assert!(rows.iter().all(|e| !matches!(e.field, "dock_windows_font" | "dock_tray_all_icons" | "dock_win_search")));
+        let mut s = Settings::default();
+        let [switch] = rows.iter().filter(|e| e.field == "dock_enabled").collect::<Vec<_>>()[..] else { panic!("one switch") };
+        let Control::Switch(get, set) = switch.control else { panic!("the session switch") };
+        assert!(!get(&s));
+        set(&mut s, true);
+        assert!(get(&s));
+        assert!(super::changed_rows(&s).iter().any(|r| r.3.contains(&"dock_enabled")));
+        assert!(!get(&super::reset_field(&s, "dock_enabled").unwrap()));
+        while_turkish(|| {
+            let rows = super::entries();
+            let desc = rows.iter().find(|e| e.field == "dock_enabled").unwrap().desc.unwrap();
+            assert!(crate::i18n_en::EN.iter().any(|&(k, text)| k == desc && text.contains("sign in")));
+        });
+    }
+
 }
