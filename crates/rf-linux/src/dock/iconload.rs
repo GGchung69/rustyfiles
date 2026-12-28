@@ -4,7 +4,7 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
+use std::sync::LazyLock;
 
 use anyhow::Context as _;
 
@@ -368,23 +368,14 @@ fn rgba_to_bgra(img: image::RgbaImage) -> Bgra {
 fn decode_svg(bytes: &[u8], need: u32) -> anyhow::Result<Bgra> {
     use resvg::{tiny_skia, usvg};
     anyhow::ensure!((1..=MAX_ICON_SIDE).contains(&need), "icon size {need} out of range");
-    let mut opt = usvg::Options::default();
-    // An icon file from the theme or a desktop entry must not make the decoder open local files through <image href>.
-    opt.image_href_resolver = usvg::ImageHrefResolver {
-        resolve_data: usvg::ImageHrefResolver::default_data_resolver(),
-        resolve_string: Box::new(|_, _| None),
-    };
+    // A desktop entry or icon theme must not open local files through <image href> (#4875).
+    static FONTS: LazyLock<usvg::FontdbResolver> = LazyLock::new(usvg::FontdbResolver::system);
+    let mut resolvers = usvg::Resolvers::default();
+    resolvers.image_href.resolve_string = Box::new(|_, _, _| None);
     if bytes.windows(5).any(|w| w == b"<text") {
-        static FONTS: OnceLock<Arc<usvg::fontdb::Database>> = OnceLock::new();
-        opt.fontdb = FONTS
-            .get_or_init(|| {
-                let mut db = usvg::fontdb::Database::new();
-                db.load_system_fonts();
-                Arc::new(db)
-            })
-            .clone();
+        resolvers.font = &*FONTS;
     }
-    let tree = usvg::Tree::from_data(bytes, &opt).map_err(|e| anyhow::anyhow!("bad SVG: {e}"))?;
+    let tree = usvg::Tree::from_data(bytes, &usvg::Options::default(), &resolvers).map_err(|e| anyhow::anyhow!("bad SVG: {e}"))?;
     let size = tree.size();
     let (w, h) = (size.width().max(1.0), size.height().max(1.0));
     let scale = need as f32 / w.max(h);
@@ -620,6 +611,20 @@ mod tests {
         );
         let from_path = load_one_in(&[IconSource::Packaged("rf-dock-own.desktop".into())], 32, &env).unwrap();
         assert_eq!(center(&from_path)[0] > 180, true, "blue is in the first BGRA byte");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn an_svg_cannot_embed_a_local_file() {
+        let root = scratch("svg-href");
+        let picture = root.join("private.png");
+        solid_png(&picture, 16, [255, 0, 0, 255]);
+        let svg = format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="16" height="16"><image width="16" height="16" xlink:href="{}"/></svg>"#,
+            picture.display(),
+        );
+        let icon = decode_svg(svg.as_bytes(), 16).unwrap();
+        assert!(icon.data.iter().all(|&b| b == 0));
         let _ = std::fs::remove_dir_all(&root);
     }
 
