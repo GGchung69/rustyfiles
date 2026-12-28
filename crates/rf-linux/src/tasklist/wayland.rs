@@ -3,10 +3,10 @@
 //! One background thread owns the Wayland connection and event queue: it binds `zwlr_foreign_toplevel_manager_v1` and
 //! `wl_seat`, applies the toplevel title/app_id/state/done/closed events to a live list and publishes a copy for the task
 //! list; requests (activate, minimize, close) arrive on a channel. When the compositor has no such global, or the connection
-//! fails, the list stays empty. On Plasma 6 the Dock can instead ask KWin's scripting API.
+//! fails, the list stays empty. Plasma uses KWin scripting. On GNOME, an optional extension supplements XWayland.
 
-mod kwin;
-pub(super) use kwin::stop as stop_script;
+mod bridge;
+pub(super) use bridge::stop as stop_script;
 
 use std::collections::HashMap;
 use std::ffi::OsStr;
@@ -300,13 +300,16 @@ fn run(
     shared: Arc<Mutex<HashMap<u32, WaylandWindow>>>,
     commands: Receiver<WaylandCommand>,
 ) -> anyhow::Result<()> {
+    if super::gnome_dock() {
+        return bridge::run(shared, commands, true);
+    }
     let conn = Connection::connect_to_env().map_err(|e| anyhow::anyhow!("Wayland connect: {e}"))?;
     let (globals, mut event_queue) = registry_queue_init::<State>(&conn).map_err(|e| anyhow::anyhow!("Wayland registry: {e}"))?;
     let qh = event_queue.handle();
     let manager: ZwlrForeignToplevelManagerV1 = match globals.bind(&qh, 1..=3, ()) {
         Ok(manager) => manager,
         Err(_) if crate::kio::on_kde() && std::env::args_os().nth(1).as_deref() == Some(OsStr::new("--dock")) => {
-            return kwin::run(shared, commands);
+            return bridge::run(shared, commands, false);
         }
         Err(e) => anyhow::bail!("no zwlr_foreign_toplevel_manager_v1: {e}"),
     };

@@ -1,6 +1,6 @@
-//! A session-only KWin 6 script for Plasma's task list (#4875). KWin does not expose
-//! wlr-foreign-toplevel. Its scripting API supplies window notifications and lets the
-//! user activate, minimize and close normal windows. No persistent plugin or global key.
+//! Plasma's session-only KWin script and an optional GNOME Shell extension (#4875).
+//! The compositor sends snapshots to this process and waits for the next action.
+//! Never accept a window list from a different owner of a well-known bus name.
 use super::{WaylandCommand, WaylandWindow};
 use crate::dbus::{FLAG_NO_REPLY_EXPECTED, MSG_METHOD_CALL, Message, Reader, SessionBus, Writer, read_message};
 use anyhow::{Context, Result, ensure};
@@ -31,7 +31,7 @@ fn windows(json: &str) -> Result<HashMap<u32, WaylandWindow>> {
     let rows: Vec<Row> = serde_json::from_str(json)?;
     let mut out = HashMap::with_capacity(rows.len());
     for row in rows {
-        ensure!(row.id != 0 && !out.contains_key(&row.id), "invalid KWin window id");
+        ensure!(row.id != 0 && row.id < super::super::NATIVE as u32 && !out.contains_key(&row.id), "invalid window id");
         out.insert(row.id, WaylandWindow {
             id: row.id as isize,
             title: row.title,
@@ -103,6 +103,20 @@ fn load(bus: &mut SessionBus, name: &str) -> Result<String> {
     result
 }
 
+// The optional extension watches this name. Only the unique owner of
+// org.gnome.Shell can send updates, and no script is loaded into GNOME.
+fn watch_gnome(bus: &mut SessionBus) -> Result<String> {
+    let mut args = Writer::new();
+    args.string("org.gnome.Shell");
+    let serial = bus.send_call("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus",
+        "GetNameOwner", Some("s"), &args.into_bytes())?;
+    let owner = bus.wait_reply(serial)?;
+    let name = Reader::new(&owner.body, owner.le).string().context("no GNOME Shell owner")?;
+    ensure!(name.starts_with(':'), "expected a unique GNOME Shell name");
+    ensure!(bus.request_name("com.rustyfiles.LinuxDock", 4)? == 1, "dock name already taken");
+    Ok(name.to_owned())
+}
+
 fn reply(bus: &mut SessionBus, owner: &str, serial: u32, (word, id): (&str, u32)) -> Result<()> {
     let mut args = Writer::new();
     args.string(word);
@@ -111,7 +125,7 @@ fn reply(bus: &mut SessionBus, owner: &str, serial: u32, (word, id): (&str, u32)
     Ok(())
 }
 
-fn serve(bus: &mut SessionBus, owner: &str, shared: &Windows, commands: &Receiver<WaylandCommand>, stop: Receiver<()>) -> Result<()> {
+fn serve(bus: &mut SessionBus, owner: &str, shared: &Windows, commands: &Receiver<WaylandCommand>, stop: Receiver<()>, gnome: bool) -> Result<()> {
     // Read independently so incoming window changes and clicks both wake this worker.
     // With the desktop idle the only traffic is a keepalive every few seconds.
     let mut stream = bus.stream.try_clone()?;
@@ -120,7 +134,7 @@ fn serve(bus: &mut SessionBus, owner: &str, shared: &Windows, commands: &Receive
     for message in bus.pending.drain(..) {
         tx.try_send(message).map_err(|_| anyhow::anyhow!("too many pending D-Bus requests"))?;
     }
-    std::thread::Builder::new().name("rf-kwin-events".into()).spawn(move || {
+    std::thread::Builder::new().name("rf-dock-events".into()).spawn(move || {
         while let Ok(message) = read_message(&mut stream) {
             if tx.send(message).is_err() { break }
         }
@@ -128,7 +142,7 @@ fn serve(bus: &mut SessionBus, owner: &str, shared: &Windows, commands: &Receive
     let tick = crossbeam_channel::tick(Duration::from_secs(4));
     let never = crossbeam_channel::never();
     let mut next = None;
-    let mut seen = Instant::now();
+    let mut seen = (!gnome).then(Instant::now);
     loop {
         let ready = if next.is_some() { commands } else { &never };
         crossbeam_channel::select! {
@@ -147,7 +161,7 @@ fn serve(bus: &mut SessionBus, owner: &str, shared: &Windows, commands: &Receive
                 }
                 match m.member.as_deref() {
                     Some("Windows") => {
-                        let json = Reader::new(&m.body, m.le).string().context("missing KWin window list")?;
+                        let json = Reader::new(&m.body, m.le).string().context("missing window list")?;
                         let updated = windows(json)?;
                         *shared.lock().unwrap_or_else(|p| p.into_inner()) = updated;
                         if m.flags & FLAG_NO_REPLY_EXPECTED == 0 {
@@ -156,7 +170,15 @@ fn serve(bus: &mut SessionBus, owner: &str, shared: &Windows, commands: &Receive
                     }
                     Some("Next") if next.is_none() => {
                         next = Some(m.serial);
-                        seen = Instant::now();
+                        seen = Some(Instant::now());
+                    }
+                    Some("Detached") if gnome => {
+                        shared.lock().unwrap_or_else(|p| p.into_inner()).clear();
+                        seen = None;
+                        next = None;
+                        if m.flags & FLAG_NO_REPLY_EXPECTED == 0 {
+                            bus.send_reply(m.serial, Some(owner), None, &[])?;
+                        }
                     }
                     _ => {}
                 }
@@ -167,7 +189,12 @@ fn serve(bus: &mut SessionBus, owner: &str, shared: &Windows, commands: &Receive
                 }
             }
             recv(tick) -> _ => {
-                ensure!(seen.elapsed() < Duration::from_secs(15), "KWin script stopped");
+                if seen.is_some_and(|t| t.elapsed() >= Duration::from_secs(15)) {
+                    ensure!(gnome, "KWin script stopped");
+                    shared.lock().unwrap_or_else(|p| p.into_inner()).clear();
+                    seen = None;
+                    next = None;
+                }
                 if let Some(serial) = next.take() {
                     reply(bus, owner, serial, action(None))?;
                 }
@@ -186,16 +213,16 @@ pub(crate) fn stop() {
     }
 }
 
-pub(super) fn run(shared: Windows, commands: Receiver<WaylandCommand>) -> Result<()> {
+pub(super) fn run(shared: Windows, commands: Receiver<WaylandCommand>, gnome: bool) -> Result<()> {
     let mut bus = SessionBus::connect()?;
     let name = format!("rustyfiles-dock-{}", std::process::id());
-    let owner = load(&mut bus, &name)?;
+    let owner = if gnome { watch_gnome(&mut bus)? } else { load(&mut bus, &name)? };
     let (request, stop) = crossbeam_channel::bounded(1);
     let (finish, done) = crossbeam_channel::bounded(1);
     let _ = STOP.set((request, done));
-    let result = serve(&mut bus, &owner, &shared, &commands, stop);
+    let result = serve(&mut bus, &owner, &shared, &commands, stop, gnome);
     shared.lock().unwrap_or_else(|p| p.into_inner()).clear();
-    unload(&mut bus, &owner, &name);
+    if !gnome { unload(&mut bus, &owner, &name) }
     let _ = bus.stream.shutdown(std::net::Shutdown::Both);
     let _ = finish.try_send(());
     result
@@ -232,6 +259,7 @@ mod tests {
         assert!(windows("garbage").is_err());
         let row = |id| format!(r#"{{"id":{id},"title":"x","app":"x","active":false,"minimized":false}}"#);
         assert!(windows(&format!("[{}]", row(0))).is_err());
+        assert!(windows(&format!("[{}]", row(1 << 30))).is_err());
         assert!(windows(&format!("[{},{}]", row(7), row(7))).is_err());
     }
 

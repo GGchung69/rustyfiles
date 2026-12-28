@@ -1,0 +1,149 @@
+// GNOME Shell owns the list of native windows. XWayland's list only covers X11.
+// This optional extension has no panel, key bindings or public D-Bus methods.
+import Gio from 'gi://Gio';
+import GLib from 'gi://GLib';
+import Meta from 'gi://Meta';
+import Shell from 'gi://Shell';
+import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
+import * as Main from 'resource:///org/gnome/shell/ui/main.js';
+
+const path = '/com/rustyfiles/Dock';
+const iface = 'com.rustyfiles.Dock';
+
+function visible(w) {
+    return w.get_client_type() === Meta.WindowClientType.WAYLAND &&
+        !w.skip_taskbar && [Meta.WindowType.NORMAL, Meta.WindowType.DIALOG,
+            Meta.WindowType.MODAL_DIALOG].includes(w.get_window_type());
+}
+
+function appId(w) {
+    const app = Shell.WindowTracker.get_default().get_window_app(w);
+    const id = app?.get_id();
+    return id && !id.startsWith('window:') ? id.replace(/\.desktop$/i, '') :
+        w.get_gtk_application_id() || w.get_wm_class() || '';
+}
+
+export default class Dock extends Extension {
+    enable() {
+        this._watch = Gio.bus_watch_name(Gio.BusType.SESSION, 'com.rustyfiles.LinuxDock',
+            Gio.BusNameWatcherFlags.NONE, (_bus, _name, owner) => this._attach(owner),
+            () => this._detach());
+    }
+
+    disable() {
+        Gio.bus_unwatch_name(this._watch);
+        if (this._owner)
+            this._send('Detached', null);
+        this._detach();
+    }
+
+    _attach(owner) {
+        this._detach();
+        this._owner = owner;
+        this._cancel = new Gio.Cancellable();
+        this._windows = new Map();
+        this._signals = [
+            global.display.connect('window-created', (_display, win) => this._add(win)),
+            global.display.connect('notify::focus-window', () => this._changed()),
+        ];
+        for (const actor of global.get_window_actors())
+            this._add(actor.meta_window);
+        this._changed();
+        this._next();
+    }
+
+    _detach() {
+        if (!this._owner)
+            return;
+        this._owner = null;
+        this._cancel.cancel();
+        this._cancel = null;
+        if (this._pending)
+            GLib.Source.remove(this._pending);
+        this._pending = 0;
+        for (const id of this._signals)
+            global.display.disconnect(id);
+        this._signals = [];
+        for (const id of this._windows.keys())
+            this._remove(id);
+        this._windows = null;
+    }
+
+    _add(win) {
+        if (!win || win.get_client_type() !== Meta.WindowClientType.WAYLAND)
+            return;
+        const id = win.get_stable_sequence();
+        if (this._windows.has(id))
+            return;
+        const changed = () => this._changed();
+        const signals = ['notify::title', 'notify::minimized', 'notify::skip-taskbar',
+            'notify::wm-class'].map(s => win.connect(s, changed));
+        signals.push(win.connect('unmanaged', () => this._remove(id)));
+        this._windows.set(id, {win, signals});
+        this._changed();
+    }
+
+    _remove(id) {
+        const {win, signals} = this._windows.get(id);
+        for (const signal of signals)
+            win.disconnect(signal);
+        this._windows.delete(id);
+        this._changed();
+    }
+
+    _send(method, args) {
+        Gio.DBus.session.call(this._owner, path, iface, method, args, null,
+            Gio.DBusCallFlags.NO_AUTO_START, 5000, null, null);
+    }
+
+    _changed() {
+        if (!this._owner || this._pending)
+            return;
+        this._pending = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 30, () => {
+            this._pending = 0;
+            const rows = [];
+            for (const [id, {win}] of this._windows) {
+                if (visible(win)) {
+                    rows.push({id, title: win.get_title() ?? '', app: appId(win),
+                        active: win === global.display.focus_window, minimized: win.minimized});
+                }
+            }
+            this._send('Windows', new GLib.Variant('(s)', [JSON.stringify(rows)]));
+            return GLib.SOURCE_REMOVE;
+        });
+    }
+
+    _next() {
+        const cancel = this._cancel;
+        Gio.DBus.session.call(this._owner, path, iface, 'Next', null,
+            new GLib.VariantType('(su)'), Gio.DBusCallFlags.NO_AUTO_START, 12000, cancel,
+            (bus, result) => {
+                if (cancel.is_cancelled())
+                    return;
+                let action, id;
+                try {
+                    [action, id] = bus.call_finish(result).deepUnpack();
+                } catch {
+                    this._detach();
+                    return;
+                }
+                if (action === 'stop') {
+                    this._detach();
+                    return;
+                }
+                this._next();
+                const win = this._windows.get(id)?.win;
+                if (!win || !visible(win))
+                    return;
+                // A D-Bus reply is outside the pointer event. The event time
+                // can be zero here, which Mutter rejects for its close ping.
+                const time = global.get_current_time() || global.display.get_last_user_time();
+                if (action === 'activate')
+                    Main.activateWindow(win, time);
+                else if (action === 'minimize' && win.can_minimize())
+                    win.minimize();
+                else if (action === 'close' && win.can_close())
+                    win.delete(time);
+            });
+    }
+}

@@ -1,4 +1,4 @@
-//! The open windows the dock shows on Linux (X11 EWMH now, Wayland wlr-foreign-toplevel in Task 5), and their change watch.
+//! The dock's open windows and change watch on X11, Wayland and mixed GNOME sessions.
 //! The public shape is the same as `rf-win::tasklist`.
 
 use std::collections::HashMap;
@@ -154,13 +154,38 @@ pub fn wayland_session() -> bool {
     !XWAYLAND_DOCK.get().copied().unwrap_or(false) && wayland::uses_wayland(std::env::var_os("WAYLAND_DISPLAY").as_deref())
 }
 
+// X11 reserves the high three bits of a resource id. Keep GNOME's native
+// windows distinct even when an X client happens to have the same number.
+const NATIVE: isize = 1 << 30;
+
+fn gnome_dock() -> bool {
+    static GNOME: OnceLock<bool> = OnceLock::new();
+    XWAYLAND_DOCK.get() == Some(&true) && *GNOME.get_or_init(|| {
+        std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default().split(':').any(|s| s.eq_ignore_ascii_case("gnome"))
+    })
+}
+
+fn native_id(hwnd: isize, wayland: bool, mixed: bool) -> Option<isize> {
+    if wayland { Some(hwnd) } else if mixed && hwnd > NATIVE { Some(hwnd - NATIVE) } else { None }
+}
+
 /// One read of the current backend's window list: tasks, their X11 `WM_CLASS` map (empty on Wayland) and the foreground id.
 fn snapshot_on(all_desktops: bool) -> (Vec<Task>, HashMap<isize, (String, String)>, isize) {
     if wayland_session() {
         let (tasks, foreground) = wayland::snapshot();
         (tasks, HashMap::new(), foreground)
     } else {
-        let snap = x11::snapshot(all_desktops);
+        let mut snap = x11::snapshot(all_desktops);
+        if gnome_dock() {
+            let (mut native, foreground) = wayland::snapshot();
+            for task in &mut native {
+                task.hwnd += NATIVE;
+            }
+            if foreground != 0 {
+                snap.foreground = NATIVE + foreground;
+            }
+            snap.tasks.extend(native);
+        }
         (snap.tasks, snap.classes, snap.foreground)
     }
 }
@@ -173,17 +198,17 @@ pub fn tasks_on(all_desktops: bool) -> Vec<Task> {
 
 /// Brings a window to the front. False when it is gone or no window manager can be asked.
 pub fn activate_window(hwnd: isize) -> bool {
-    if wayland_session() { wayland::activate_window(hwnd) } else { x11::activate_window(hwnd) }
+    if let Some(id) = native_id(hwnd, wayland_session(), gnome_dock()) { wayland::activate_window(id) } else { x11::activate_window(hwnd) }
 }
 
 /// Minimises a window. False when it is gone or no window manager can be asked.
 pub fn minimize_window(hwnd: isize) -> bool {
-    if wayland_session() { wayland::minimize_window(hwnd) } else { x11::minimize_window(hwnd) }
+    if let Some(id) = native_id(hwnd, wayland_session(), gnome_dock()) { wayland::minimize_window(id) } else { x11::minimize_window(hwnd) }
 }
 
 /// Asks a window the task list saw to close. False when it is gone or cannot be asked.
 pub fn close_window(hwnd: isize) -> bool {
-    if wayland_session() { wayland::close_window(hwnd) } else { x11::close_window(hwnd) }
+    if let Some(id) = native_id(hwnd, wayland_session(), gnome_dock()) { wayland::close_window(id) } else { x11::close_window(hwnd) }
 }
 
 pub fn grouped(tasks: Vec<Task>) -> Vec<(String, Vec<Task>)> {
@@ -277,6 +302,15 @@ pub fn watch(on_change: impl Fn(Changes) + Send + 'static) -> anyhow::Result<Tas
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn gnome_native_actions_never_target_an_xid_with_the_same_number() {
+        use super::{NATIVE, native_id};
+        assert_eq!(native_id(37, false, true), None);
+        assert_eq!(native_id(NATIVE + 37, false, true), Some(37));
+        assert_eq!(native_id(37, true, false), Some(37));
+        assert_eq!(native_id(37, false, false), None);
+    }
+
     use super::*;
     use std::path::Path;
 
