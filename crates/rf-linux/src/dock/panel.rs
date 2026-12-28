@@ -263,6 +263,18 @@ pub fn reposition(hwnd: isize, r: Rect) -> bool {
 
 pub fn prepare_panel_window(_hwnd: isize) {}
 
+/// GPUI pop-ups bypass the X11 window manager. The panel needs keyboard focus for Start
+/// search and Escape, but merely showing a preview must leave the active app alone (#4875).
+pub(crate) fn focus_popup(hwnd: isize) {
+    use x11rb::connection::Connection;
+    use x11rb::protocol::xproto::{ConnectionExt as _, InputFocus};
+    let Some(win) = x11_window(hwnd) else { return };
+    let Ok(conn) = super::x11::conn() else { return };
+    if let Err(e) = conn.set_input_focus(InputFocus::POINTER_ROOT, win, x11rb::CURRENT_TIME).and_then(|_| conn.flush()) {
+        log::debug!("dock: cannot focus popup {hwnd:#x}: {e}");
+    }
+}
+
 /// Gives the foreground back to the window that had it before the panel opened.
 pub fn give_back(hwnd: isize) {
     if exists(hwnd) {
