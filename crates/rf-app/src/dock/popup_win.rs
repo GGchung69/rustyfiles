@@ -6,6 +6,17 @@
 use gpui::*;
 use rf_win::dock::layout::Rect;
 
+/// Wayland has no XID. A negative, process-local key keeps GPUI windows distinct from both
+/// X11 windows and the compositor's positive foreign-toplevel ids (#4875).
+pub fn hwnd_of(window: &Window) -> isize {
+    let hwnd = crate::look::window::hwnd_of(window);
+    #[cfg(target_os = "linux")]
+    if hwnd == 0 && super::linux::wayland() {
+        return -(window.window_handle().window_id().as_u64() as isize);
+    }
+    hwnd
+}
+
 /// Makes a hidden pop-up window of `initial` logical px near `near` (device px; the real place is set by `show_at`). `on_close` is
 /// what Alt+F4 does in it: the window is never destroyed by the user (a destroyed window is never opened again), only put away.
 pub fn open_hidden<V: Render + 'static>(

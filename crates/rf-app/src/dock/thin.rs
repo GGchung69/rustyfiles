@@ -244,6 +244,10 @@ pub fn band_is_thin(cx: &App) -> bool {
 /// band follows them alone). Asked before the thin dock has started (the host sets its first band earlier), the answer is the settings'
 /// too, so that the first band is the one that stays and no window is moved twice at the dock's start.
 pub fn band_is_thin_on(_mon: MonId, cx: &App) -> bool {
+    // Linux cannot yet follow maximised windows. Keep their content clear of the full-height dock (#4875).
+    if cfg!(target_os = "linux") {
+        return false;
+    }
     match cx.try_global::<ThinHost>() {
         Some(h) => h.enabled,
         None => cx.try_global::<Settings>().is_some_and(thin_wanted),

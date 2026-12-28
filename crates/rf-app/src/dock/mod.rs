@@ -74,6 +74,8 @@ mod jump_source;
 // the input language shown at the caret when it was switched (a setting, off by default)
 mod lang_hint;
 mod left;
+#[cfg(target_os = "linux")]
+mod linux;
 pub(crate) mod look;
 mod middle;
 mod net_speed;
