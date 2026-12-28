@@ -8,6 +8,11 @@
 
 mod ops;
 pub mod dock;
+// The shared dock feed uses the view and its in-memory test host, never the Windows tray window (#4875).
+#[path = "../../rf-win/src/tray_wire/mod.rs"]
+pub mod tray_wire;
+#[path = "../../rf-win/src/trayhost/mod.rs"]
+pub mod trayhost;
 pub mod collate;
 pub mod convert_documents;
 pub mod dbus;
