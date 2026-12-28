@@ -4097,9 +4097,24 @@ pub mod handover {
         send(app, message, &Limits { connect: limit, stall: limit, exit_wait: limit })
     }
 
+    /// A dock launched with a separate settings directory must never send
+    /// reload, quit or search requests to the user's everyday copy (#4875).
+    fn socket_name(app: &str, uid: u32, profile: Option<&std::path::Path>, normal: Option<&std::path::Path>) -> String {
+        use std::hash::{Hash, Hasher};
+        let Some(profile) = profile.filter(|p| !p.as_os_str().is_empty() && Some(*p) != normal) else {
+            return format!("{app}-{uid}.sock");
+        };
+        // Linux paths are case sensitive. Keep the name short for sockaddr_un.
+        let mut hash = std::collections::hash_map::DefaultHasher::new();
+        profile.hash(&mut hash);
+        format!("{app}-{uid}-{:08x}.sock", hash.finish() as u32)
+    }
+
     fn socket_path(app: &str) -> PathBuf {
         let dir = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
-        dir.join(format!("{app}-{}.sock", unsafe { libc::getuid() }))
+        let profile = std::env::var_os("RUSTYFILES_CONFIG_DIR").map(PathBuf::from);
+        let normal = profile.as_ref().and_then(|_| dirs::config_dir()).map(|d| d.join("rustyfiles"));
+        dir.join(socket_name(app, unsafe { libc::getuid() }, profile.as_deref(), normal.as_deref()))
     }
 
     pub struct Ack(Option<UnixStream>);
@@ -4190,6 +4205,20 @@ pub mod handover {
         use super::*;
 
         static TEST_GATE: Gate = Gate::new();
+
+        #[test]
+        fn settings_copies_control_only_their_own_dock() {
+            use std::path::Path;
+            let normal = Path::new("/home/user/.config/rustyfiles");
+            let name = |profile| socket_name("rustyfiles-dock", 123, profile, Some(normal));
+            assert_eq!(name(None), "rustyfiles-dock-123.sock");
+            assert_eq!(name(Some(normal)), name(None));
+            assert_eq!(name(Some(Path::new(""))), name(None));
+            let test = name(Some(Path::new("/tmp/Preview")));
+            assert_ne!(test, name(None));
+            assert_ne!(test, name(Some(Path::new("/tmp/preview"))));
+            assert_eq!(test, name(Some(Path::new("/tmp/Preview/"))));
+        }
 
         #[test]
         fn a_second_launch_is_handed_to_the_first() {
