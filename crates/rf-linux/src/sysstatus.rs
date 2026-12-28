@@ -1,6 +1,6 @@
-//! The Linux stand-ins for the Windows system status sources (sound, network, Wi-Fi, Bluetooth, battery, media, brightness and the
-//! quick toggles). Stage 1 has no system service bindings yet: the types and the pure calculations are shared shape, the reads
-//! report nothing available, and the watchers never call back.
+//! Linux sources for the dock's sound, connection and battery indicators.
+//! Read system files and run desktop tools on workers. Other status categories
+//! report unavailable unless the desktop has a working implementation.
 
 pub use self::bluetooth::{BluetoothSnapshot, Device as BluetoothDevice, Pace as BluetoothPace};
 pub use self::media::{MediaSession, Transport};
@@ -12,30 +12,38 @@ pub use self::wifi::{Listing, Network as WifiNetwork, Standard as WifiStandard, 
 
 /// A watcher thread started by a subscription; dropping it stops the thread at its next wait.
 pub struct Subscription {
-    _stop: Option<crossbeam_channel::Sender<()>>,
+    wake: Option<crossbeam_channel::Sender<()>>,
 }
 
 impl Subscription {
     pub(crate) fn none() -> Subscription {
-        Subscription { _stop: None }
+        Subscription { wake: None }
+    }
+
+    /// Coalesce refresh requests while a worker is busy. Dropping the last
+    /// sender disconnects it even when it has a long retry delay.
+    pub fn refresh(&self) {
+        if let Some(wake) = &self.wake {
+            let _ = wake.try_send(());
+        }
     }
 
     /// Polls `read` on a thread of its own, calls `callback` at once and whenever the value changes, and stops when the
     /// subscription is dropped. Nothing runs on the caller's thread.
-    fn poll<T, F, C>(every: std::time::Duration, mut read: F, callback: C) -> Subscription
+    fn poll<T, F, C>(every: impl Fn(&T) -> std::time::Duration + Send + 'static, mut read: F, callback: C) -> Subscription
     where
         T: PartialEq + Send + 'static,
         F: FnMut() -> T + Send + 'static,
         C: Fn(&T) + Send + Sync + 'static,
     {
-        let (stop, stopped) = crossbeam_channel::bounded::<()>(0);
+        let (wake, requests) = crossbeam_channel::bounded::<()>(1);
         let spawned = std::thread::Builder::new().name("rf-sysstatus".into()).spawn(move || {
             let mut last = read();
             callback(&last);
             loop {
-                match stopped.recv_timeout(every) {
-                    Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
-                    _ => break,
+                match requests.recv_timeout(every(&last)) {
+                    Ok(()) | Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
+                    Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
                 }
                 let next = read();
                 if next != last {
@@ -45,12 +53,34 @@ impl Subscription {
             }
         });
         match spawned {
-            Ok(_) => Subscription { _stop: Some(stop) },
+            Ok(_) => Subscription { wake: Some(wake) },
             Err(e) => {
                 log::debug!("sysstatus: the watcher thread could not start: {e}");
                 Subscription::none()
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod subscription_tests {
+    use super::Subscription;
+    use std::time::Duration;
+
+    #[test]
+    fn a_panel_can_wake_a_sleeping_reader_and_drop_disconnects_it() {
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let mut count = 0u8;
+        let sub = Subscription::poll(|_| Duration::from_secs(60), move || {
+            count += 1;
+            count
+        }, move |n| { let _ = tx.send(*n); });
+        let wait = Duration::from_secs(3);
+        assert_eq!(rx.recv_timeout(wait), Ok(1));
+        sub.refresh();
+        assert_eq!(rx.recv_timeout(wait), Ok(2));
+        drop(sub);
+        assert_eq!(rx.recv_timeout(wait), Err(crossbeam_channel::RecvTimeoutError::Disconnected));
     }
 }
 
@@ -187,7 +217,11 @@ pub mod audio {
         }
     }
 
-    const POLL: Duration = Duration::from_secs(1);
+    fn interval(last: &AudioSnapshot) -> Duration {
+        // An unavailable service can otherwise cost two wpctl and two pactl
+        // processes every second. Opening the panel wakes this worker early.
+        Duration::from_secs(if last.available { 1 } else { 15 })
+    }
 
     static OUTPUT: Mutex<Option<AudioSnapshot>> = Mutex::new(None);
     static INPUT: Mutex<Option<AudioSnapshot>> = Mutex::new(None);
@@ -405,10 +439,10 @@ pub mod audio {
     }
 
     pub fn subscribe(callback: impl Fn(&AudioSnapshot) + Send + Sync + 'static) -> Subscription {
-        Subscription::poll(POLL, read_once, callback)
+        Subscription::poll(interval, read_once, callback)
     }
     pub fn subscribe_input(callback: impl Fn(&AudioSnapshot) + Send + Sync + 'static) -> Subscription {
-        Subscription::poll(POLL, read_input_once, callback)
+        Subscription::poll(interval, read_input_once, callback)
     }
     pub fn snapshot() -> Option<AudioSnapshot> {
         OUTPUT.lock().unwrap_or_else(|p| p.into_inner()).clone()
@@ -1210,7 +1244,7 @@ pub mod network {
     }
 
     pub fn subscribe(callback: impl Fn(&NetworkSnapshot) + Send + Sync + 'static) -> Subscription {
-        Subscription::poll(POLL, read_once, callback)
+        Subscription::poll(|_| POLL, read_once, callback)
     }
     pub fn snapshot() -> Option<NetworkSnapshot> {
         SNAPSHOT.lock().unwrap_or_else(|p| p.into_inner()).clone()
@@ -1425,7 +1459,7 @@ pub mod power {
     }
 
     pub fn subscribe(callback: impl Fn(BatterySnapshot) + Send + Sync + 'static) -> Subscription {
-        Subscription::poll(Duration::from_secs(30), read, move |b| callback(*b))
+        Subscription::poll(|b| Duration::from_secs(if b.present { 3 } else { 30 }), read, move |b| callback(*b))
     }
 
     #[cfg(test)]

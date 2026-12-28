@@ -325,6 +325,8 @@ impl CcView {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         // the sound and the network change under the open panel (the keyboard's volume keys, a cable pulled): redraw
         let mut subs = vec![cx.observe_global::<SysState>(|this, cx| {
+            #[cfg(target_os = "linux")]
+            { this.battery = Some(cx.global::<SysState>().battery); }
             if !this.dragging_speaker(cx) {
                 this.vol_drag = None;
             }
@@ -950,10 +952,13 @@ impl CcView {
         let bluetooth = bluetooth::subscribe(move |s| {
             let _ = t_bt.unbounded_send(Ev::Bluetooth(s.clone()));
         });
-        // the battery is cheap to read: read it now, follow it only on a machine that has one
+        // Linux already follows the battery for the right island.
+        #[cfg(target_os = "linux")]
+        let now = cx.global::<SysState>().battery;
+        #[cfg(not(target_os = "linux"))]
         let now = power::read();
         self.battery = Some(now);
-        let battery = now.present.then(|| {
+        let battery = (now.present && !cfg!(target_os = "linux")).then(|| {
             power::subscribe(move |b| {
                 let _ = t_bat.unbounded_send(Ev::Battery(b));
             })
@@ -964,6 +969,8 @@ impl CcView {
         });
         self.live = Some(Live { media, _mic: mic, wifi, _bluetooth: bluetooth, _battery: battery, brightness });
         network::refresh();
+        #[cfg(target_os = "linux")]
+        sysstate::refresh(cx);
         let events = cx.spawn(async move |this, cx| {
             while let Some(ev) = rx.next().await {
                 if this.update(cx, |me, cx| me.apply(ev, cx)).is_err() {
