@@ -262,8 +262,8 @@ fn sure_in(list: &[OwnPin], app: &DockApp) -> Option<usize> {
 }
 
 /// A bare `.desktop` entry id names an installed app on Linux, not a file to test for existence.
-fn is_desktop_id(path: &Path) -> bool {
-    path.components().count() == 1 && path.extension().is_some_and(|e| e.eq_ignore_ascii_case("desktop"))
+pub(super) fn is_desktop_id(path: &Path) -> bool {
+    path.to_str().is_some_and(|name| !name.contains(['/', '\\', '\0'])) && path.extension().is_some_and(|e| e.eq_ignore_ascii_case("desktop"))
 }
 
 /// The indices of the pins of `list` whose program or shortcut still exists.

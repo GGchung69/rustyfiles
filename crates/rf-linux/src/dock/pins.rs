@@ -173,7 +173,7 @@ fn parse_kde_kdeglobals(text: &str) -> Vec<String> {
 }
 
 /// The pin for an installed desktop entry: its id is both its launch target and its icon's source.
-fn pin_from_desktop_entry(app: &crate::apps::App) -> PinnedApp {
+pub(super) fn pin_from_desktop_entry(app: &crate::apps::App) -> PinnedApp {
     PinnedApp {
         name: app.name.clone(),
         aumid: None,
