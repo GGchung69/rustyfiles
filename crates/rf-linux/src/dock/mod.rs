@@ -127,3 +127,9 @@ pub use system::{DockSystem, MonitorInfo, SystemEvent, primary_monitor};
 pub fn foreground_root() -> isize {
     crate::tasklist::foreground_window()
 }
+
+/// Wayland and X11 already report the active top-level window. There is
+/// no separate Windows owner handle to resolve for a dock click (#3446).
+pub fn foreground_among(_windows: &[isize]) -> isize {
+    foreground_root()
+}

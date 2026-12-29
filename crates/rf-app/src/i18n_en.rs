@@ -502,6 +502,9 @@ pub const EN: &[(&str, &str)] = &[
     ("Öğeleri sağ tık → \"Rafa ekle\" (Ctrl+Shift+S) ile buraya toplayın, sonra hepsini istediğiniz klasöre kopyalayın veya taşıyın.", "Collect items here with right-click → \"Add to shelf\" (Ctrl+Shift+S), then copy or move them all into any folder."),
     ("Buraya kopyala", "Copy here"),
     ("Buraya taşı", "Move here"),
+    ("TeraCopy ile buraya kopyala", "Copy here with TeraCopy"),
+    ("TeraCopy ile buraya taşı", "Move here with TeraCopy"),
+    ("TeraCopy başlatılamadı", "TeraCopy could not be started"),
     ("Temizle", "Clear"),
     ("Rafa ekle", "Add to shelf"),
     ("Rafa ekle	Ctrl+Shift+S", "Add to shelf	Ctrl+Shift+S"),
@@ -819,6 +822,7 @@ pub const EN: &[(&str, &str)] = &[
     ("Kaynak kodu", "Source code"),
     ("Yeni eklentiler çıkınca burada görünür.", "New add-ons show up here when they come out."),
     ("hyperdownload ayarları", "hyperdownload settings"),
+    ("hyperdownload kapandı", "hyperdownload was closed"),
     ("Google Drive, OneDrive, Dropbox ve diğer bulut hesaplarınızdaki klasörlere göz atın ve dosya aktarın.", "Browse cloud folders and transfer files with Google Drive, OneDrive, Dropbox and other providers."),
     ("hyperdrive, rclone kullanır. Bulut klasörlerini sekmelerde açabilir, aktarımları Durum Merkezi'nde izleyebilirsiniz. hyperdrive'ı kaldırsanız da hesaplarınız rclone yapılandırmasında kalır.", "hyperdrive uses rclone. Open cloud folders in tabs and follow transfers in the Status Center. Removing hyperdrive keeps your accounts in the separate rclone configuration."),
     ("Kurulumdan sonra aşağıdaki “hyperdrive hesaplarını göster” seçeneğini açın. Bir hesap ekleyip kenar çubuğundan seçin.", "After installation, turn on “Show hyperdrive accounts” below. Add an account, then select it in the sidebar."),
@@ -1312,6 +1316,8 @@ pub const EN: &[(&str, &str)] = &[
     ("Kopyalama hız sınırı", "Copy speed limit"),
     ("Kopyalama ve taşıma işlerini sırayla çalıştır", "Queue copy and move jobs one at a time"),
     ("Yeni kopyalama ve taşıma işleri önceki bitene kadar sırada bekler.", "New copy and move jobs wait in line until the previous one finishes."),
+    ("Sağ tuşla sürükleme menüsünde TeraCopy", "TeraCopy in the right-drag menu"),
+    ("TeraCopy yüklüyse, sağ tuşla sürükleyip bırakınca açılan menü kopyalamayı ve taşımayı ona da verebilir. İşi TeraCopy kendi penceresinde yapar.", "When TeraCopy is installed, the menu of a drop with the right mouse button can also give it the copy or the move. TeraCopy does the work in its own window."),
     ("Sırada bekliyor…", "Queued…"),
     ("Ağa veya USB belleğe kopyalarken bağlantıyı tıkamamak için.", "So copies to a network share or a USB stick don't choke the connection."),
     ("Sınırsız", "Unlimited"),
@@ -2793,6 +2799,7 @@ pub const EN: &[(&str, &str)] = &[
     ("Windows'un rengi", "Windows' color"),
     ("Kendi rengim…", "My own color…"),
     ("Rengi #RRGGBB biçiminde yazın, örneğin #F7630C.", "Write the color as #RRGGBB, for example #F7630C."),
+    ("Kullandığınız tema kendi vurgu rengini getiriyor, bu yüzden buradaki seçim şu an görünmüyor. Temayı değiştirince geçerli olur.", "The theme you use brings its own accent color, so the choice here does not show now. It applies once you change the theme."),
     (
         "Düğmelerin, seçimin ve vurguların rengi: Windows'unki, hazır renklerden biri ya da kendi yazdığınız renk.",
         "The color of buttons, the selection and highlights: Windows' own, one of these, or a color you write yourself.",
@@ -4678,6 +4685,8 @@ pub const EN: &[(&str, &str)] = &[
     ("İnce çerçeve", "Outlines"),
     ("Yumuşak dolgu", "Soft pills"),
     // Auto-jump to active rustyfiles folder when Open / Save dialog opens (issue 5544)
+    ("Açık rustyfiles klasörleri Aç / Kaydet penceresine sekme olarak gelsin", "Open rustyfiles folders come into the Open / Save window as tabs"),
+    ("Kapalıyken pencerede yalnızca başladığı sekme olur.", "When off, the window has only the tab it starts in."),
     ("Aç / Kaydet penceresi açık rustyfiles klasöründe başlasın", "Start Open / Save dialogs in the active rustyfiles folder"),
     ("Açıkken pencere, son etkin rustyfiles sekmesinin klasöründe açılır; program için sabitlenmiş bir klasör varsa o öne geçer. Kaydet pencerelerindeki dosya adı korunur.", "When on, dialogs open in the last active rustyfiles tab's folder unless a folder is pinned for the app. Pre-filled file names in Save dialogs are preserved."),
     // The steps under the switch for Windows' own Open / Save windows, shown when asked for

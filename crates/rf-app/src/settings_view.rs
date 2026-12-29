@@ -4409,7 +4409,12 @@ fn accent_card(p: &Palette, s: &Settings) -> AnyElement {
         p,
         L::Palette,
         t!("Vurgu rengi"),
-        Some(t!("Düğmelerin, seçimin ve vurguların rengi: Windows'unki, hazır renklerden biri ya da kendi yazdığınız renk.")),
+        // (a colour picked here changed nothing and nobody said why: issue 7583)
+        Some(if crate::themes::has_accent(p.dark) {
+            t!("Kullandığınız tema kendi vurgu rengini getiriyor, bu yüzden buradaki seçim şu an görünmüyor. Temayı değiştirince geçerli olur.")
+        } else {
+            t!("Düğmelerin, seçimin ve vurguların rengi: Windows'unki, hazır renklerden biri ya da kendi yazdığınız renk.")
+        }),
         row.into_any_element(),
     )
 }
@@ -9497,6 +9502,15 @@ fn advanced(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
             sw("copy-queue-one", p, s.copy_queue_one, |s, v| s.copy_queue_one = v),
         ),
     ]);
+    // (issues 3930 and 615)
+    #[cfg(windows)]
+    out.push(card(
+        p,
+        L::Copy,
+        t!("Sağ tuşla sürükleme menüsünde TeraCopy"),
+        Some(t!("TeraCopy yüklüyse, sağ tuşla sürükleyip bırakınca açılan menü kopyalamayı ve taşımayı ona da verebilir. İşi TeraCopy kendi penceresinde yapar.")),
+        sw("teracopy-drop-menu", p, s.teracopy_in_drop_menu, |s, v| s.teracopy_in_drop_menu = v),
+    ));
     // Files and folders › Copy and move › Progress and notifications (design 1.4.5, M17): General's "İşlemler ve bildirimler" page;
     // people were sent to Advanced for the transfer progress (faq-discord §1.22)
     out.push(section(p, t!("İlerleme ve bildirimler")));
@@ -9744,7 +9758,7 @@ fn advanced(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         set_dialogs(!dialogs_on);
         window.refresh();
     });
-    let (pp, see_through, rail, placement, auto_jump) = (*p, s.picker_see_through, s.picker_sidebar_rail, s.dialog_placement, s.dialog_auto_jump);
+    let (pp, see_through, rail, placement, auto_jump, open_tabs) = (*p, s.picker_see_through, s.picker_sidebar_rail, s.dialog_placement, s.dialog_auto_jump, s.dialog_open_tabs);
     // (the Open / Save window is matte unless it shows the window's own material, and Mica is never matte: the switch does something
     // only while the window is HyperGlass or Acrylic, `workspace::picker_matte`)
     let glass_window = matches!(s.backdrop_in_use(), BackdropPref::Glass | BackdropPref::Acrylic);
@@ -9810,6 +9824,13 @@ fn advanced(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
                     t!("Aç / Kaydet penceresi açık rustyfiles klasöründe başlasın"),
                     Some(t!("Açıkken pencere, son etkin rustyfiles sekmesinin klasöründe açılır; program için sabitlenmiş bir klasör varsa o öne geçer. Kaydet pencerelerindeki dosya adı korunur.")),
                     switch("dialog-auto-jump", &pp, auto_jump, move |_, cx| settings::update(cx, |s| s.dialog_auto_jump = !auto_jump)),
+                )),
+                // issue 7446: some want the dialog with the one tab it starts in
+                Kid::of(sub(
+                    &pp,
+                    t!("Açık rustyfiles klasörleri Aç / Kaydet penceresine sekme olarak gelsin"),
+                    Some(t!("Kapalıyken pencerede yalnızca başladığı sekme olur.")),
+                    switch("dialog-open-tabs", &pp, open_tabs, move |_, cx| settings::update(cx, |s| s.dialog_open_tabs = !open_tabs)),
                 )),
             ];
             // the folders some apps' Open / Save windows always start in (set with the pin button of the dialog)

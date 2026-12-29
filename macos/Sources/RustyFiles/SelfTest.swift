@@ -812,7 +812,7 @@ enum SelfTest {
                             ArchiveDrag.current = nil
                             DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
                                 check(fm.fileExists(atPath: d.appendingPathComponent("inner/note.txt").path), "a folder dragged out of an archive arrives whole")
-                                unreadable(root) { links(root) { inside(root) { symlinkBadge(root) { dualPaneMove(root) { closedWindowFreed(root) { besideName(root) { replacedPicture(root) { folderAlias(root) { ownFolderIcon(root) { listWheel(root) { hyperSearch(root) { columnsRows(root) { scrollBars(root) { dropOnPicture(root) { dropInGap(root) { showInOpenTab(root) { searchText(root) { foreignDropPromises(root) { tagDots(root) { renameTarget(root) { refusedName(root) { reopenedFolder(root) { keysWhileRenaming(root) { finish(root) } } } } } } } } } } } } } } } } } } } } } } } }
+                                unreadable(root) { links(root) { inside(root) { symlinkBadge(root) { dualPaneMove(root) { closedWindowFreed(root) { besideName(root) { replacedPicture(root) { folderAlias(root) { ownFolderIcon(root) { listWheel(root) { hyperSearch(root) { columnsRows(root) { scrollBars(root) { dropOnPicture(root) { dropInGap(root) { showInOpenTab(root) { searchText(root) { foreignDropPromises(root) { tagDots(root) { renameTarget(root) { refusedName(root) { reopenedFolder(root) { keysWhileRenaming(root) { settingsSearch { finish(root) } } } } } } } } } } } } } } } } } } } } } } } } }
                             }
                         }
                         DispatchQueue.main.asyncAfter(deadline: .now() + 1) {
@@ -2590,6 +2590,26 @@ enum SelfTest {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { MainActor.assumeIsolated { poll() } }
         }
         poll()
+    }
+
+    /// 26. a search in Settings waits for a pause in the typing, then shows what was typed last (issue 7539).
+    private static func settingsSearch(then done: @escaping () -> Void) {
+        let view = SettingsView(frame: NSRect(x: 0, y: 0, width: 1000, height: 700))
+        func titles(_ q: String) -> [String] {
+            SettingsPage.allCases.flatMap { SettingsContent.rows($0).filter { $0.searchText.contains(q) }.compactMap(\.title) }
+        }
+        let before = view.demoTitles, word = String(localized: "Show hidden items").lowercased()
+        for n in 1...word.count { view.demoType(String(word.prefix(n))) }
+        check(view.demoTitles == before, "typing in the Settings search does not make the results at each letter (issue 7539)")
+        // (not `pump`: it runs inside a block of the main queue, which holds back the search's own)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
+            check(!titles(word).isEmpty && view.demoTitles == titles(word), "the Settings search shows what was typed last (got \(view.demoTitles))")
+            view.demoType("")
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
+                check(view.demoTitles == before, "an emptied Settings search shows the category again")
+                done()
+            }
+        }
     }
 
     /// The rows change while a name is being edited: the file now in that row got the name.
