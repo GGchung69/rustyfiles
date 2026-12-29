@@ -5363,6 +5363,8 @@ impl Workspace {
             return;
         }
         let other = ix != self.active;
+        // (the card of the item under a pointer at rest is about the tab that goes, and only a move would close it: issue 7596)
+        crate::hover_tip::dismiss(cx);
         self.filter_arrow_used = false;
         self.active = ix;
         self.tabs[ix].opener = None;
