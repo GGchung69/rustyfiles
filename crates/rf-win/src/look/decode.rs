@@ -1010,6 +1010,12 @@ pub(crate) fn own_picture_thumbnail(path: &Path, size: u32) -> Option<Bgra> {
     decoded.frames.into_iter().next().map(|(b, _)| b)
 }
 
+/// The same from a picture's bytes, such as the cover inside a video.
+pub(crate) fn picture_of_bytes(bytes: &[u8], size: u32) -> Option<Bgra> {
+    let decoded = with_image_crate_frames(bytes, size, 1, shrink, false, false).ok()?;
+    decoded.frames.into_iter().next().map(|(b, _)| b)
+}
+
 /// Windows' thumbnail of a TIFF, turned as the file's orientation says. Only the file's header is read.
 pub(crate) fn tiff_upright(path: &Path, picture: Bgra) -> Bgra {
     let Some(orientation @ 2..=8) = raw_container_orientation(path) else { return picture };

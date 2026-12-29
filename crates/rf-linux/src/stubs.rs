@@ -544,6 +544,7 @@ pub mod desktop {
         use std::path::Path;
         pub fn show_back_now() -> bool { false }
         pub fn recover(_record: &Path) {}
+        pub fn opacity() -> f32 { 1.0 }
     }
     pub mod regnotify {
         use std::sync::Arc;

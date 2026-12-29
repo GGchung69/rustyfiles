@@ -348,6 +348,9 @@ pub struct DesktopView {
     /// Cover mode: a live wallpaper app is actively drawing behind this monitor's cover window, so
     /// this view leaves its background transparent instead of drawing the static wallpaper.
     live_active: bool,
+    /// Cover mode: opacity (`0.0..=1.0`) mirrored from `SHELLDLL_DefView`'s layered alpha while a
+    /// live wallpaper app draws behind the desktop (`1.0` otherwise).
+    icon_opacity: f32,
     // misc
     wrap: HashMap<WrapKey, Wrapped>,
     /// Painted last and tested first, without changing the grid order used for keyboard navigation.
@@ -520,6 +523,7 @@ impl DesktopView {
             wall_busy: false,
             wall_gen: 0,
             live_active: false,
+            icon_opacity: 1.0,
             wrap: HashMap::new(),
             expanded: None,
             label_layout: HashMap::new(),
@@ -609,6 +613,17 @@ impl DesktopView {
         if active {
             self.drop_wallpaper(cx);
         }
+        cx.notify();
+    }
+
+    /// Cover mode: sets the desktop icons' opacity (`0.0..=1.0`), mirrored from `SHELLDLL_DefView`
+    /// while a live wallpaper app is active (`1.0` otherwise).
+    pub fn set_icon_opacity(&mut self, opacity: f32, cx: &mut Context<Self>) {
+        let opacity = if opacity.is_finite() { opacity.clamp(0.0, 1.0) } else { 1.0 };
+        if self.icon_opacity == opacity {
+            return;
+        }
+        self.icon_opacity = opacity;
         cx.notify();
     }
 
@@ -1300,6 +1315,12 @@ impl DesktopView {
         let sel_bg = Hsla { a: label_shadow::SELECTION_ALPHA, ..p.accent };
         // (an item that was cut is faded until it is pasted, as in the file list and on Explorer's desktop)
         let dimmed = it.dimmed || (crate::cut_marks::any() && self.path_of(&it.id).is_some_and(|path| crate::cut_marks::is_cut(&path)));
+        let base_opacity = if dimmed || look != Look::Normal {
+            match look { Look::Ghost => 0.6, Look::Faded => 0.35, Look::Normal => 0.6 }
+        } else {
+            1.0
+        };
+        let tile_opacity = base_opacity * self.icon_opacity;
         let mut el = div()
             .id(("dtile", ix + if ghost { 100_000 } else { 0 }))
             .absolute()
@@ -1310,12 +1331,12 @@ impl DesktopView {
             .rounded(radius)
             .border_1()
             .border_color(transparent_black())
-            .when(dimmed || look != Look::Normal, |d| d.opacity(match look { Look::Ghost => 0.6, Look::Faded => 0.35, Look::Normal => 0.6 }))
+            .when(tile_opacity < 1.0, |d| d.opacity(tile_opacity))
             // (no accent bar at the left edge here: that is the file list's mark; on the desktop a selected icon has the quiet fill
             // and outline only, as on Explorer's desktop)
             .when(selected, |d| d.bg(sel_bg).border_color(p.selection_border))
             .when(drop_target, |d| d.bg(Hsla { a: 0.45, ..p.accent }).border_color(p.accent))
-            .when(!selected && !ghost && !drop_target, |d| d.hover(|s| s.bg(white(0.10))))
+            .when(!selected && !ghost && !drop_target && tile_opacity > 0.0, |d| d.hover(|s| s.bg(white(0.10))))
             .child(div().absolute().left(px(self.map.len(icon_x as f32))).top(px(self.map.len(icon_y as f32))).size(px(icon_l)).flex().items_center().justify_center().child(visual))
             .children(badge)
             .child(label);

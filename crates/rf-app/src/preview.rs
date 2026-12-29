@@ -2868,7 +2868,7 @@ impl Preview {
             let has_text = matches!(peek_text, Some(PreviewText::Plain(_)));
             let peek_ready = peek.as_ref().is_some_and(|(p, _)| self.peek_ready.as_ref().is_some_and(|q| q == p));
             let peek_cat = peek.as_ref().filter(|(_, pe)| !pe.is_dir()).map(|(pp, pe)| self.effective_category(pp, pe));
-            let thumb = if has_text || !peek_ready {
+            let thumb = if has_text || (peek.is_some() && !peek_ready) {
                 None
             } else if let Some((pp, pe)) = peek.as_ref().filter(|(_, pe)| !pe.is_dir()) {
                 if pe.is_cloud_placeholder() {

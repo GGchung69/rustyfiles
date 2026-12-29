@@ -1039,7 +1039,9 @@ impl Render for PreviewView {
                         .child(Icon::new(L::X).size(icon::XS).text_color(if hot { text } else { secondary }))
                         // the press is the x's: the card under it took the click as its own, brought the window forward and closed
                         // the preview, and the x never got it; the window closed only at a second try (issue 132)
-                        .on_mouse_down(MouseButton::Left, cx.listener(move |_, _, _, cx| {
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        // on the release, as the taskbar does: a press that slides off the x closes nothing (issue 7680)
+                        .on_click(cx.listener(move |_, _, _, cx| {
                             cx.stop_propagation();
                             close_window(win, cx);
                         })),
