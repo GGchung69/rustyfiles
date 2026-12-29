@@ -24,8 +24,8 @@ crc32fast.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 libc.workspace = true
-# X11 dock geometry and window shapes (already in the tree through rf-gpui)
-x11rb = { version = "0.13", features = ["randr", "shape"] }
+# X11 dock geometry, window shapes and hover pictures (already in the tree through rf-gpui)
+x11rb = { version = "0.13", features = ["randr", "shape", "composite", "render"] }
 # Wayland open windows and their actions (already in the tree through rf-gpui)
 wayland-client = "0.31"
 wayland-protocols-wlr = { version = "0.3", default-features = false, features = ["client"] }

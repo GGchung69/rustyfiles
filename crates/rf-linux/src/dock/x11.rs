@@ -9,6 +9,8 @@ use x11rb::connection::Connection;
 use x11rb::protocol::xproto::{AtomEnum, ClientMessageEvent, EventMask};
 use x11rb::rust_connection::RustConnection;
 
+pub mod preview;
+
 /// The shared X11 connection. A failed connect is kept: the display does not appear later in the same process.
 pub fn conn() -> anyhow::Result<&'static RustConnection> {
     static CONN: OnceLock<Result<RustConnection, String>> = OnceLock::new();

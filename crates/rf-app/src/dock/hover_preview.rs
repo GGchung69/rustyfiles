@@ -48,6 +48,9 @@ use super::popup_win;
 use crate::glass_watch::{self, PopupGlass};
 use crate::settings::Settings;
 
+#[cfg(target_os = "linux")]
+mod x11;
+
 /// How often an open preview looks at its windows, the dock and the pointer. The pointer is read here because the toolkit does not
 /// tell when it leaves a window (see `preview::pointer_away`), and the machine's close grace should not be followed by a long wait
 /// for the next look.
@@ -449,16 +452,18 @@ fn show_now(key: String, started: Instant, cx: &mut App) {
         DockEdge::Left => (room(work.right - glass.right), full_h),
     };
     let layout = preview::layout_in(&sources, room_w, room_h);
+    // Native Wayland only has titles. X11 can expand the same cards once
+    // the background read has returned actual pictures (#4875).
     #[cfg(target_os = "linux")]
     let layout = layout.titles_only();
-    let size = layout.size();
     let at = info.anchor_x.round() as i32;
-    let rect = match edge {
+    let place = move |size| match edge {
         DockEdge::Bottom => preview::above_icon_with_gap(at, glass.top, size, scale, gap, work),
         DockEdge::Top => preview::below_icon_with_gap(at, glass.bottom, size, scale, gap, work),
         DockEdge::Right => preview::beside_icon_with_gap(at, glass.left, size, scale, gap, work),
         DockEdge::Left => preview::beside_icon_right_with_gap(at, glass.right, size, scale, gap, work),
     };
+    let rect = place(layout.size());
     let dark = info.glass.borrow().dark();
     let (count, hidden, anchor) = (cards.len(), grid.hidden, info.anchor_x.round() as i32);
     let _ = handle.update(cx, |v, _, cx| v.set_cards(cards, layout, info.icon.clone(), info.icon_small.clone(), scale, cx));
@@ -474,8 +479,20 @@ fn show_now(key: String, started: Instant, cx: &mut App) {
         let windows: Vec<_> = alive.iter().take(count).copied().collect();
         watch_controls(handle, generation, windows, key, alive.len() == 1, cx);
     }
+    #[cfg(target_os = "linux")]
+    let first = if hwnd > 0 {
+        handle.update(cx, |v, _, cx| v.watch_x11(generation, (room_w, room_h), place, cx)).ok().flatten()
+    } else { None };
     // show without activating (never brought to the front: the program in front keeps the keyboard), then glass and pictures
     cx.spawn(async move |cx| {
+        // Give a local X server a short head start to size the popup. A slow or missing
+        // compositor must not keep the titles and close buttons waiting (#4875).
+        #[cfg(target_os = "linux")]
+        let rect = if let Some(first) = first {
+            let _ = futures::future::select(first, cx.background_executor().timer(Duration::from_millis(32))).await;
+            let Some(rect) = cx.update(|cx| x11::current_rect(cx, generation)) else { return };
+            rect
+        } else { rect };
         rf_win::window::set_dark_mode(hwnd, dark);
         super::popup_win::show_at(hwnd, rect, cx);
         // (the pointer inside the window, logical px: it may be resting on a card already, and then no hover event comes)
@@ -747,6 +764,8 @@ pub struct PreviewView {
     scale: f32,
     thumbs: Option<ThumbSet<Dwm>>,
     pictures: Vec<Picture>,
+    #[cfg(target_os = "linux")]
+    x11: x11::Pictures,
     hover: Option<usize>,
 }
 
@@ -767,6 +786,8 @@ impl PreviewView {
             scale: 1.0,
             thumbs: None,
             pictures: Vec::new(),
+            #[cfg(target_os = "linux")]
+            x11: x11::Pictures::default(),
             hover: None,
         }
     }
@@ -806,9 +827,11 @@ impl PreviewView {
         self.refresh_pictures(cx)
     }
 
-    /// The buttons' pictures leave the GPU's atlas too, once the frame that still draws them is over: a preview is shown many times a day.
+    /// Retire the buttons and X11 pictures from the GPU atlas after the last frame that draws them.
     fn let_go_images(&mut self, cx: &mut Context<Self>) {
         let old: Vec<_> = self.images.drain(..).flatten().flatten().collect();
+        #[cfg(target_os = "linux")]
+        let old: Vec<_> = old.into_iter().chain(self.x11.stop()).collect();
         if !old.is_empty() {
             cx.defer(move |cx| old.into_iter().for_each(|img| cx.drop_image(img, None)));
         }
@@ -828,12 +851,15 @@ impl PreviewView {
         if resize { self.refresh_pictures(cx); } else { cx.notify(); }
     }
 
+    #[cfg(target_os = "linux")]
+    fn refresh_pictures(&mut self, cx: &mut Context<Self>) -> usize {
+        cx.notify();
+        self.x11.images.iter().flatten().count()
+    }
+
+    #[cfg(not(target_os = "linux"))]
     fn refresh_pictures(&mut self, cx: &mut Context<Self>) -> usize {
         self.thumbs = None;
-        if cfg!(target_os = "linux") {
-            cx.notify();
-            return 0;
-        }
         // THE SAME BOX the card is painted with (`Layout::card(i).picture`), in device px. DWM measures its destination from the window's
         // own top left corner. This window has no frame (`island::make_popup`), so that is the client area's corner and the origin
         // reads (0, 0); while it still had the system's invisible frame (8 px at 100 % on the left) the pictures were drawn that far
@@ -913,6 +939,7 @@ fn rim_cap() -> f32 {
 
 /// Where DWM measures a thumbnail's destination from, relative to the client area: the client area's offset inside the window (the
 /// system's invisible frame). `RUSTYFILES_PREVIEW_THUMB_ORIGIN=0` sends the client rectangles as they are (to compare on the screen).
+#[cfg(not(target_os = "linux"))]
 fn thumb_origin(hwnd: isize) -> (i32, i32) {
     if std::env::var("RUSTYFILES_PREVIEW_THUMB_ORIGIN").is_ok_and(|v| v == "0") {
         return (0, 0);
@@ -954,7 +981,12 @@ impl Render for PreviewView {
             // every rectangle of the card comes from the layout, the same ones the live pictures are placed from
             let b = self.layout.card(i);
             let [x, y, w, h] = b.card;
+            #[cfg(not(target_os = "linux"))]
             let live = matches!(self.pictures.get(i), Some(Picture::Live(_)));
+            #[cfg(target_os = "linux")]
+            let thumbnail = self.x11.images.get(i).cloned().flatten();
+            #[cfg(target_os = "linux")]
+            let live = thumbnail.is_some();
             let hot = self.hover == Some(i);
             let title: SharedString = if card.title.trim().is_empty() { crate::t!("(adsız)").into() } else { card.title.clone().into() };
             let win = card.win;
@@ -973,6 +1005,10 @@ impl Render for PreviewView {
                 .items_center()
                 .justify_center()
                 .when(!live, |d| d.bg(icon_tile).when_some(self.icon.clone(), |d, img| d.child(gpui::img(img).size(px(48.)))));
+            #[cfg(target_os = "linux")]
+            let picture_box = picture_box.when_some(thumbnail, |d, image| {
+                d.child(gpui::img(image).size_full().object_fit(ObjectFit::Contain).rounded(px(4.)))
+            });
             // the title row, above the picture: the small icon, the title, and the x at the card's top right corner, on every card and
             // all the time (not over the picture: DWM's picture is drawn over everything of ours that lies on it)
             let row = div()
