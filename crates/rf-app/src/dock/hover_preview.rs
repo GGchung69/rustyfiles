@@ -362,14 +362,21 @@ fn on_window_close(cx: &mut App) {
 }
 
 /// The window, made now if it was not. `None` when it cannot be made.
-fn ensure_window(island: &Rc<RefCell<IslandGlass>>, cx: &mut App) -> Option<(WindowHandle<PreviewView>, isize, bool)> {
+fn ensure_window(info: &IconInfo, cx: &mut App) -> Option<(WindowHandle<PreviewView>, isize, bool)> {
+    // Swapping to another icon changes the anchor of the XDG popup.
+    // GPUI retains that anchor for the lifetime of the surface (#4875).
+    #[cfg(target_os = "linux")]
+    if super::linux::wayland() && let Some(old) = host_g(cx).made.take() {
+        super::linux::remove_popup(old.hwnd, cx);
+    }
     if let Some(m) = cx.try_global::<PreviewHost>().and_then(|h| h.made.as_ref()) {
         return Some((m.handle, m.hwnd, false));
     }
     let (scale, _, glass) = popup_win::anchor_basis(cx)?;
     let display = cx.primary_display().map(|d| d.id());
-    let isl = island.clone();
-    let handle = popup_win::open_hidden(false, preview::layout(&[None], 1000.0).size(), display, glass, scale, on_window_close, move |_, _| PreviewView::new(isl), cx)?;
+    let isl = info.glass.clone();
+    let origin = popup_win::Origin::Item(glass, info.anchor_x);
+    let handle = popup_win::open_hidden(false, preview::layout(&[None], 1000.0).size(), display, origin, scale, on_window_close, move |_, _| PreviewView::new(isl), cx)?;
     let hwnd = handle.update(cx, |v, window, _| {
         let h = super::popup_win::hwnd_of(window);
         v.hwnd = h;
@@ -397,7 +404,7 @@ fn show_now(key: String, started: Instant, cx: &mut App) {
         return;
     }
     let Some((scale, work, glass)) = popup_win::anchor_basis(cx) else { return };
-    let Some((handle, hwnd, made_now)) = ensure_window(&info.glass, cx) else {
+    let Some((handle, hwnd, made_now)) = ensure_window(&info, cx) else {
         log::warn!("dock: cannot make the hover preview's window");
         return;
     };

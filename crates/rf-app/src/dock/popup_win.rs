@@ -35,22 +35,37 @@ pub fn hide(hwnd: isize, _cx: &mut AsyncApp) {
     rf_win::dock::panel::hide(hwnd);
 }
 
-/// Makes a hidden pop-up window of `initial` logical px near `near` (device px; the real place is set by `show_at`). `on_close` is
+/// An XDG popup needs both its parent island and the position along the
+/// island at creation. Other backends can place the popup later (#4875).
+pub enum Origin {
+    Island(Rect),
+    Item(Rect, f32),
+}
+
+impl From<Rect> for Origin {
+    fn from(glass: Rect) -> Self { Self::Island(glass) }
+}
+
+/// Makes a hidden pop-up window of `initial` logical px near the requested origin (device px). `on_close` is
 /// what Alt+F4 does in it: the window is never destroyed by the user (a destroyed window is never opened again), only put away.
 #[allow(clippy::too_many_arguments)]
 pub fn open_hidden<V: Render + 'static>(
     _grab: bool,
     initial: (f32, f32),
     display: Option<DisplayId>,
-    near: Rect,
+    origin: impl Into<Origin>,
     scale: f32,
     on_close: fn(&mut App),
     build: impl FnOnce(&mut Window, &mut Context<V>) -> V + 'static,
     cx: &mut App,
 ) -> Option<WindowHandle<V>> {
+    let (near, _at) = match origin.into() {
+        Origin::Island(glass) => (glass, None),
+        Origin::Item(glass, at) => (glass, Some(at)),
+    };
     let (x, y, _, _) = super::plan::logical(near, scale);
     #[cfg(target_os = "linux")]
-    let kind = if super::linux::wayland() { super::linux::popup(near, scale, _grab, cx)? } else { WindowKind::PopUp };
+    let kind = if super::linux::wayland() { super::linux::popup(near, _at, scale, _grab, cx)? } else { WindowKind::PopUp };
     #[cfg(not(target_os = "linux"))]
     let kind = WindowKind::PopUp;
     let opts = WindowOptions {

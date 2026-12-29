@@ -245,16 +245,31 @@ fn popup_placement(edge: DockEdge, kind: Kind) -> (A, G, f32, f32) {
     }
 }
 
+fn popup_at(edge: DockEdge, kind: Kind, near: Rect, at: Option<f32>, scale: f32) -> (A, G, f32, f32) {
+    let Some(at) = at else { return popup_placement(edge, kind) };
+    // The click can lie in the gap beside the glass on a continuous
+    // bar. Keep the anchor rectangle inside the parent and offset the
+    // popup along the edge. The compositor slides it back at a corner.
+    let (anchor, gravity, dx, dy) = popup_placement(edge, Kind::Middle);
+    if edge.is_vertical() {
+        let centre = near.top as f32 + near.height() as f32 * 0.5;
+        (anchor, gravity, dx, (at - centre) / scale)
+    } else {
+        let centre = near.left as f32 + near.width() as f32 * 0.5;
+        (anchor, gravity, (at - centre) / scale, dy)
+    }
+}
+
 /// Use a native child of the clicked island. A regular Wayland top-level becomes a tile
 /// and does not follow the panel when the compositor moves it to another output.
-pub(super) fn popup(near: Rect, scale: f32, grab: bool, cx: &App) -> Option<WindowKind> {
+pub(super) fn popup(near: Rect, at: Option<f32>, scale: f32, grab: bool, cx: &App) -> Option<WindowKind> {
     use gpui::popup::{PopupConstraintAdjustment as C, PopupOptions};
     let (parent, kind, rect) = super::host::popup_parent(near, cx)?;
     let (x, y, w, h) = super::plan::logical(rect, scale);
-    let (anchor, gravity, mut dx, mut dy) = popup_placement(super::host::dock_edge(cx), kind);
+    let (anchor, gravity, mut dx, mut dy) = popup_at(super::host::dock_edge(cx), kind, near, at, scale);
     // A tip and the hidden icons are siblings of the same layer. Wayland
     // positions both from that layer, so clear the grid as well (#4875).
-    if !grab && kind == Kind::Right && let Some(grid) = super::panel::overflow_rect(cx) {
+    if !grab && at.is_none() && kind == Kind::Right && let Some(grid) = super::panel::overflow_rect(cx) {
         if dx != 0. { dx += dx.signum() * (grid.width() as f32 / scale + 6.); }
         if dy != 0. { dy += dy.signum() * (grid.height() as f32 / scale + 6.); }
     }
@@ -448,6 +463,18 @@ mod tests {
         let screen = Rect::new(-1280, -100, 0, 900);
         assert_eq!(super::strip_rect(screen, DockEdge::Left), Rect::new(-1280, -100, -1278, 900));
         assert_eq!(super::strip_rect(screen, DockEdge::Bottom), Rect::new(-1280, 898, 0, 900));
+    }
+
+    #[test]
+    fn item_popups_follow_the_click_including_gaps_and_offset_monitors() {
+        use DockEdge::*;
+        let near = Rect::new(748, 930, 852, 991);
+        assert_eq!(popup_at(Bottom, Kind::Middle, near, Some(412.), 1.), (A::Top, G::Top, -388., -6.));
+        assert_eq!(popup_at(Top, Kind::Middle, near, Some(1172.), 1.), (A::Bottom, G::Bottom, 372., 6.));
+        let other = Rect::new(-1600, -200, -1540, -40);
+        assert_eq!(popup_at(Left, Kind::Left, other, Some(-180.), 1.5), (A::Right, G::Right, 6., -40.));
+        assert_eq!(popup_at(Right, Kind::Right, other, Some(30.), 1.5), (A::Left, G::Left, -6., 100.));
+        assert_eq!(popup_at(Bottom, Kind::Right, near, None, 1.), popup_placement(Bottom, Kind::Right));
     }
 
     #[test]

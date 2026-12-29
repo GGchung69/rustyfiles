@@ -493,7 +493,8 @@ fn open_now(req: MenuRequest, cx: &mut App) {
             let near = host::visible_glass_rect_on(req.mon, req.kind, cx).unwrap_or(near);
             let display = cx.primary_display().map(|d| d.id());
             let isl = req.glass.clone();
-            let Some(handle) = popup_win::open_hidden(true, (WIDTH, 200.0), display, near, scale, on_window_close, move |window, cx| MenuView::new(isl, window, cx), cx) else {
+            let origin = popup_win::Origin::Item(near, req.anchor_x);
+            let Some(handle) = popup_win::open_hidden(true, (WIDTH, 200.0), display, origin, scale, on_window_close, move |window, cx| MenuView::new(isl, window, cx), cx) else {
                 log::warn!("dock: cannot make the right island's menu window");
                 return;
             };

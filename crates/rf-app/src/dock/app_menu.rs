@@ -146,14 +146,15 @@ fn on_window_close(cx: &mut App) {
 }
 
 /// The window, made now if it was not (the first right click). `None` when it cannot be made.
-fn ensure_window(island: &Rc<RefCell<IslandGlass>>, cx: &mut App) -> Option<(WindowHandle<MenuView>, isize, bool)> {
+fn ensure_window(req: &MenuRequest, cx: &mut App) -> Option<(WindowHandle<MenuView>, isize, bool)> {
     if let Some(m) = cx.try_global::<MenuHost>().and_then(|h| h.made.as_ref()) {
         return Some((m.handle, m.hwnd, false));
     }
     let (scale, _, glass) = popup_win::anchor_basis(cx)?;
     let display = cx.primary_display().map(|d| d.id());
-    let isl = island.clone();
-    let handle = popup_win::open_hidden(true, (model::WIDTH, 160.0), display, glass, scale, on_window_close, move |window, cx| MenuView::new(isl, window, cx), cx)?;
+    let isl = req.glass.clone();
+    let origin = popup_win::Origin::Item(glass, req.anchor_x);
+    let handle = popup_win::open_hidden(true, (model::WIDTH, 160.0), display, origin, scale, on_window_close, move |window, cx| MenuView::new(isl, window, cx), cx)?;
     let hwnd = handle.update(cx, |_, window, _| super::popup_win::hwnd_of(window)).ok().filter(|h| *h != 0)?;
     host_g(cx).made = Some(Made { handle, hwnd, window: handle.window_id() });
     Some((handle, hwnd, true))
@@ -164,7 +165,7 @@ fn open_now(req: MenuRequest, started: Instant, cx: &mut App) {
         return;
     }
     let Some((scale, work, glass)) = popup_win::anchor_basis(cx) else { return };
-    let Some((handle, hwnd, made_now)) = ensure_window(&req.glass, cx) else {
+    let Some((handle, hwnd, made_now)) = ensure_window(&req, cx) else {
         log::warn!("dock: cannot make the app menu's window");
         return;
     };
