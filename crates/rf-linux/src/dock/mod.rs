@@ -58,6 +58,7 @@ pub mod winmove;
 #[path = "../../../rf-win/src/dock/winops.rs"]
 pub mod winops;
 pub mod x11;
+pub mod x11_shape;
 pub mod zoomwatch;
 
 #[path = "../../../rf-win/src/dock/appmenu.rs"]

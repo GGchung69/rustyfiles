@@ -1320,6 +1320,8 @@ struct Frame<V: Render + 'static> {
     inner: Entity<V>,
     mon: MonId,
     kind: Kind,
+    #[cfg(target_os = "linux")]
+    last_clip: Vec<hit::Part>,
     /// Inset the view by the margins (the left and the right island); the middle island lays itself out in the whole window.
     inset: bool,
 }
@@ -1334,6 +1336,17 @@ impl<V: Render + 'static> Render for Frame<V> {
         let [l, t, r, b] = if self.inset { insets_on(self.mon, self.kind, cx).margins } else { [0.0; 4] };
         let font = dock_font(cx);
         let frame = div().size_full().when_some(font, |d, f| d.font_family(f)).pl(px(l)).pt(px(t)).pr(px(r)).pb(px(b));
+        #[cfg(target_os = "linux")]
+        let frame = frame.when(rf_win::dock::x11_shape::active(), |frame| {
+            // An X server without compositing shows black through transparent
+            // icons. The bounding shape clips this backing to the visible dock.
+            let p = cx.try_global::<Host>().and_then(|h| h.dock(self.mon)?.placed_of(self.kind));
+            frame.when_some(p, |frame, p| {
+                let mut fill = p.glass.borrow().palette(backdrop::now_ms()).fallback_fill().hsla();
+                fill.a = 1.;
+                frame.bg(fill)
+            })
+        });
         #[cfg(target_os = "linux")]
         let frame = frame.children(linux_bar::background(self.mon, self.kind, cx));
         #[cfg(target_os = "linux")]
@@ -1356,13 +1369,29 @@ impl<V: Render + 'static> Render for Frame<V> {
             let w = (f32::from(view.width) - l - r).max(1.);
             let h = (f32::from(view.height) - t - b).max(1.);
             let control = Bounds::new(point(px(l + x), px(t + y)), size(px(w), px(h)));
-            if let Some(bar) = bar_part(self.mon, self.kind, cx) {
+            let bar = bar_part(self.mon, self.kind, cx);
+            if let Some(bar) = bar {
                 // Layer coordinates are already logical. A second division
                 // lost the outer edge and the far end on scaled displays.
                 let scale = if super::linux::wayland() { 1. } else { _window.scale_factor() };
                 _window.set_input_region(Some(&[control, linux_bar::bounds(bar, scale, (x, y))]));
             } else {
                 _window.set_input_region(Some(&[control]));
+            }
+            if rf_win::dock::x11_shape::active()
+                && let Some(dock) = cx.try_global::<Host>().and_then(|host| host.dock(self.mon))
+                && let Some(geo) = dock.geo
+                && let Some(placed) = dock.placed_of(self.kind)
+            {
+                let parts = if let Some(strip) = bar {
+                    vec![hit::Part::Rect(strip)]
+                } else {
+                    side_parts_for(&geo.placement(self.kind), geo.side_unit, dock.side_drop, dock_edge(cx), unified_solid(cx) && self.kind == Kind::Right)
+                };
+                if parts != self.last_clip {
+                    rf_win::dock::x11_shape::clip(placed.hwnd, &parts);
+                    self.last_clip = parts;
+                }
             }
         }
         #[cfg(target_os = "linux")]
@@ -1455,6 +1484,10 @@ fn side_parts_for(pl: &Placement, unit: f32, drop: i32, edge: DockEdge, square_l
     } else {
         Vec::new()
     };
+    #[cfg(target_os = "linux")]
+    if rf_win::dock::x11_shape::active() {
+        return rf_win::dock::x11_shape::outline(g, r, &extra, square_leading, None);
+    }
     hit::parts(g, r, &extra, pl.window.width(), pl.window.height())
 }
 
@@ -1729,7 +1762,17 @@ pub fn set_middle_frame(mon: MonId, glass: &Rc<RefCell<IslandGlass>>, shape: [f3
         if let Some((rhwnd, rwin)) = move_right {
             island::place(rhwnd, rwin);
         }
-        let apply = || region.as_ref().and_then(|r| MiddleRegion::apply(r, |parts| hit::set_region(hwnd, parts)));
+        let apply = || region.as_ref().and_then(|r| MiddleRegion::apply(r, |parts| {
+            #[cfg(target_os = "linux")]
+            {
+                // GPUI has already set the input region. Only an X server
+                // without a compositor needs a separate visual clip (#4875).
+                rf_win::dock::x11_shape::clip(hwnd, parts);
+                true
+            }
+            #[cfg(not(target_os = "linux"))]
+            hit::set_region(hwnd, parts)
+        }));
         let taken = apply();
         glass.borrow_mut().set_shape(shape);
         // The pointer may have stopped on this frame. Give Windows one more chance even if no further frame comes (issue 6720).
@@ -4611,7 +4654,7 @@ fn open_island<V: Render + 'static>(
     let handle = match cx.open_window_sync(opts, move |window, cx| {
         let view = build(window, cx);
         *slot.borrow_mut() = Some(view.clone());
-        cx.new(|_| Frame { inner: view, mon, kind, inset: kind != Kind::Middle })
+        cx.new(|_| Frame { inner: view, mon, kind, inset: kind != Kind::Middle, #[cfg(target_os = "linux")] last_clip: Vec::new() })
     }) {
         Ok(h) => h,
         Err(e) => {

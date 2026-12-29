@@ -59,6 +59,7 @@ static INITIAL_SCREEN: std::sync::OnceLock<Screen> = std::sync::OnceLock::new();
 /// starting the UI. Our own strut must not shrink the next placement a second time.
 pub fn prepare_x11() {
     if let Some(screen) = x11_screen() {
+        super::x11_shape::prepare();
         let _ = INITIAL_SCREEN.set(screen.clone());
         *X11_SCREEN.lock().unwrap_or_else(|p| p.into_inner()) = Some(screen);
         // Intern these before the UI thread sends the first reservation.

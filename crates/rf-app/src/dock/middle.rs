@@ -2380,6 +2380,8 @@ impl Render for MiddleIsland {
         // (from the axes everything above is worked out in, the edge at the bottom, to the window's own, device px)
         let physical = |b: [f32; 4]| rf_win::dock::layout::view_box(b, (physical_w * scale, physical_h * scale), edge);
         let boxes = region_boxes(&pic.out_of_glass, &posed, &self.last_icons, vh, scale, &physical);
+        #[cfg(target_os = "linux")]
+        let edge_boxes = pic.out_of_glass.len() + posed.len()..boxes.len();
         let mut glass_px = plan::to_device(pic.glass, scale);
         // (the glass's bottom edge, which does not move while the dock grows or shrinks)
         let bottom_px = (pic.glass[1] + pic.glass[3]) * scale;
@@ -2441,6 +2443,13 @@ impl Render for MiddleIsland {
         };
         #[cfg(target_os = "linux")]
         super::linux::input_region(window, &parts, env.scale, host::local_slide(mon, Kind::Middle, cx).unwrap_or_default());
+        #[cfg(target_os = "linux")]
+        let parts = if rf_win::dock::x11_shape::active() {
+            // The invisible targets from each icon to the screen edge are
+            // for input only. Painting them leaves tabs below the dock.
+            boxes.drain(edge_boxes);
+            rf_win::dock::x11_shape::outline(physical_glass, r_px, &boxes, unified_solid, bar)
+        } else { parts };
         host::set_middle_frame(mon, &self.glass, physical_glass, parts, cx);
         // side islands that are as tall as the dock (a setting) are as low as it is while it is thin
         host::set_side_squeeze(mon, &sq, cx);
