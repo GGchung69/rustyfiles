@@ -111,6 +111,16 @@ pub struct Preview {
     folder: Option<WeakEntity<crate::folder_view::FolderView>>,
     /// Which folders of the Folder contents tree are open, and the children read for them so far.
     tree: FolderTree,
+    /// A file of the Folder contents tree the pointer rests on (hover peek), and one a single click keeps shown.
+    peek_hover: Option<(PathBuf, Entry)>,
+    peek_hover_pending: Option<PathBuf>,
+    _peek_hover_task: Option<Task<()>>,
+    peek_click: Option<(PathBuf, Entry)>,
+    /// The text of the peeked file, when it is a text file.
+    peek_text: Option<(PathBuf, PreviewText)>,
+    /// The file whose real times and attributes have been read (the picture is not asked for until then).
+    peek_ready: Option<PathBuf>,
+    _peek_task: Option<Task<()>>,
     _extra_task: Option<Task<()>>,
     /// Our own audio / video player for the current target (Media Foundation, in the host
     /// window): created on the first Play, never by just selecting a file.
@@ -878,6 +888,13 @@ impl Preview {
             extra: None,
             folder: None,
             tree: FolderTree::default(),
+            peek_hover: None,
+            peek_hover_pending: None,
+            _peek_hover_task: None,
+            peek_click: None,
+            peek_text: None,
+            peek_ready: None,
+            _peek_task: None,
             _extra_task: None,
             player: None,
             resume: None,
@@ -1942,7 +1959,16 @@ impl Preview {
                 cx.notify();
                 return;
             }
-            TargetDecision::New => self.tree = FolderTree::default(),
+            TargetDecision::New => {
+                self.tree = FolderTree::default();
+                self.peek_hover = None;
+                self.peek_hover_pending = None;
+                self._peek_hover_task = None;
+                self.peek_click = None;
+                self.peek_text = None;
+                self.peek_ready = None;
+                self._peek_task = None;
+            }
         }
         self.histogram = None;
         // A video poster must not stand in for a document while its handler is being looked up.
@@ -2256,6 +2282,122 @@ impl Preview {
         .detach();
     }
 
+    /// The pointer has rested on a file row of the Folder contents tree: after a short dwell its picture shows in the visual
+    /// box above the tree, until the pointer leaves.
+    fn hover_peek_enter(&mut self, path: PathBuf, entry: Entry, cx: &mut Context<Self>) {
+        if self.peek_hover.as_ref().is_some_and(|(p, _)| *p == path) || self.peek_hover_pending.as_ref().is_some_and(|p| *p == path) {
+            return;
+        }
+        self.peek_hover_pending = Some(path.clone());
+        let p = path.clone();
+        self._peek_hover_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(std::time::Duration::from_millis(150)).await;
+            let _ = this.update(cx, |v, cx| {
+                if v.peek_hover_pending.as_ref().is_some_and(|q| *q == p) {
+                    v.peek_hover_pending = None;
+                    v.peek_hover = Some((path.clone(), entry));
+                    v.refresh_peek_text(cx);
+                    cx.notify();
+                }
+            });
+        }));
+    }
+
+    fn hover_peek_leave(&mut self, path: &Path, cx: &mut Context<Self>) {
+        let mut changed = false;
+        if self.peek_hover_pending.as_deref() == Some(path) {
+            self.peek_hover_pending = None;
+            self._peek_hover_task = None;
+            changed = true;
+        }
+        if self.peek_hover.as_ref().is_some_and(|(p, _)| p == path) {
+            self.peek_hover = None;
+            changed = true;
+        }
+        if changed {
+            self.refresh_peek_text(cx);
+            cx.notify();
+        }
+    }
+
+    /// A single click on a file row of the Folder contents tree keeps its picture up; a second click on the same row puts the
+    /// folder's own picture back. (Single clicks on folder rows toggle the tree; double clicks open the row as before.)
+    fn toggle_click_peek(&mut self, path: PathBuf, entry: Entry, cx: &mut Context<Self>) {
+        if self.peek_click.as_ref().is_some_and(|(p, _)| *p == path) {
+            self.peek_click = None;
+        } else {
+            self.peek_click = Some((path, entry));
+        }
+        self.refresh_peek_text(cx);
+        cx.notify();
+    }
+
+    fn clear_click_peek(&mut self, cx: &mut Context<Self>) {
+        self.peek_click = None;
+        self.refresh_peek_text(cx);
+        cx.notify();
+    }
+
+    /// Reads the text of the file a peek shows, off the UI thread; a file already read stays as it is.
+    fn refresh_peek_text(&mut self, cx: &mut Context<Self>) {
+        let peek = self.peek_click.clone().or_else(|| self.peek_hover.clone());
+        let Some((path, e)) = peek else {
+            self.peek_text = None;
+            self.peek_ready = None;
+            self._peek_task = None;
+            return;
+        };
+        if self.peek_ready.as_ref().is_some_and(|p| *p == path) || self.peek_text.as_ref().is_some_and(|(p, _)| *p == path) {
+            return;
+        }
+        self.peek_text = None;
+        self.peek_ready = None;
+        self._peek_task = None;
+        if e.is_dir() {
+            return;
+        }
+        let p = path.clone();
+        let e = e.clone();
+        let work = cx.background_spawn(async move {
+            let real = if p.exists() { Some(p.clone()) } else { crate::archive_view::real_copy(&p) };
+            // (the listing's row has only the name, folder and size: the details need the times too)
+            let meta = std::fs::metadata(&p).ok();
+            let ms = |t: Option<std::time::SystemTime>| t.and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_millis() as i64).unwrap_or(0);
+            let size = meta.as_ref().map(|m| m.len()).unwrap_or(e.size);
+            let modified = meta.as_ref().map(|m| ms(m.modified().ok())).filter(|&v| v > 0).unwrap_or(e.modified_ms);
+            let created = meta.as_ref().map(|m| ms(m.created().ok())).filter(|&v| v > 0).unwrap_or(e.created_ms);
+            #[cfg(windows)]
+            let attrs = {
+                use std::os::windows::fs::MetadataExt;
+                meta.as_ref().map(|m| m.file_attributes()).unwrap_or(e.attrs)
+            };
+            #[cfg(not(windows))]
+            let attrs = e.attrs;
+            let entry = Entry::new(&e.name, if e.is_dir() { rf_core::EntryKind::Dir } else { rf_core::EntryKind::File }, size, modified, created, attrs);
+            let text = if is_text_like(&e) && e.size > 0 && !entry.is_cloud_placeholder() {
+                real.and_then(|r| read_text_head(&r)).map(|t| rf_core::textload::break_long_lines(t, TEXT_LINE_LIMIT))
+            } else {
+                None
+            };
+            (entry, text)
+        });
+        self._peek_task = Some(cx.spawn(async move |this, cx| {
+            let (entry, t) = work.await;
+            let _ = this.update(cx, |v, cx| {
+                let same = v.peek_hover.as_ref().is_some_and(|(p, _)| *p == path) || v.peek_click.as_ref().is_some_and(|(p, _)| *p == path);
+                if same {
+                    if let Some((_, e)) = v.peek_hover.as_mut().filter(|(p, _)| *p == path) { *e = entry.clone(); }
+                    if let Some((_, e)) = v.peek_click.as_mut().filter(|(p, _)| *p == path) { *e = entry; }
+                    if v.peek_text.as_ref().is_none_or(|(tp, _)| *tp != path) {
+                        v.peek_text = t.map(|t| (path.clone(), PreviewText::Plain(t.into())));
+                    }
+                    v.peek_ready = Some(path.clone());
+                    cx.notify();
+                }
+            });
+        }));
+    }
+
     /// Walks `path` for the pane's folder size, on a background thread (the shared size cache); a newer target stops it.
     fn start_folder_size(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -2419,6 +2561,9 @@ fn render_extra_sized(
                 let row_path = row.path.clone();
                 let is_dir = row.dir;
                 let toggle_path = row.path.clone();
+                let hover_path = row.path.clone();
+                let peek_entry = Entry::new(&row.name, if row.dir { rf_core::EntryKind::Dir } else { rf_core::EntryKind::File }, row.size, 0, 0, 0);
+                let hover_entry = peek_entry.clone();
                 let chevron: AnyElement = if following && row.dir {
                     div()
                         .id(("pv-extra-toggle", i))
@@ -2449,19 +2594,31 @@ fn render_extra_sized(
                     .gap_2()
                     .items_center()
                     .text_xs()
-                    .when(following && folder.is_some() && !row.note, |d| {
+                    .when(following && !row.note, |d| {
                         d.cursor_pointer().hover(|s| s.bg(p.hover)).on_mouse_down(
                             MouseButton::Left,
-                            cx.listener(move |_, ev: &MouseDownEvent, _, cx| {
+                            cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
                                 // (a single click stays: selecting the item would change the pane under the pointer
                                 // before the second click arrives)
-                                if ev.click_count >= 2
-                                    && let Some(folder) = folder.clone().and_then(|f| f.upgrade())
-                                {
-                                    folder.update(cx, |v, cx| v.open_preview_row(row_path.clone(), is_dir, cx));
+                                if ev.click_count >= 2 {
+                                    this.clear_click_peek(cx);
+                                    if let Some(folder) = folder.clone().and_then(|f| f.upgrade()) {
+                                        folder.update(cx, |v, cx| v.open_preview_row(row_path.clone(), is_dir, cx));
+                                    }
+                                } else if !is_dir {
+                                    this.toggle_click_peek(row_path.clone(), peek_entry.clone(), cx);
                                 }
                             }),
                         )
+                        .when(!row.dir, |d| {
+                            d.on_hover(cx.listener(move |this, on: &bool, _, cx| {
+                                if *on {
+                                    this.hover_peek_enter(hover_path.clone(), hover_entry.clone(), cx);
+                                } else {
+                                    this.hover_peek_leave(&hover_path, cx);
+                                }
+                            }))
+                        })
                     })
                     // (an archive's list has nothing to open, and keeps its rows at the edge)
                     .when(following, |d| d.child(chevron))
@@ -2635,6 +2792,10 @@ impl Preview {
         }
         let cat = self.effective_category(&path, &e);
         let dir = path.parent().map(Path::to_path_buf).unwrap_or_default();
+        // (hovering or clicking a file of the Folder contents tree shows it in the box above the tree)
+        let peek = self.peek_click.clone().or_else(|| self.peek_hover.clone());
+        let peek_text = self.peek_text.as_ref().filter(|(tp, _)| peek.as_ref().is_some_and(|(pp, _)| pp == tp)).map(|(_, t)| t.clone());
+        let peek_name = peek.as_ref().map(|(_, pe)| pe.name.clone());
         let real = self.real_of(&path);
         let pdf = self.own_pdf(real.as_ref(), &e, p.hover, cx);
         let handler = pdf.is_none() && !self.is_hidden() && real.is_some() && self.wants_handler(&path, &e, cx);
@@ -2704,34 +2865,94 @@ impl Preview {
                 };
                 pane_picture_px(logical * window.scale_factor())
             };
-            let thumb = self.thumb_or_hold(&dir, &e, want, cx);
+            let has_text = matches!(peek_text, Some(PreviewText::Plain(_)));
+            let peek_ready = peek.as_ref().is_some_and(|(p, _)| self.peek_ready.as_ref().is_some_and(|q| q == p));
+            let peek_cat = peek.as_ref().filter(|(_, pe)| !pe.is_dir()).map(|(pp, pe)| self.effective_category(pp, pe));
+            let thumb = if has_text || !peek_ready {
+                None
+            } else if let Some((pp, pe)) = peek.as_ref().filter(|(_, pe)| !pe.is_dir()) {
+                if pe.is_cloud_placeholder() {
+                    None
+                } else {
+                    let pdir = pp.parent().map(Path::to_path_buf).unwrap_or_default();
+                    let want = pane_ask_px(pe, want);
+                    self.images.update(cx, |c, cx| c.pane_picture(&pdir, pe, want, cx)).0
+                }
+            } else {
+                self.thumb_or_hold(&dir, &e, want, cx)
+            };
             // Settings › "Windows' icons while pictures load" › "Preview pane": what has no picture shows Windows' own big icon for its
             // type (a folder's, a program's own), as Explorer's preview pane does, instead of ours
-            let preview_win_icons = cx.global::<crate::settings::Settings>().effective_windows_preview_icons().applies(e.is_dir());
+            let preview_win_icons = !has_text && peek_cat.is_none() && peek.is_none() && cx.global::<crate::settings::Settings>().effective_windows_preview_icons().applies(e.is_dir());
             // (a program's, a shortcut's or a `.url`'s own icon is the file's own picture, not a placeholder for one still loading: it comes
             //  from `thumb_or_hold` whatever this setting says, so it is not asked for twice — issue 3290)
-            let windows_icon = if thumb.is_none() && preview_win_icons && !icons::has_own_icon(&e) {
+            let windows_icon = if !has_text && peek_cat.is_none() && peek.is_none() && thumb.is_none() && preview_win_icons && !icons::has_own_icon(&e) {
                 self.images.update(cx, |c, cx| c.windows_icon(&dir, &e, 256, cx))
             } else {
                 None
             };
             // The picture keeps a 12 px breathing room inside its box, as it did before the box could be dragged taller.
             let image_h = (picture_h - 12.).max(0.);
-            let visual: AnyElement = match (thumb, windows_icon) {
-                (Some(im), _) => img(im).w_full().map(|i| if fill { i.h_full() } else { i.h(px(image_h)) }).object_fit(ObjectFit::Contain).into_any_element(),
-                (None, Some(icon)) => img(icon).size(px(128.)).object_fit(ObjectFit::Contain).into_any_element(),
-                (None, None) if preview_win_icons => div().size(px(96.)).flex_shrink_0().into_any_element(),
-                (None, None) => Icon::new(icons::icon_for(cat)).size(px(96.)).text_color(theme::kind_color(cat, p.dark)).into_any_element(),
+            let shown_cat = peek_cat.unwrap_or(cat);
+            let has_text = matches!(peek_text, Some(PreviewText::Plain(_)));
+            let visual: AnyElement = if let Some(PreviewText::Plain(text)) = &peek_text {
+                div()
+                    .id("pv-peek-text")
+                    .w_full()
+                    .h_full()
+                    .overflow_y_scroll()
+                    .restrict_scroll_to_axis()
+                    .p_2()
+                    .font_family("Cascadia Mono")
+                    .text_xs()
+                    .text_color(p.text_secondary)
+                    .child(code_text(text, None, window, cx))
+                    .into_any_element()
+            } else {
+                match (thumb, windows_icon) {
+                    (Some(im), _) => img(im).w_full().map(|i| if fill { i.h_full() } else { i.h(px(image_h)) }).object_fit(ObjectFit::Contain).into_any_element(),
+                    (None, Some(icon)) => img(icon).size(px(128.)).object_fit(ObjectFit::Contain).into_any_element(),
+                    (None, None) if preview_win_icons => div().size(px(96.)).flex_shrink_0().into_any_element(),
+                    (None, None) => Icon::new(icons::icon_for(shown_cat)).size(px(96.)).text_color(theme::kind_color(shown_cat, p.dark)).into_any_element(),
+                }
             };
+            let peek_badge = peek_name.clone().map(|name| {
+                h_flex()
+                    .absolute()
+                    .bottom_2()
+                    .left_2()
+                    .items_center()
+                    .gap_1()
+                    .px_2()
+                    .py_1()
+                    .rounded(theme::RADIUS_SM)
+                    .bg(p.tile_bg)
+                    .border_1()
+                    .border_color(p.border)
+                    .child(div().max_w(px(150.)).overflow_hidden().whitespace_nowrap().text_xs().text_color(p.text_secondary).child(crate::rtl::display_text(&name)))
+                    .when(self.peek_click.is_some(), |d| {
+                        d.child(
+                            div()
+                                .id("pv-peek-close")
+                                .cursor_pointer()
+                                .hover(|s| s.bg(p.pressed))
+                                .child(Icon::new(L::X).size(icon::XS).text_color(p.text_secondary))
+                                .on_click(cx.listener(|this, _, _, cx| this.clear_click_peek(cx))),
+                        )
+                    })
+                    .into_any_element()
+            });
             div()
+                .relative()
                 .w_full()
                 .map(|d| if fill { d.flex_1().min_h(px(232.)) } else { d.h(px(picture_h)) })
                 .flex()
-                .items_center()
-                .justify_center()
+                .when(has_text, |d| d.items_start().justify_start())
+                .when(!has_text, |d| d.items_center().justify_center())
                 .rounded(theme::RADIUS)
                 .bg(p.hover)
                 .child(visual)
+                .children(peek_badge)
                 .into_any_element()
         };
         // a text file whose text is shown: no big type icon above it, the text takes the room (issue 800)
@@ -2836,11 +3057,15 @@ impl Preview {
             }
         }
 
+        // (a peeked file's own details are shown, not the folder's)
+        let (prop_path, prop_entry) = peek.as_ref().map(|(pp, pe)| (pp.clone(), pe.clone())).unwrap_or_else(|| (path.clone(), e.clone()));
         let mut props = v_flex().w_full().gap_1p5();
-        for (k, v) in self.property_rows(&path, &e, cx) {
+        for (k, v) in self.property_rows(&prop_path, &prop_entry, cx) {
             props = props.child(prop_row(&p, k, v));
         }
-        let hash_section: Option<AnyElement> = if e.is_dir() {
+        let hash_section: Option<AnyElement> = if peek.is_some() {
+            None
+        } else if e.is_dir() {
             // a folder's size on request (discussion 1127): the button until it is asked for
             let asked = self.folder_size.as_ref().is_some_and(|(fp, _)| *fp == path);
             (cx.global::<crate::settings::Settings>().preview_folder_size_on_request && !asked && crate::archive_view::folder_has_size(&path)).then(|| {

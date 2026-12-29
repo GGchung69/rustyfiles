@@ -304,18 +304,12 @@ fn perform(action: ClickAction, launch: Option<Launch>, here: Option<super::open
 /// [`rf_win::dock::launch::perform`], with the Dock's own tray engine restoring already-running QQ/Weixin/WeChat instances via their
 /// native tray callback before falling back to hidden-window restoration or a fresh start.
 fn perform_in_app(action: ClickAction, launch: Option<&Launch>, cursor: (i32, i32), allow_tray_restore: bool) -> anyhow::Result<()> {
-    if action == ClickAction::Start && !allow_tray_restore {
-        return match launch {
-            Some(l) => rf_win::dock::launch::start(l),
-            None => Ok(()),
-        };
-    }
-    if action == ClickAction::Start
-        && allow_tray_restore
-        && let Some(l) = launch
-        && let Some(exe) = rf_win::dock::launch::resolve_tray_chat_program(l)
-    {
-        if restore_tray_chat_program(&exe, cursor) {
+    if action == ClickAction::Start {
+        let Some(l) = launch else { return Ok(()) };
+        if allow_tray_restore
+            && let Some(exe) = rf_win::dock::launch::resolve_tray_chat_program(l)
+            && restore_tray_chat_program(&exe, cursor)
+        {
             return Ok(());
         }
         return rf_win::dock::launch::start(l);

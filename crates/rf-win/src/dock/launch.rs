@@ -199,7 +199,7 @@ fn activate_for_files(aumid: &str, files: &[std::path::PathBuf]) -> anyhow::Resu
 fn open_with_shell(file: &std::ffi::OsStr, args: &str, dir: Option<&std::path::Path>) -> anyhow::Result<()> {
     use windows::Win32::UI::Shell::{SEE_MASK_NOASYNC, SHELLEXECUTEINFOW, ShellExecuteExW};
     use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
-    use windows::core::{PCWSTR, w};
+    use windows::core::PCWSTR;
     crate::shell::ensure_com();
     let file = crate::wide::wide(file);
     let args = (!args.is_empty()).then(|| crate::wide::wide(args));
@@ -210,7 +210,9 @@ fn open_with_shell(file: &std::ffi::OsStr, args: &str, dir: Option<&std::path::P
         // NOASYNC: the call returns when the shell is done. It runs on a thread that ends right after, and a verb the shell hands to
         // another thread (DDE, some extensions) would otherwise be lost with it.
         fMask: mon_mask | SEE_MASK_NOASYNC,
-        lpVerb: w!("open"),
+        // Null verb (the default action, as Explorer and `crate::shell` use): passing "open" on a `.lnk` makes `ShellExecuteExW`
+        // enumerate and load every registered `ContextMenuHandlers` shell extension before starting the target.
+        lpVerb: PCWSTR::null(),
         lpFile: PCWSTR(file.as_ptr()),
         lpParameters: args.as_ref().map_or(PCWSTR::null(), |a| PCWSTR(a.as_ptr())),
         lpDirectory: dir.as_ref().map_or(PCWSTR::null(), |d| PCWSTR(d.as_ptr())),
