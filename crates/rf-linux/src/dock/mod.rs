@@ -14,6 +14,7 @@ pub mod model;
 #[path = "../../../rf-win/src/dock/monitors.rs"]
 pub mod monitors;
 pub mod panel;
+pub(crate) mod placement;
 pub mod startapps;
 pub mod startrecent;
 pub mod startuser;

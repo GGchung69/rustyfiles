@@ -25,6 +25,21 @@ impl MonitorInfo {
 }
 
 static DISPLAYS: Mutex<Vec<super::monitors::Display>> = Mutex::new(Vec::new());
+static KWIN_LAYOUT: Mutex<Vec<(String, Rect)>> = Mutex::new(Vec::new());
+
+// The same coordinate space as KWin's frameGeometry, including outputs
+// with a different scale from their neighbour (#4875).
+pub(crate) fn set_kwin_layout(layout: Vec<(String, Rect)>) {
+    let mut last = KWIN_LAYOUT.lock().unwrap_or_else(|p| p.into_inner());
+    if *last == layout { return; }
+    *last = layout;
+    drop(last);
+    notify(SystemEvent::LayoutChanged);
+}
+
+pub fn kwin_bounds(name: &str) -> Option<Rect> {
+    KWIN_LAYOUT.lock().unwrap_or_else(|p| p.into_inner()).iter().find(|(n, _)| n == name).map(|(_, r)| *r)
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Screen {
@@ -58,6 +73,27 @@ fn screen_dpi(screen: Rect, logical: Rect) -> u32 {
     (96. * screen.width() as f32 / logical.width() as f32).round().max(1.) as u32
 }
 
+// Some compositors report (0, 0) for every wl_output. The layer surfaces
+// are positioned relative to their own output, but the shared dock layout
+// needs disjoint spaces for hits, coverage and fullscreen checks (#4875).
+fn separate_outputs(list: &mut [super::monitors::Display]) {
+    let mut end = list.iter().map(|m| m.info.rect.right).max().unwrap_or(0);
+    for i in 1..list.len() {
+        let (prev, tail) = list.split_at_mut(i);
+        let m = &mut tail[0];
+        let r = m.info.rect;
+        if !m.name.starts_with("wayland-") || !prev.iter().any(|p| (p.info.rect.left, p.info.rect.top) == (r.left, r.top)) {
+            continue;
+        }
+        let dx = end - r.left;
+        m.info.rect.left += dx;
+        m.info.rect.right += dx;
+        m.info.work.left += dx;
+        m.info.work.right += dx;
+        end = m.info.rect.right;
+    }
+}
+
 pub fn set_displays(mut list: Vec<super::monitors::Display>) {
     if let Some(initial) = INITIAL_SCREEN.get()
         && let Some(screen) = X11_SCREEN.lock().unwrap_or_else(|p| p.into_inner()).as_ref()
@@ -72,6 +108,7 @@ pub fn set_displays(mut list: Vec<super::monitors::Display>) {
         }
     }
     super::monitors::order(&mut list);
+    separate_outputs(&mut list);
     *DISPLAYS.lock().unwrap_or_else(|p| p.into_inner()) = list;
 }
 
@@ -166,7 +203,7 @@ pub enum SystemEvent {
     TimeChanged,
     ShellChanged(ShellMode),
     DisplayWake,
-    /// A window moved to another monitor. Linux has no window event for this yet.
+    /// A window moved to another monitor or desktop.
     WindowChangedMonitor,
 }
 
@@ -284,13 +321,15 @@ impl DockSystem {
     }
 
     pub fn fullscreen(&self) -> bool {
-        false
+        super::fullscreen::on_primary()
     }
 }
 
 pub fn set_own_band(_band: Option<Rect>) {}
 pub fn watch_all_monitors(_on: bool) {}
-pub fn check_fullscreen_now() {}
+pub fn check_fullscreen_now() {
+    notify(SystemEvent::Fullscreen(super::fullscreen::on_primary()));
+}
 pub fn take_edge(_band: Rect) {}
 pub fn give_back_edge() {}
 pub fn appbar_held() -> bool {
@@ -320,6 +359,19 @@ mod tests {
             ("HDMI-2".into(), Rect::new(1920, 0, 3840, 1080), Rect::new(1920, 0, 3840, 1040), false),
             ("eDP-1".into(), Rect::new(0, 0, 1920, 1080), Rect::new(0, 0, 1920, 1040), true),
         ]
+    }
+
+    #[test]
+    fn identical_wayland_origins_leave_each_layer_its_own_work_area() {
+        let display = |handle| super::super::monitors::Display {
+            name: format!("wayland-{handle}"), primary: handle == 1,
+            info: MonitorInfo { handle, dpi: 96, rect: Rect::new(0, 0, 1600, 900), work: Rect::new(10, 0, 1600, 860) },
+        };
+        let mut list = [display(1), display(2), display(3)];
+        separate_outputs(&mut list);
+        assert_eq!(list[0].info.rect, Rect::new(0, 0, 1600, 900));
+        assert_eq!(list[1].info.work, Rect::new(1610, 0, 3200, 860));
+        assert_eq!(list[2].info.rect, Rect::new(3200, 0, 4800, 900));
     }
 
     #[test]

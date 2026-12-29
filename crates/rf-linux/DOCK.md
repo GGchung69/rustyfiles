@@ -30,15 +30,24 @@ the switch in Settings to stop future starts.
 - Choose which monitors show the dock, its edge and whether maximized
   windows should leave room for it. When your desktop already has a panel
   at the bottom, try the right edge.
+- You can keep pins, Start or the places on the main screen and show
+  running apps on the screen with their window. Fullscreen windows hide
+  the dock on their own screen. In Dock settings you can also choose
+  when the dock gets smaller or hides and how quickly it reappears.
 
 ## Desktop support
 
 | Session | Window list and placement |
 | --- | --- |
-| Plasma 6 on Wayland | Layer shell places the dock. A KWin script tracks windows while the dock runs. |
-| Sway and compatible Wayland desktops | Placement uses layer shell. Listing and switching windows needs `wlr-foreign-toplevel-management`. |
+| Plasma 6 on Wayland | Layer shell places the dock. A temporary KWin script reports windows, workspaces and monitor coordinates, including screens with different scales. |
+| Sway and compatible Wayland desktops | Placement uses layer shell. Listing and switching windows needs `wlr-foreign-toplevel-management`. Sway ignores minimize requests. |
 | GNOME Shell 48 on Wayland | The dock uses XWayland. Install the [optional GNOME extension](gnome/README.md) to list and control native Wayland windows. |
 | X11 | The dock uses RandR monitors and EWMH work areas. Choose an outer screen edge when reserving room between adjacent monitors would cover a neighbour. |
+
+On Plasma, GNOME with the extension, and X11, you can limit the list to
+the current workspace. The wlroots protocol reports outputs and fullscreen
+state but omits workspaces and ordinary window coordinates. The dock cannot
+detect overlap with an ordinary window there.
 
 A desktop that exposes no window list can still launch pinned applications.
 The dock stores its own pins in `dock-pins.json` in your rustyfiles settings

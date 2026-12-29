@@ -1013,6 +1013,25 @@ pub fn weather_room(cx: &App) -> Option<(f32, f32, f32)> {
     Some((geo.area_width as f32 / u, home.widths.right * geo.side_unit / u, home.widths.middle * geo.unit / u))
 }
 
+// Wayland reports positions relative to each island. Convert back to the
+// same monitor coordinates as the glass used by the thin dock (#4875).
+#[cfg(target_os = "linux")]
+pub(super) fn island_pointer(cx: &mut App) -> Option<(i32, i32, bool)> {
+    let handles: Vec<_> = cx.try_global::<Host>()?.docks.iter().flat_map(|d| {
+        d.placed.iter().filter_map(|p| Some((p.handle, d.geo?.placement(p.kind).window)))
+    }).collect();
+    handles.into_iter().find_map(|(handle, r)| {
+        handle.update(cx, |_, w, _| {
+            if !w.is_window_hovered() { return None; }
+            let point = w.mouse_position();
+            let scale = if super::linux::wayland() { 1. } else { w.scale_factor() };
+            let x = (f32::from(point.x) * scale).floor() as i32;
+            let y = (f32::from(point.y) * scale).floor() as i32;
+            (x >= 0 && y >= 0 && x < r.width() && y < r.height()).then_some((x + r.left, y + r.top, false))
+        }).ok().flatten()
+    })
+}
+
 /// The compositor places an XDG popup relative to the layer surface it belongs to (#4875).
 #[cfg(target_os = "linux")]
 pub(super) fn popup_parent(near: Rect, cx: &App) -> Option<(AnyWindowHandle, Kind, Rect)> {
@@ -4354,7 +4373,9 @@ fn publish_linux_displays(cx: &App) -> bool {
         .into_iter()
         .map(|d| {
             let id = d.id();
-            (format!("display-{}", u64::from(id)), rect_of(d.bounds()), rect_of(d.visible_bounds()), primary.is_some_and(|p| p == id))
+            let name = super::linux::display_name(d.as_ref());
+            let logical = rf_win::dock::system::kwin_bounds(&name);
+            (name, logical.unwrap_or_else(|| rect_of(d.bounds())), logical.unwrap_or_else(|| rect_of(d.visible_bounds())), primary.is_some_and(|p| p == id))
         })
         .collect();
     if !list.is_empty() && !list.iter().any(|(_, _, _, primary)| *primary) {

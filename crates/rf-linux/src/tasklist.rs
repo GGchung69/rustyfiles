@@ -173,12 +173,12 @@ fn native_id(hwnd: isize, wayland: bool, mixed: bool) -> Option<isize> {
 /// One read of the current backend's window list: tasks, their X11 `WM_CLASS` map (empty on Wayland) and the foreground id.
 fn snapshot_on(all_desktops: bool) -> (Vec<Task>, HashMap<isize, (String, String)>, isize) {
     if wayland_session() {
-        let (tasks, foreground) = wayland::snapshot();
+        let (tasks, foreground) = wayland::snapshot(all_desktops);
         (tasks, HashMap::new(), foreground)
     } else {
         let mut snap = x11::snapshot(all_desktops);
         if gnome_dock() {
-            let (mut native, foreground) = wayland::snapshot();
+            let (mut native, foreground) = wayland::snapshot(all_desktops);
             for task in &mut native {
                 task.hwnd += NATIVE;
             }

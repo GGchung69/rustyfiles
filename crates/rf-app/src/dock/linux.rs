@@ -36,13 +36,19 @@ pub(super) fn hide(window: &Window, edge: DockEdge, reveal: bool) {
     window.set_input_region(Some(if reveal { &strip } else { &[] }));
 }
 
-/// Two outputs can report identical bounds. Select the output by its GPUI id, even if it
-/// was connected after startup or has the same resolution as another monitor.
+// The task list uses another Wayland connection. GPUI's UUID, unlike a
+// proxy id, names the same output on both connections and after a replug.
+pub(super) fn display_name(display: &dyn gpui::PlatformDisplay) -> String {
+    if wayland() && let Ok(id) = display.uuid() {
+        return format!("wayland-{}", id.simple());
+    }
+    format!("display-{}", u64::from(display.id()))
+}
+
 pub(super) fn display_for(name: Option<&str>, cx: &App) -> Option<DisplayId> {
     let monitors = rf_win::dock::monitors::displays();
     let name = name.or_else(|| monitors.iter().find(|m| m.primary).map(|m| m.name.as_str()))?;
-    let id = name.strip_prefix("display-")?.parse::<u64>().ok()?;
-    cx.displays().into_iter().map(|d| d.id()).find(|&d| u64::from(d) == id)
+    cx.displays().into_iter().find(|d| display_name(d.as_ref()) == name).map(|d| d.id())
 }
 
 pub(super) fn rect_of(b: Bounds<Pixels>) -> Rect {

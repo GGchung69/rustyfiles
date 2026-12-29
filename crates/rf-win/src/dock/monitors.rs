@@ -126,7 +126,9 @@ pub fn monitor_of_window(hwnd: isize) -> Option<isize> {
 }
 #[cfg(not(windows))]
 pub fn monitor_of_window(hwnd: isize) -> Option<isize> {
-    super::system::primary_monitor().filter(|_| crate::tasklist::cached_window(hwnd).is_some()).map(|m| m.handle)
+    super::placement::monitor_of(hwnd).or_else(|| {
+        super::system::cached_displays().into_iter().find(|d| d.primary && crate::tasklist::cached_window(hwnd).is_some()).map(|d| d.info.handle)
+    })
 }
 
 /// The primary monitor first, the others left to right and then top to bottom (ties by name).

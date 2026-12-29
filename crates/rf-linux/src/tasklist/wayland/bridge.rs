@@ -34,6 +34,16 @@ struct Row {
     app: String,
     active: bool,
     minimized: bool,
+    #[serde(flatten)]
+    placement: super::Placement,
+}
+
+fn outputs(json: &str) -> Result<Vec<(String, crate::dock::Rect)>> {
+    let screens: Vec<(String, [i32; 4])> = serde_json::from_str(json)?;
+    screens.into_iter().map(|(name, frame)| {
+        ensure!(!name.is_empty(), "unnamed screen");
+        Ok((super::display_name(&name), super::frame_rect(frame).context("invalid screen dimensions")?))
+    }).collect()
 }
 
 fn windows(json: &str) -> Result<HashMap<u32, WaylandWindow>> {
@@ -47,6 +57,7 @@ fn windows(json: &str) -> Result<HashMap<u32, WaylandWindow>> {
             app_id: (!row.app.is_empty()).then_some(row.app),
             minimized: row.minimized,
             activated: row.active,
+            placement: row.placement,
         });
     }
     Ok(out)
@@ -170,6 +181,16 @@ fn serve(bus: &mut SessionBus, owner: &str, shared: &Windows, commands: &Receive
                     continue;
                 }
                 match m.member.as_deref() {
+                    Some("Outputs") if !gnome => {
+                        if let Some(json) = Reader::new(&m.body, m.le).string()
+                            && let Ok(layout) = outputs(json)
+                        {
+                            crate::dock::system::set_kwin_layout(layout);
+                        }
+                        if m.flags & FLAG_NO_REPLY_EXPECTED == 0 {
+                            bus.send_reply(m.serial, Some(owner), None, &[])?;
+                        }
+                    }
                     Some("Windows") => {
                         let json = Reader::new(&m.body, m.le).string().context("missing window list")?;
                         let updated = windows(json)?;
@@ -265,6 +286,26 @@ mod tests {
         assert!(in_use(xml, 2));
         assert!(!in_use(xml, 1));
         assert!(!in_use(xml, 0));
+    }
+
+    #[test]
+    fn kwin_positions_a_fractionally_scaled_output_in_logical_pixels() {
+        let screens = outputs(r#"[["X11-0",[0,0,1200,800]],["X11-1",[1200,0,960,640]]]"#).unwrap();
+        assert_eq!(screens[1].0, super::super::display_name("X11-1"));
+        assert_eq!(screens[1].1, crate::dock::Rect::new(1200, 0, 2160, 640));
+        assert!(outputs(r#"[["screen",[2147483647,0,1200,900]]]"#).is_err());
+        assert!(outputs(r#"[["screen",[0,0,0,900]]]"#).is_err());
+    }
+
+    #[test]
+    fn current_desktop_and_placement_are_optional_in_the_window_bridge() {
+        let list = windows(r#"[{"id":1,"title":"Demo","app":"test","active":false,"minimized":false,
+            "frame":[-900,40,800,600],"maximized":true,"elsewhere":true,"attention":true}]"#).unwrap();
+        let info = &list[&1].placement;
+        assert!(info.maximized && info.elsewhere && info.attention);
+        assert_eq!(info.rect(None), Some(crate::dock::Rect::new(-900, 40, -100, 640)));
+        let bad = super::super::Placement { frame: Some([i32::MAX, 0, 800, 600]), ..Default::default() };
+        assert_eq!(bad.rect(None), None);
     }
 
     #[test]

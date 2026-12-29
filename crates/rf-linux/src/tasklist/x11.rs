@@ -125,6 +125,10 @@ fn snapshot_inner(all_desktops: bool) -> anyhow::Result<Snap> {
     let wm_state = atom("WM_STATE")?;
     let skip_taskbar = atom("_NET_WM_STATE_SKIP_TASKBAR")?;
     let hidden = atom("_NET_WM_STATE_HIDDEN")?;
+    let full = atom("_NET_WM_STATE_FULLSCREEN")?;
+    let horizontal = atom("_NET_WM_STATE_MAXIMIZED_HORZ")?;
+    let vertical = atom("_NET_WM_STATE_MAXIMIZED_VERT")?;
+    let urgent = atom("_NET_WM_STATE_DEMANDS_ATTENTION")?;
     let mut ignored_ids = HashMap::new();
     for name in IGNORED_TYPES {
         ignored_ids.insert(atom(&format!("_NET_WM_WINDOW_TYPE_{name}"))?, name);
@@ -143,6 +147,7 @@ fn snapshot_inner(all_desktops: bool) -> anyhow::Result<Snap> {
     };
     ids.retain(|&id| id != 0 && id != root);
     let mut facts = Vec::with_capacity(ids.len());
+    let mut placements = Vec::new();
     for id in ids {
         let Some(attrs) = conn.get_window_attributes(id).ok().and_then(|c| c.reply().ok()) else { continue };
         let title = get_text(id, net_wm_name).or_else(|| get_text(id, u32::from(AtomEnum::WM_NAME))).unwrap_or_default();
@@ -168,6 +173,25 @@ fn snapshot_inner(all_desktops: bool) -> anyhow::Result<Snap> {
             .into_iter()
             .filter_map(|t| ignored_ids.get(&t).map(|n| format!("_NET_WM_WINDOW_TYPE_{n}")))
             .collect();
+        let desktop = get_u32s(id, net_wm_desktop).first().copied();
+        if !attrs.override_redirect && !states.contains(&skip_taskbar) && types.is_empty() {
+            // X11 positions are relative to the window manager's frame.
+            // Translate the client origin back to the shared root (#4875).
+            let rect = (|| {
+                let geometry = conn.get_geometry(id).ok()?;
+                let translate = conn.translate_coordinates(id, root, 0, 0).ok()?;
+                let (g, top) = (geometry.reply().ok()?, translate.reply().ok()?);
+                Some(crate::dock::Rect::from_xywh(top.dst_x.into(), top.dst_y.into(), g.width.into(), g.height.into()))
+            })();
+            let here = desktop.is_none_or(|d| d == u32::MAX || current_desktop.is_none_or(|c| d == c));
+            placements.push(crate::dock::placement::Window {
+                id: id as isize, rect, output: None, active: false, attention: states.contains(&urgent),
+                maximized: states.contains(&horizontal) && states.contains(&vertical),
+                fullscreen: states.contains(&full),
+                elsewhere: !here,
+                visible: here && !minimized && attrs.map_state == MapState::VIEWABLE,
+            });
+        }
         facts.push(WindowFacts {
             id: id as isize,
             title,
@@ -178,14 +202,21 @@ fn snapshot_inner(all_desktops: bool) -> anyhow::Result<Snap> {
             minimized,
             skip_taskbar: states.contains(&skip_taskbar),
             window_types: types,
-            desktop: get_u32s(id, net_wm_desktop).first().copied(),
+            desktop,
             override_redirect: attrs.override_redirect,
         });
     }
     let classes: HashMap<isize, (String, String)> = facts.iter().filter_map(|f| f.wm_class.clone().map(|c| (f.id, c))).collect();
-    let task_ids: Vec<u32> = select_tasks(facts.clone(), current_desktop, all_desktops).iter().map(|t| t.hwnd as u32).collect();
     let tasks = select_tasks(facts, current_desktop, all_desktops);
+    let task_ids: Vec<u32> = tasks.iter().map(|t| t.hwnd as u32).collect();
     let foreground = active_window(conn, root, net_active_window, &task_ids);
+    for window in &mut placements { window.active = window.id == foreground; }
+    if !super::gnome_dock() && crate::dock::zoomwatch::watches_pointer() {
+        let pointer = conn.query_pointer(root).ok().and_then(|c| c.reply().ok())
+            .filter(|p| p.same_screen).map(|p| (p.root_x.into(), p.root_y.into(), p.mask.bits() & 0x1f00 != 0));
+        crate::dock::zoomwatch::update_pointer(pointer);
+    }
+    crate::dock::placement::publish(placements, false);
     Ok(Snap { tasks, classes, foreground })
 }
 
@@ -289,6 +320,8 @@ pub(super) fn snapshot(all_desktops: bool) -> Snap {
         Ok(s) => s,
         Err(e) => {
             log::debug!("dock: cannot read the X11 window list: {e:#}");
+            crate::dock::placement::publish(Vec::new(), false);
+            crate::dock::zoomwatch::update_pointer(None);
             Snap { tasks: Vec::new(), classes: HashMap::new(), foreground: 0 }
         }
     }

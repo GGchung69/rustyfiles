@@ -1,4 +1,4 @@
-//! Full-screen detection on Linux is stubbed for stage 1: no application is treated as full screen yet.
+//! Fullscreen state from EWMH or the compositor, one output at a time (#4875).
 
 use super::layout::Rect;
 
@@ -85,10 +85,14 @@ pub fn same_app_fullscreen_behind(behind: &[BehindWindow]) -> bool {
 }
 
 pub fn foreground() -> Option<Foreground> {
-    None
+    let w = super::placement::foreground()?;
+    Some(Foreground {
+        rect: w.rect?, ignored: false, shell: false, own: false, caption: !w.fullscreen,
+        maximized_frame: w.maximized, borderless_popup: w.fullscreen, uwp_frame: false, capture: false,
+    })
 }
-pub fn on_monitor(_monitor: Rect) -> bool {
-    false
+pub fn on_monitor(monitor: Rect) -> bool {
+    super::placement::fullscreen(monitor)
 }
 pub fn exclusive_d3d() -> bool {
     false
@@ -100,10 +104,10 @@ pub fn mode_differs(current: (u32, u32), saved: (u32, u32)) -> bool {
     current != saved
 }
 pub fn on_primary() -> bool {
-    false
+    super::system::cached_displays().iter().any(|m| m.primary && on_monitor(m.info.rect))
 }
 pub fn foreground_is_fullscreen() -> bool {
-    false
+    super::placement::foreground().is_some_and(|w| w.fullscreen)
 }
 
 /// What the full-screen check saw on a monitor, for the dock's log line. Empty on Linux: there is no window scan.

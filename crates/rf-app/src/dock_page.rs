@@ -175,22 +175,32 @@ pub(crate) fn entries() -> Vec<Entry> {
         let external = rf_win::sysstatus::brightness::supports_external();
         #[cfg(not(target_os = "linux"))]
         let external = false;
+        // wlr-foreign-toplevel does not report workspaces (#4875).
+        let workspaces = std::env::var_os("WAYLAND_DISPLAY").is_none_or(|v| v.is_empty())
+            || std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default().split(':')
+                .any(|d| d.eq_ignore_ascii_case("KDE") || d.eq_ignore_ascii_case("GNOME"));
         all.retain(|e| matches!(e.field,
             "dock_enabled" | "dock_size" | "dock_position" | "dock_all_monitors" | "dock_reserve"
+            | "dock_pins_main_only" | "dock_places_main_only" | "dock_start_main_only" | "dock_autohide_keep_room"
             | "dock_autohide" | "dock_autohide_delay" | "dock_reveal_delay"
+            | "dock_autohide_windows" | "dock_ignore_attention" | "dock_apps_where"
+            | "dock_thin_when_maximized" | "dock_keep_thin_on_hover" | "dock_thin_when_idle"
             | "dock_corner_radius" | "dock_icon_gap" | "dock_magnify" | "dock_lock_icons"
             | "dock_start_size" | "dock_start_app_overview" | "dock_search"
             | "dock_hover_previews" | "dock_preview_size" | "dock_preview_close_ms"
+            | "dock_preview_open_ms" | "dock_preview_switch_ms" | "dock_preview_near" | "dock_preview_middle_close" | "dock_middle_click_close"
             | "dock_hide_recycle_bin" | "dock_hide_downloads" | "dock_running_divider"
             | "dock_clock_seconds" | "dock_clock_hide_date" | "dock_calendar_weeks"
             | "dock_battery_level" | "dock_battery_block" | "dock_network_speed"
             | "shell_tray_host" | "dock_tray_all_icons" | "dock_tray_compact"
             | "dock_tray_two_rows" | "dock_tray_chevron_left"
-        ) || (external && e.field == "dock_monitor_brightness")
+        ) || (workspaces && e.field == "dock_all_desktops")
+            || (external && e.field == "dock_monitor_brightness")
             || (e.field == "dock_autohide_slide" && std::env::var_os("WAYLAND_DISPLAY").is_none_or(|v| v.is_empty())));
         for row in &mut all {
-            if matches!(row.field, "shell_tray_host" | "dock_tray_all_icons" | "dock_tray_two_rows") {
-                // The desktop retains its own tray on Linux (#4875).
+            if matches!(row.field, "shell_tray_host" | "dock_tray_all_icons" | "dock_tray_two_rows"
+                | "dock_all_desktops" | "dock_preview_middle_close" | "dock_middle_click_close") {
+                // These descriptions refer to the Windows shell or controls absent on Linux (#4875).
                 row.desc = None;
             }
         }
@@ -3450,6 +3460,11 @@ mod tests {
         assert!(rows.iter().any(|e| e.field == "dock_network_speed"));
         assert!(rows.iter().any(|e| e.field == "dock_autohide"));
         assert!(rows.iter().any(|e| e.field == "dock_reveal_delay"));
+        for field in ["dock_pins_main_only", "dock_places_main_only", "dock_start_main_only", "dock_autohide_keep_room",
+            "dock_preview_open_ms", "dock_preview_switch_ms", "dock_preview_near", "dock_preview_middle_close", "dock_middle_click_close"]
+        {
+            assert!(rows.iter().any(|e| e.field == field), "{field}");
+        }
         assert_eq!(rows.iter().any(|e| e.field == "dock_monitor_brightness"), rf_win::sysstatus::brightness::supports_external());
         assert!(rows.iter().any(|e| e.field == "shell_tray_host"));
         assert!(rows.iter().any(|e| e.field == "dock_tray_all_icons"));

@@ -16,6 +16,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use crossbeam_channel::{Receiver, Sender, TryRecvError};
 use wayland_client::backend::WaylandError;
 use wayland_client::globals::{registry_queue_init, GlobalListContents};
+use wayland_client::protocol::wl_output::{self, WlOutput};
 use wayland_client::protocol::wl_registry::{self, WlRegistry};
 use wayland_client::protocol::wl_seat::{self, WlSeat};
 use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle};
@@ -48,11 +49,50 @@ pub(crate) struct WaylandWindow {
     pub app_id: Option<String>,
     pub minimized: bool,
     pub activated: bool,
+    pub placement: Placement,
+}
+
+// Older versions of the GNOME extension send no placement data. The
+// window list must still work until the user starts a new session (#4875).
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Deserialize)]
+#[serde(default)]
+pub(crate) struct Placement {
+    frame: Option<[i32; 4]>,
+    #[serde(skip)]
+    origin: Option<(i32, i32)>,
+    #[serde(skip)]
+    output_name: Option<String>,
+    maximized: bool,
+    fullscreen: bool,
+    attention: bool,
+    elsewhere: bool,
+}
+
+fn frame_rect([x, y, w, h]: [i32; 4]) -> Option<crate::dock::Rect> {
+    if !(1..=131072).contains(&w) || !(1..=131072).contains(&h) { return None; }
+    Some(crate::dock::Rect::new(x, y, x.checked_add(w)?, y.checked_add(h)?))
+}
+
+impl Placement {
+    fn output(&self, displays: &[crate::dock::monitors::Display]) -> Option<crate::dock::Rect> {
+        if let [one] = displays { return Some(one.info.rect); }
+        if let Some(name) = &self.output_name {
+            return displays.iter().find(|d| d.name == *name).map(|d| d.info.rect);
+        }
+        let origin = self.origin?;
+        displays.iter().map(|d| d.info.rect).find(|r| (r.left, r.top) == origin)
+    }
+
+    fn rect(&self, output: Option<crate::dock::Rect>) -> Option<crate::dock::Rect> {
+        if let Some(frame) = self.frame { return frame_rect(frame); }
+        // An ordinary wlr toplevel need not cover the dock on its output.
+        if self.maximized || self.fullscreen { output } else { None }
+    }
 }
 
 impl WaylandWindow {
     fn new(id: u32) -> Self {
-        WaylandWindow { id: id as isize, title: String::new(), app_id: None, minimized: false, activated: false }
+        WaylandWindow { id: id as isize, title: String::new(), app_id: None, minimized: false, activated: false, placement: Placement::default() }
     }
 }
 
@@ -128,14 +168,38 @@ fn shared() -> Option<&'static WaylandShared> {
         .as_ref()
 }
 
-/// The tasks of the current Wayland snapshot (sorted by handle id) and the activated window's id (0 when none).
-pub(super) fn snapshot() -> (Vec<Task>, isize) {
+fn listed(wins: &[&WaylandWindow], all_desktops: bool) -> (Vec<Task>, isize) {
+    let foreground = wins.iter().find(|w| w.activated && !w.placement.elsewhere && !w.minimized).map_or(0, |w| w.id);
+    let tasks = wins.iter().copied().filter(|w| all_desktops || !w.placement.elsewhere).map(toplevel_task).collect();
+    (tasks, foreground)
+}
+
+/// Keep all placements for changes of workspace, even when this dock only lists local windows (#4875).
+pub(super) fn snapshot(all_desktops: bool) -> (Vec<Task>, isize) {
     let Some(shared) = shared() else { return (Vec::new(), 0) };
     let map = shared.windows.lock().unwrap_or_else(|p| p.into_inner());
     let mut wins: Vec<&WaylandWindow> = map.values().collect();
     wins.sort_by_key(|w| w.id);
-    let foreground = wins.iter().find(|w| w.activated).map(|w| w.id).unwrap_or(0);
-    (wins.into_iter().map(toplevel_task).collect(), foreground)
+    let displays = crate::dock::system::cached_displays();
+    let offset = if super::gnome_dock() { super::NATIVE } else { 0 };
+    let placements = wins.iter().map(|w| {
+        let output = w.placement.output(&displays);
+        crate::dock::placement::Window {
+            id: offset + w.id,
+            rect: w.placement.rect(output),
+            output,
+            active: w.activated,
+            visible: !w.minimized && !w.placement.elsewhere,
+            elsewhere: w.placement.elsewhere,
+            maximized: w.placement.maximized,
+            fullscreen: w.placement.fullscreen,
+            attention: w.placement.attention,
+        }
+    }).collect();
+    let listing = listed(&wins, all_desktops);
+    drop(map);
+    crate::dock::placement::publish(placements, true);
+    listing
 }
 
 fn window_id(hwnd: isize) -> Option<u32> {
@@ -172,23 +236,65 @@ pub(super) fn close_window(hwnd: isize) -> bool {
     window_id(hwnd).is_some_and(|id| send_command(id, WaylandCommand::Close))
 }
 
+// GPUI uses a DNS namespace UUID v5 for the wl_output name. A proxy id
+// is local to a connection and the coordinates can all be zero (#4875).
+fn display_name(name: &str) -> String {
+    use sha1::{Digest, Sha1};
+    let dns = 0x6ba7b810_9dad_11d1_80b4_00c04fd430c8u128.to_be_bytes();
+    let digest = Sha1::new().chain_update(dns).chain_update(name.as_bytes()).finalize();
+    let mut uuid = [0u8; 16];
+    uuid.copy_from_slice(&digest[..16]);
+    uuid[6] = (uuid[6] & 0x0f) | 0x50;
+    uuid[8] = (uuid[8] & 0x3f) | 0x80;
+    format!("wayland-{:032x}", u128::from_be_bytes(uuid))
+}
+
+struct Output {
+    proxy: WlOutput,
+    name: Option<String>,
+    position: Option<(i32, i32)>,
+    scale: i32,
+}
+
+impl Output {
+    fn origin(&self) -> Option<(i32, i32)> {
+        let (x, y) = self.position?;
+        let scaled = |p: i32| (p as f32 / self.scale.max(1) as f32).round() as i32;
+        Some((scaled(x), scaled(y)))
+    }
+}
+
 struct State {
     shared: Arc<Mutex<HashMap<u32, WaylandWindow>>>,
     live: HashMap<u32, WaylandWindow>,
     handles: HashMap<u32, ZwlrForeignToplevelHandleV1>,
+    outputs: HashMap<u32, Output>,
+    entered: HashMap<u32, Vec<u32>>,
     seat: Option<WlSeat>,
     finished: bool,
 }
 
 impl State {
     fn new(shared: Arc<Mutex<HashMap<u32, WaylandWindow>>>, seat: Option<WlSeat>) -> Self {
-        State { shared, live: HashMap::new(), handles: HashMap::new(), seat, finished: false }
+        State { shared, live: HashMap::new(), handles: HashMap::new(), outputs: HashMap::new(), entered: HashMap::new(), seat, finished: false }
+    }
+
+    fn bind_output(&mut self, registry: &WlRegistry, name: u32, version: u32, qh: &QueueHandle<Self>) {
+        let proxy = registry.bind(name, version.min(4), qh, name);
+        self.outputs.insert(name, Output { proxy, name: None, position: None, scale: 1 });
     }
 
     fn publish(&self) {
         let mut shared = self.shared.lock().unwrap_or_else(|p| p.into_inner());
         shared.clear();
-        shared.extend(self.live.iter().map(|(k, v)| (*k, v.clone())));
+        shared.extend(self.live.iter().map(|(k, v)| {
+            let mut w = v.clone();
+            if let Some(output) = self.entered.get(k).and_then(|ids| ids.iter().rev().find_map(|id| self.outputs.get(id))) {
+                w.placement.origin = output.origin();
+                w.placement.output_name = output.name.clone();
+            }
+            (*k, w)
+        }));
     }
 
     fn add_toplevel(&mut self, handle: &ZwlrForeignToplevelHandleV1) {
@@ -202,6 +308,7 @@ impl State {
     }
 
     fn remove_toplevel(&mut self, id: u32) {
+        self.entered.remove(&id);
         self.handles.remove(&id);
         self.live.remove(&id);
         self.publish();
@@ -240,13 +347,39 @@ impl State {
 
 impl Dispatch<WlRegistry, GlobalListContents> for State {
     fn event(
-        _state: &mut Self,
-        _proxy: &WlRegistry,
-        _event: wl_registry::Event,
+        state: &mut Self,
+        proxy: &WlRegistry,
+        event: wl_registry::Event,
         _data: &GlobalListContents,
         _conn: &Connection,
-        _qh: &QueueHandle<Self>,
+        qh: &QueueHandle<Self>,
     ) {
+        match event {
+            wl_registry::Event::Global { name, interface, version } if interface == "wl_output" => {
+                state.bind_output(proxy, name, version, qh);
+            }
+            wl_registry::Event::GlobalRemove { name } => {
+                if let Some(output) = state.outputs.remove(&name) {
+                    if output.proxy.version() >= 3 { output.proxy.release(); }
+                    for ids in state.entered.values_mut() { ids.retain(|id| *id != name); }
+                    state.publish();
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<WlOutput, u32> for State {
+    fn event(state: &mut Self, _: &WlOutput, event: wl_output::Event, name: &u32, _: &Connection, _: &QueueHandle<Self>) {
+        let Some(output) = state.outputs.get_mut(name) else { return };
+        match event {
+            wl_output::Event::Geometry { x, y, .. } => output.position = Some((x, y)),
+            wl_output::Event::Name { name } => output.name = Some(display_name(&name)),
+            wl_output::Event::Scale { factor } => output.scale = factor,
+            wl_output::Event::Done => state.publish(),
+            _ => {}
+        }
     }
 }
 
@@ -287,12 +420,25 @@ impl Dispatch<ZwlrForeignToplevelHandleV1, ()> for State {
         let id = proxy.id().protocol_id();
         match event {
             HandleEvent::Title { title } => state.window_mut(id).title = title,
+            HandleEvent::OutputEnter { output } => {
+                if let Some(&name) = output.data::<u32>() {
+                    let ids = state.entered.entry(id).or_default();
+                    if !ids.contains(&name) { ids.push(name); }
+                }
+            }
+            HandleEvent::OutputLeave { output } => {
+                if let (Some(name), Some(ids)) = (output.data::<u32>(), state.entered.get_mut(&id)) {
+                    ids.retain(|id| id != name);
+                }
+            }
             HandleEvent::AppId { app_id } => {
                 state.window_mut(id).app_id = (!app_id.is_empty()).then_some(app_id);
             }
             HandleEvent::State { state: bytes } => {
-                let (_, minimized, activated, _) = flags_from_state(&bytes);
+                let (maximized, minimized, activated, fullscreen) = flags_from_state(&bytes);
                 let w = state.window_mut(id);
+                w.placement.maximized = maximized;
+                w.placement.fullscreen = fullscreen;
                 w.minimized = minimized;
                 w.activated = activated;
             }
@@ -316,6 +462,14 @@ fn run(
     let conn = Connection::connect_to_env().map_err(|e| anyhow::anyhow!("Wayland connect: {e}"))?;
     let (globals, mut event_queue) = registry_queue_init::<State>(&conn).map_err(|e| anyhow::anyhow!("Wayland registry: {e}"))?;
     let qh = event_queue.handle();
+    let seat: Option<WlSeat> = globals.bind(&qh, 1..=3, ()).ok();
+    let mut state = State::new(Arc::clone(&shared), seat);
+    // The compositor can only send output_enter for outputs already bound.
+    globals.contents().with_list(|list| {
+        for g in list.iter().filter(|g| g.interface == "wl_output") {
+            state.bind_output(globals.registry(), g.name, g.version, &qh);
+        }
+    });
     let manager: ZwlrForeignToplevelManagerV1 = match globals.bind(&qh, 1..=3, ()) {
         Ok(manager) => manager,
         Err(_) if crate::kio::on_kde() && std::env::args_os().nth(1).as_deref() == Some(OsStr::new("--dock")) => {
@@ -323,8 +477,6 @@ fn run(
         }
         Err(e) => anyhow::bail!("no zwlr_foreign_toplevel_manager_v1: {e}"),
     };
-    let seat: Option<WlSeat> = globals.bind(&qh, 1..=3, ()).ok();
-    let mut state = State::new(Arc::clone(&shared), seat);
     event_queue.roundtrip(&mut state).map_err(|e| anyhow::anyhow!("Wayland roundtrip: {e}"))?;
     state.publish();
     let result = event_loop(&conn, &mut event_queue, &mut state, &commands);
@@ -398,6 +550,45 @@ mod tests {
     }
 
     #[test]
+    fn a_wlr_output_locates_apps_without_turning_every_window_into_a_cover() {
+        use crate::dock::{Rect, monitors::Display, system::MonitorInfo};
+        let display = |x| {
+            let rect = Rect::new(x, 0, x + 1200, 800);
+            Display { name: x.to_string(), primary: x == 0, info: MonitorInfo { rect, work: rect, dpi: 96, handle: x as isize } }
+        };
+        let displays = [display(-1200), display(0)];
+        let mut placement = Placement::default();
+        assert_eq!(placement.output(&displays), None);
+        assert_eq!(placement.output(&displays[1..]), Some(displays[1].info.rect));
+        placement.origin = Some((-1200, 0));
+        let output = placement.output(&displays);
+        assert_eq!(output, Some(displays[0].info.rect));
+        assert_eq!(placement.rect(output), None);
+        placement.fullscreen = true;
+        assert_eq!(placement.rect(output), output);
+        let mut displays = displays;
+        displays[1].name = "wayland-db1cfde6a3075263bfaa7643e0b07250".into();
+        placement.output_name = Some(display_name("HEADLESS-2"));
+        assert_eq!(placement.output(&displays), Some(displays[1].info.rect));
+    }
+
+    #[test]
+    fn a_minimized_local_window_stays_in_the_list_when_switching_desktops() {
+        let mut local = WaylandWindow::new(12);
+        local.minimized = true;
+        let mut remote = WaylandWindow::new(15);
+        remote.activated = true;
+        remote.placement.elsewhere = true;
+        let (tasks, active) = listed(&[&local, &remote], false);
+        assert_eq!(tasks, [toplevel_task(&local)]);
+        assert_eq!(active, 0);
+        assert_eq!(listed(&[&local, &remote], true).0.len(), 2);
+        remote.placement.elsewhere = false;
+        local.placement.elsewhere = true;
+        assert_eq!(listed(&[&local, &remote], false), (vec![toplevel_task(&remote)], 15));
+    }
+
+    #[test]
     fn a_toplevel_becomes_a_task_with_its_app_id_and_state() {
         let w = WaylandWindow {
             id: 42,
@@ -405,6 +596,7 @@ mod tests {
             app_id: Some("foot".into()),
             minimized: true,
             activated: false,
+            placement: Placement::default(),
         };
         let t = toplevel_task(&w);
         assert_eq!(t.hwnd, 42);

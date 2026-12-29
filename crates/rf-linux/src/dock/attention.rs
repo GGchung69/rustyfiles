@@ -1,19 +1,25 @@
-//! Attention requests on Linux are not tracked in stage 1: no window asks for attention and nothing changes.
-//!
-//! The Windows module listens to other programs' flash requests; the same API stays here so the dock's shared UI compiles.
+//! An urgent application can wake an auto-hidden dock (#4875).
+use std::sync::{Mutex, atomic::{AtomicBool, Ordering}};
 
-/// Starts watching windows that ask for attention. No-op on Linux.
-pub fn start(_changed: impl Fn() + Send + Sync + 'static) {}
+static WATCH: Mutex<Option<Box<dyn Fn() + Send + Sync>>> = Mutex::new(None);
+static IGNORED: AtomicBool = AtomicBool::new(false);
 
-/// Whether window `hwnd` wants attention. None on Linux.
-pub fn wants(_hwnd: isize) -> bool {
-    false
+pub fn start(changed: impl Fn() + Send + Sync + 'static) {
+    *WATCH.lock().unwrap_or_else(|p| p.into_inner()) = Some(Box::new(changed));
 }
 
-/// Whether any window wants attention. None on Linux.
+pub(super) fn changed() {
+    if let Some(f) = WATCH.lock().unwrap_or_else(|p| p.into_inner()).as_ref() { f(); }
+}
+
+pub fn wants(hwnd: isize) -> bool {
+    !IGNORED.load(Ordering::Relaxed) && super::placement::any(|w| w.id == hwnd && w.attention && !w.active)
+}
+
 pub fn any_wanting() -> bool {
-    false
+    !IGNORED.load(Ordering::Relaxed) && super::placement::any(|w| w.attention && !w.active)
 }
 
-/// The user's "ignore attention requests" setting. Remembered for API parity, unused on Linux.
-pub fn set_ignored(_on: bool) {}
+pub fn set_ignored(on: bool) {
+    if IGNORED.swap(on, Ordering::Relaxed) != on { changed(); }
+}

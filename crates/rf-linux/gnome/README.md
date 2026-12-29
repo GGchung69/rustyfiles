@@ -5,8 +5,11 @@ favorites and manage X11 windows without installing anything. The optional
 extension adds native Wayland windows to the same list. It was tested with
 GNOME Shell 48.
 
-The extension sends application IDs, window titles and window state to
+The extension sends application IDs, window titles, frame coordinates,
+window state and whether each window is on the current workspace to
 `com.rustyfiles.LinuxDock` on the local session bus while the dock is running.
+This lets the dock filter windows by workspace and hide on the screen
+with a fullscreen window.
 It handles requests from that bus name to activate, minimize or close a window.
 It tells the dock when the pointer leaves an island without sending coordinates.
 The bell opens GNOME's notification list. Notification contents stay in GNOME.

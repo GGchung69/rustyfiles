@@ -51,6 +51,7 @@ export default class Dock extends Extension {
             }),
             global.display.connect('notify::focus-window', () => this._changed()),
         ];
+        this._workspace = global.workspace_manager.connect('active-workspace-changed', () => this._changed());
         for (const actor of global.get_window_actors())
             this._add(actor.meta_window);
         this._watchIslands();
@@ -69,6 +70,7 @@ export default class Dock extends Extension {
         this._pending = 0;
         for (const id of this._signals)
             global.display.disconnect(id);
+        global.workspace_manager.disconnect(this._workspace);
         this._signals = [];
         if (this._scan)
             GLib.Source.remove(this._scan);
@@ -134,7 +136,9 @@ export default class Dock extends Extension {
             return;
         const changed = () => this._changed();
         const signals = ['notify::title', 'notify::minimized', 'notify::skip-taskbar',
-            'notify::wm-class'].map(s => win.connect(s, changed));
+            'notify::wm-class', 'notify::fullscreen', 'notify::demands-attention',
+            'notify::maximized-horizontally', 'notify::maximized-vertically',
+            'size-changed', 'position-changed', 'workspace-changed'].map(s => win.connect(s, changed));
         signals.push(win.connect('unmanaged', () => this._remove(id)));
         this._windows.set(id, {win, signals});
         this._changed();
@@ -161,7 +165,12 @@ export default class Dock extends Extension {
             const rows = [];
             for (const [id, {win}] of this._windows) {
                 if (visible(win)) {
+                    const r = win.get_frame_rect();
                     rows.push({id, title: win.get_title() ?? '', app: appId(win),
+                        frame: [r.x, r.y, r.width, r.height],
+                        maximized: win.maximized_horizontally && win.maximized_vertically,
+                        fullscreen: win.is_fullscreen(), attention: win.demands_attention,
+                        elsewhere: !win.located_on_workspace(global.workspace_manager.get_active_workspace()),
                         active: win === global.display.focus_window, minimized: win.minimized});
                 }
             }
