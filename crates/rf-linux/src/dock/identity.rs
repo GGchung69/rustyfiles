@@ -34,9 +34,29 @@ fn id_stem(id: &str) -> &str {
     id.strip_suffix(".desktop").unwrap_or(id)
 }
 
-fn exec_basename(exec: &str) -> Option<&str> {
-    let first = exec.split_whitespace().next()?.trim_matches(|c| c == '"' || c == '\'');
-    Path::new(first).file_name().and_then(|n| n.to_str())
+fn exec_basename(exec: &str) -> Option<std::borrow::Cow<'_, str>> {
+    let first = exec.split_whitespace().next()?;
+    let name = Path::new(first).file_name()?.to_str()?;
+    if name != "env" && !first.contains(['"', '\'', '\\']) {
+        return Some(name.into());
+    }
+    // A quoted path can contain spaces. Many Wine and Electron launchers also
+    // set variables with env. Never identify the window as env itself (#4875).
+    let mut words = crate::openwith::split_exec(exec).into_iter();
+    let mut program = words.next()?;
+    if Path::new(&program).file_name()? == "env" {
+        loop {
+            program = words.next()?;
+            match program.as_str() {
+                "-u" | "--unset" | "-C" | "--chdir" => { words.next()?; }
+                "--" | "-i" | "--ignore-environment" => {}
+                s if s.contains('=') => {}
+                s if s.starts_with('-') => return None,
+                _ => break,
+            }
+        }
+    }
+    Some(Path::new(&program).file_name()?.to_str()?.to_owned().into())
 }
 
 /// The installed application a window belongs to, when one matches: first by `StartupWMClass=` against the window's class,
@@ -177,6 +197,16 @@ mod tests {
         assert_eq!(found.id, "foo.desktop");
         let by_stem = [app("org.gnome.Terminal.desktop", "/usr/bin/gnome-terminal", None)];
         assert_eq!(match_desktop(&by_stem, &info(Some("org.gnome.Terminal"), None, None)).unwrap().id, "org.gnome.Terminal.desktop");
+    }
+
+    #[test]
+    fn a_quoted_program_or_a_launcher_with_env_keeps_its_pinned_name() {
+        for exec in [r#""/opt/My Editor/editor" %U"#, "env LANG=C /opt/editor %F", "/usr/bin/env -u DISPLAY editor %f"] {
+            let apps = [app("org.example.Editor.desktop", exec, None)];
+            let window = info(None, None, Some("/opt/My Editor/editor"));
+            assert_eq!(match_desktop(&apps, &window), Some(&apps[0]), "{exec}");
+            assert!(match_desktop(&apps, &info(None, None, Some("/bin/env"))).is_none());
+        }
     }
 
     #[test]

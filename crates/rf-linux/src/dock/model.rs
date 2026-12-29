@@ -184,6 +184,17 @@ pub fn icon_middle_click(running: bool, close: bool) -> IconMiddleClick {
     }
 }
 
+// An idle pin needs the group's key too. Two launchers called "Editor"
+// must not share the same icon cache or swap places on launch (#4875).
+fn desktop_key(pin: &PinnedApp) -> Option<String> {
+    let id = match &pin.launch {
+        Launch::Exe { path, .. } => path.to_str(),
+        Launch::Packaged(id) => Some(id.as_str()),
+        Launch::Link(_) => None,
+    }?;
+    super::ownpins::is_desktop_id(std::path::Path::new(id)).then(|| id.to_lowercase())
+}
+
 /// Whether a pinned app is the same app as a running group.
 pub fn pin_matches(pin: &PinnedApp, group: &str, tasks: &[Task]) -> bool {
     if let Some(id) = &pin.aumid
@@ -191,20 +202,7 @@ pub fn pin_matches(pin: &PinnedApp, group: &str, tasks: &[Task]) -> bool {
     {
         return true;
     }
-    // A Linux pin is a `.desktop` id, either as a Packaged id or as the path of Launch::Exe: it meets the running group
-    // or window whose app_id is that entry.
-    let desktop_id = match &pin.launch {
-        Launch::Exe { path, .. } => {
-            let id = path.to_string_lossy().to_lowercase();
-            id.ends_with(".desktop").then_some(id)
-        }
-        Launch::Packaged(id) => {
-            let id = id.to_lowercase();
-            id.ends_with(".desktop").then_some(id)
-        }
-        Launch::Link(_) => None,
-    };
-    if let Some(id) = desktop_id
+    if let Some(id) = desktop_key(pin)
         && group.to_lowercase() == id
     {
         return true;
@@ -362,7 +360,7 @@ pub fn merge(pins: &[PinnedApp], groups: Vec<(String, Vec<Task>)>, foreground: i
                 }
             }
             None => (
-                pin.aumid.clone().or_else(|| pin.exe.clone()).unwrap_or_else(|| pin.name.to_lowercase()),
+                pin.aumid.clone().or_else(|| desktop_key(pin)).or_else(|| pin.exe.clone()).unwrap_or_else(|| pin.name.to_lowercase()),
                 Vec::new(),
                 false,
             ),
@@ -546,6 +544,19 @@ mod tests {
         let items = vec![DockItem::Separator, DockItem::Place(Place::RecycleBin), DockItem::Place(Place::Downloads)];
         let hidden = HiddenPlaces { recycle_bin: true, ..HiddenPlaces::default() };
         assert_eq!(shape(items, hidden, "", false, false), vec![DockItem::Place(Place::Downloads)]);
+    }
+
+    #[test]
+    fn pins_with_the_same_name_keep_their_own_icon_and_place_on_launch() {
+        let pins = ["org.one.Editor.desktop", "org.two.Editor.desktop"].map(|id| {
+            super::super::pins::pin_from_desktop_entry(&crate::apps::App { name: "Editor".into(), id: id.into() })
+        });
+        let items = merge(&pins, Vec::new(), 0);
+        let keys: Vec<_> = items.iter().filter_map(|i| match i {
+            DockItem::App(app) => Some(app.key.as_str()),
+            _ => None,
+        }).collect();
+        assert_eq!(keys, ["org.one.editor.desktop", "org.two.editor.desktop"]);
     }
 
     #[test]
