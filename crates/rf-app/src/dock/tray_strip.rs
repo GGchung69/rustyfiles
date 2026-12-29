@@ -241,7 +241,11 @@ impl TrayState {
 
     /// Moves present icon `icon` (see `tray_order::TrayOrder::reorder`). True when the user sees a change.
     fn move_icon(&mut self, icon: usize, dest: Dest, at: usize) -> bool {
-        let changed = self.order.reorder(&self.ids, icon, dest, at);
+        let changed = if self.all_icons && dest == Dest::Strip {
+            self.order.reorder_all(&self.ids, icon, at)
+        } else {
+            self.order.reorder(&self.ids, icon, dest, at)
+        };
         if changed {
             self.rearrange();
             self.follow_ring();
@@ -996,18 +1000,6 @@ fn tip_anchor(src: Source, cx: &App) -> Option<super::tray_tip::Anchor> {
 
 /// A button went down on a source.
 pub fn press(src: Source, button: PointerButton, count: usize, cx: &mut App) {
-    #[cfg(target_os = "linux")]
-    if super::linux::local_pointer() {
-        // Wayland has no global pointer to poll after a press (#4875).
-        super::tray_tip::press(cx);
-        if src == Source::Chevron && button == PointerButton::Left {
-            cx.defer(super::panel::toggle_overflow);
-        } else if let Some(icon) = cx.try_global::<TrayState>().and_then(|st| st.icon_of(src)) {
-            let at = geo::cursor().or_else(|| source_rect(src, cx).map(|r| (r.left, r.top))).unwrap_or((0, 0));
-            deliver(icon, ts::pointer_click(button, count), at, cx);
-        }
-        return;
-    }
     let Some(at) = geo::cursor() else { return };
     let Some(st) = cx.try_global::<TrayState>() else { return };
     // (a second button pressed while one is held is ignored; every way out of `poll_once` that ends a press clears it)
@@ -1023,6 +1015,10 @@ pub fn press(src: Source, button: PointerButton, count: usize, cx: &mut App) {
     };
     super::tray_tip::press(cx);
     cx.global_mut::<TrayState>().press = Some(PressState { press: Press { button, count, at, dragging: false }, source: src, key, id });
+    // The surface that took the press receives motion and release, even
+    // when the drag crosses from the popup to the strip (#4875).
+    #[cfg(target_os = "linux")]
+    if super::linux::wayland() { return; }
     let task = cx.spawn(async move |cx| {
         loop {
             cx.background_executor().timer(POLL_EVERY).await;
@@ -1034,14 +1030,35 @@ pub fn press(src: Source, button: PointerButton, count: usize, cx: &mut App) {
     cx.global_mut::<TrayState>().poll = Some(task);
 }
 
+#[cfg(target_os = "linux")]
+pub(super) fn cancel_pointer(cx: &mut App) {
+    if cx.try_global::<TrayState>().is_some_and(|s| s.press.is_some()) {
+        end_press(cx);
+    }
+}
+
+// On a Wayland popup grab the compositor can send leave/enter between
+// the grid and the strip. GPUI clears pressed_button on leave. Only the
+// actual release should end the drag (#4875).
+#[cfg(target_os = "linux")]
+pub(super) fn pointer_event(down: bool, cx: &mut App) {
+    if let Some(ps) = cx.try_global::<TrayState>().and_then(|s| s.press.clone())
+        && let Some(cursor) = geo::cursor()
+    {
+        step_press(ps, cursor, down, cx);
+    }
+}
+
 /// One look at the held button. False when the press is over.
 fn poll_once(cx: &mut App) -> bool {
     let Some(st) = cx.try_global::<TrayState>() else { return false };
-    let Some(mut ps) = st.press.clone() else { return false };
-    let scale = host::home_work(cx).map_or(1.0, |(s, _)| s);
+    let Some(ps) = st.press.clone() else { return false };
     let cursor = geo::cursor().unwrap_or(ps.press.at);
-    let down = geo::any_button_down();
+    step_press(ps, cursor, geo::any_button_down(), cx)
+}
 
+fn step_press(mut ps: PressState, cursor: (i32, i32), down: bool, cx: &mut App) -> bool {
+    let scale = host::home_work(cx).map_or(1.0, |(s, _)| s);
     // the chevron is only ever clicked
     let Some(key) = ps.key else {
         if down {

@@ -142,6 +142,8 @@ impl OverflowView {
     pub fn on_close(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         #[cfg(target_os = "linux")]
         super::linux_tray::clear_menu(cx);
+        #[cfg(target_os = "linux")]
+        if super::linux::wayland() { tray_strip::cancel_pointer(cx); }
         self.closing = true;
         self.anim = Some((Instant::now(), false));
         cx.notify();
@@ -283,10 +285,15 @@ impl Render for OverflowView {
         #[cfg(target_os = "linux")]
         let body = super::linux_tray::menu_view(hover, cx).unwrap_or(body);
         let font = super::host::dock_font(cx);
-        div()
+        let panel = div()
             .id("tray-overflow-panel")
             .relative()
-            .size_full()
+            .size_full();
+        #[cfg(target_os = "linux")]
+        let panel = if super::linux::wayland() && let Some(rect) = tray_strip::overflow_rect(cx) {
+            panel.child(canvas(|_, _, _| (), move |_, _, w, _| super::linux::follow_pointer(rect, w)).absolute().size_0())
+        } else { panel };
+        panel
             .when_some(font, |d, f| d.font_family(f))
             .when(grown.is_none(), |d| d.bg(fill))
             .children(grown.map(|g| super::grow_view::wash(&g, fill)))

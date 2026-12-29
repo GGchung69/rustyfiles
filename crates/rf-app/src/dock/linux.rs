@@ -242,14 +242,23 @@ pub(super) fn follow_pointer(rect: Rect, window: &mut Window) {
         let at = (f32::from(point.x).floor() as i32, f32::from(point.y).floor() as i32);
         panel::island_pointer(id, (rect.left, rect.top), at, down);
     };
-    window.on_mouse_event(move |e: &MouseDownEvent, phase, _, _| {
-        if phase == DispatchPhase::Capture { report(e.position, true); }
+    window.on_mouse_event(move |e: &MouseDownEvent, phase, _, cx| {
+        if phase == DispatchPhase::Capture {
+            super::tray_strip::cancel_pointer(cx);
+            report(e.position, true);
+        }
     });
-    window.on_mouse_event(move |e: &MouseMoveEvent, phase, _, _| {
-        if phase == DispatchPhase::Capture { report(e.position, e.pressed_button.is_some()); }
+    window.on_mouse_event(move |e: &MouseMoveEvent, phase, _, cx| {
+        if phase == DispatchPhase::Capture {
+            report(e.position, e.pressed_button.is_some());
+            super::tray_strip::pointer_event(true, cx);
+        }
     });
-    window.on_mouse_event(move |e: &MouseUpEvent, phase, _, _| {
-        if phase == DispatchPhase::Capture { report(e.position, false); }
+    window.on_mouse_event(move |e: &MouseUpEvent, phase, _, cx| {
+        if phase == DispatchPhase::Capture {
+            report(e.position, false);
+            super::tray_strip::pointer_event(false, cx);
+        }
     });
     window.on_mouse_event(move |_: &MouseExitEvent, phase, _, _| {
         if phase == DispatchPhase::Capture { panel::left_island(id); }
