@@ -1304,7 +1304,11 @@ impl<V: Render + 'static> Render for Frame<V> {
         #[cfg(target_os = "linux")]
         let frame = frame.when(super::linux::wayland(), |frame| {
             let (mon, kind) = (self.mon, self.kind);
-            frame.capture_any_mouse_down(move |ev, _, cx| super::linux::island_press(mon, kind, ev.button, cx))
+            let rect = cx.try_global::<Host>().and_then(|h| h.dock(mon)?.geo).map(|g| g.placement(kind).window);
+            frame.child(canvas(|_, _, _| (), move |_, _, w, _| {
+                if let Some(rect) = rect { super::linux::follow_pointer(rect, w); }
+            }).absolute().size_0())
+            .capture_any_mouse_down(move |ev, _, cx| super::linux::island_press(mon, kind, ev.button, cx))
         });
         #[cfg(target_os = "linux")]
         if let Some((x, y)) = local_slide(self.mon, self.kind, cx) {

@@ -131,17 +131,41 @@ pub fn frame(elapsed_ms: u32, opening: bool, animate: bool) -> Frame {
     }
 }
 
-// The pointer and window calls the panels use, through the dock's shared X11 connection.
-/// Whether a mouse button (1 to 5) is held now, as X11's pointer mask says. Use this while a panel or menu is open.
+// The Wayland pointer stays grabbed by the surface where the press began
+// until release. Keep those events on the dispatch thread. Asking X11 for
+// a button held over a Wayland layer cancels every drag after 80 ms (#4875).
+#[derive(Clone, Copy)]
+struct Pointer {
+    surface: u64,
+    at: (i32, i32),
+    down: bool,
+}
+
+thread_local! {
+    static POINTER: std::cell::Cell<Option<Pointer>> = const { std::cell::Cell::new(None) };
+}
+
+pub fn island_pointer(surface: u64, origin: (i32, i32), relative: (i32, i32), down: bool) {
+    let at = (origin.0.saturating_add(relative.0), origin.1.saturating_add(relative.1));
+    POINTER.set(Some(Pointer { surface, at, down }));
+}
+
+pub fn left_island(surface: u64) {
+    if POINTER.get().is_some_and(|p| p.surface == surface) { POINTER.set(None); }
+}
+
+/// Whether a mouse button is held now.
 pub fn any_button_down() -> bool {
+    if let Some(p) = POINTER.get() { return p.down; }
     let Ok(conn) = super::x11::conn() else { return false };
     let Ok(root) = super::x11::root_window() else { return false };
     let Some(reply) = x11rb::protocol::xproto::query_pointer(conn, root).ok().and_then(|c| c.reply().ok()) else { return false };
     reply.mask.bits() & 0x1F00 != 0
 }
 
-/// The pointer on screen in device pixels, from X11; none on Wayland or when X11 cannot be read.
+/// In the dock's screen coordinates. Wayland reports only events sent to the dock.
 pub fn cursor() -> Option<(i32, i32)> {
+    if let Some(p) = POINTER.get() { return Some(p.at); }
     let conn = super::x11::conn().ok()?;
     let root = super::x11::root_window().ok()?;
     let reply = x11rb::protocol::xproto::query_pointer(conn, root).ok()?.reply().ok()?;
@@ -320,6 +344,21 @@ pub fn menu_hold(panel: isize, foreground: isize, held: isize, waited_ms: u64, s
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_grab_follows_the_pointer_past_the_island_and_ends_on_release() {
+        island_pointer(1, (-900, 850), (30, 10), true);
+        assert!(any_button_down());
+        assert_eq!(cursor(), Some((-870, 860)));
+        island_pointer(1, (-900, 850), (-50, -35), false);
+        assert_eq!(cursor(), Some((-950, 815)));
+        assert!(!any_button_down());
+        island_pointer(2, (0, 0), (8, 9), true);
+        left_island(1);
+        assert_eq!(cursor(), Some((8, 9)));
+        left_island(2);
+        assert!(POINTER.get().is_none());
+    }
 
     #[test]
     fn start_opens_below_the_top_dock_and_clears_the_taller_app_strip() {

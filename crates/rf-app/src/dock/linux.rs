@@ -231,6 +231,30 @@ pub(super) fn popup(near: Rect, scale: f32, grab: bool, cx: &App) -> Option<Wind
     }))
 }
 
+// Capture before the controls start their drag watches. During Wayland's
+// implicit grab, motion outside the layer still uses its local origin.
+pub(super) fn follow_pointer(rect: Rect, window: &mut Window) {
+    use gpui::{DispatchPhase, MouseDownEvent, MouseExitEvent, MouseMoveEvent, MouseUpEvent, Point};
+    use rf_win::dock::panel;
+    let id = window.window_handle().window_id().as_u64();
+    let report = move |point: Point<Pixels>, down| {
+        let at = (f32::from(point.x).floor() as i32, f32::from(point.y).floor() as i32);
+        panel::island_pointer(id, (rect.left, rect.top), at, down);
+    };
+    window.on_mouse_event(move |e: &MouseDownEvent, phase, _, _| {
+        if phase == DispatchPhase::Capture { report(e.position, true); }
+    });
+    window.on_mouse_event(move |e: &MouseMoveEvent, phase, _, _| {
+        if phase == DispatchPhase::Capture { report(e.position, e.pressed_button.is_some()); }
+    });
+    window.on_mouse_event(move |e: &MouseUpEvent, phase, _, _| {
+        if phase == DispatchPhase::Capture { report(e.position, false); }
+    });
+    window.on_mouse_event(move |_: &MouseExitEvent, phase, _, _| {
+        if phase == DispatchPhase::Capture { panel::left_island(id); }
+    });
+}
+
 // A click on another surface of the same client does not always send popup_done. Close
 // the old menu before the new panel takes its grab, even across monitors.
 pub(super) fn island_press(mon: super::host::MonId, kind: Kind, button: gpui::MouseButton, cx: &mut App) {
@@ -313,6 +337,7 @@ pub(super) fn remove_popup(hwnd: isize, cx: &mut App) {
 /// its handle on both application-initiated and compositor-initiated dismissals.
 pub(super) fn closed(id: gpui::WindowId, cx: &mut App) {
     use super::{app_menu, hover_preview, island_menu, panel, sys_menu};
+    rf_win::dock::panel::left_island(id.as_u64());
     rf_win::dock::island::forget(-(id.as_u64() as isize));
     panel::window_closed(id, cx);
     if app_menu::window_ids(cx).contains(&id) {
