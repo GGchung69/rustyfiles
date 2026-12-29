@@ -119,6 +119,10 @@ fn a_notch_and_smooth_horizontal_motion_keep_their_sign_and_axis() {
     assert_eq!(wheel(ScrollDelta::Pixels(point(px(4.), px(0.1)))), (10, true));
 }
 
+pub(super) fn opens_menu(key: IconKey, kind: rf_win::dock::tray_strip::ClickKind, cx: &App) -> bool {
+    cx.try_global::<Feed>().is_some_and(|feed| feed.icons.iter().any(|(item, icon)| icon.key == key && item.opens_menu(kind)))
+}
+
 pub(super) fn deliver(key: IconKey, click: &TrayClick, cx: &mut App) -> bool {
     let Some(feed) = cx.try_global::<Feed>() else { return false };
     let Some((item, _)) = feed.icons.iter().find(|(_, icon)| icon.key == key && icon.id == click.id) else { return false };

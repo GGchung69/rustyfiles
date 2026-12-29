@@ -223,7 +223,13 @@ pub(super) fn popup(near: Rect, scale: f32, grab: bool, cx: &App) -> Option<Wind
     use gpui::popup::{PopupConstraintAdjustment as C, PopupOptions};
     let (parent, kind, rect) = super::host::popup_parent(near, cx)?;
     let (x, y, w, h) = super::plan::logical(rect, scale);
-    let (anchor, gravity, dx, dy) = popup_placement(super::host::dock_edge(cx), kind);
+    let (anchor, gravity, mut dx, mut dy) = popup_placement(super::host::dock_edge(cx), kind);
+    // A tip and the hidden icons are siblings of the same layer. Wayland
+    // positions both from that layer, so clear the grid as well (#4875).
+    if !grab && kind == Kind::Right && let Some(grid) = super::panel::overflow_rect(cx) {
+        if dx != 0. { dx += dx.signum() * (grid.width() as f32 / scale + 6.); }
+        if dy != 0. { dy += dy.signum() * (grid.height() as f32 / scale + 6.); }
+    }
     Some(WindowKind::AnchoredPopup(PopupOptions {
         parent,
         anchor_rect: Bounds::new(point(px(x), px(y)), size(px(w.max(1.)), px(h.max(1.)))),
@@ -260,8 +266,10 @@ pub(super) fn follow_pointer(rect: Rect, window: &mut Window) {
             super::tray_strip::pointer_event(false, cx);
         }
     });
-    window.on_mouse_event(move |_: &MouseExitEvent, phase, _, _| {
-        if phase == DispatchPhase::Capture { panel::left_island(id); }
+    window.on_mouse_event(move |_: &MouseExitEvent, phase, _, cx| {
+        if phase == DispatchPhase::Capture && panel::left_island(id) {
+            super::tray_tip::dismiss(cx);
+        }
     });
 }
 

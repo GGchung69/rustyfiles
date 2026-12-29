@@ -188,6 +188,13 @@ impl OverflowView {
                 // the icon the ring is on, by its key: whatever happens to the cells before the deferred call below runs, the click goes
                 // to that icon or to none
                 let Some(key) = self.cursor_key.or_else(|| tray_strip::overflow_key(k, cx)) else { return };
+                // A D-Bus menu takes over the grid in this window. Closing
+                // it would cancel the pending GetLayout reply (#4875).
+                #[cfg(target_os = "linux")]
+                if super::linux_tray::opens_menu(key, kind, cx) {
+                    cx.defer(move |cx| tray_strip::open_key_menu(key, kind, cx));
+                    return;
+                }
                 self.closing = true;
                 // (the click closes the panel, which updates this view: not from inside its own update. It closes the panel on every
                 // path, because `closing` makes this view deaf to keys, Escape included.)

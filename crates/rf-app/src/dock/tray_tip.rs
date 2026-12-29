@@ -265,6 +265,13 @@ fn show_now(key: IconKey, started: Instant, cx: &mut App) {
         dismiss(cx);
         return;
     }
+    #[cfg(target_os = "linux")]
+    if super::linux::local_pointer() && super::linux::has_popup(cx)
+        && !super::panel::overflow_rect(cx).is_some_and(|r| r.covers(&anchor.rect))
+    {
+        dismiss(cx);
+        return;
+    }
     let Some((scale, work, _)) = popup_win::anchor_basis(cx) else { return };
     let Some(island_glass) = super::tray_strip::island_glass(cx) else { return };
     let Some((handle, hwnd, made_now)) = ensure_window(&island_glass, cx) else {
@@ -384,9 +391,17 @@ fn look_once(generation: u64, icon: Rect, cx: &mut App) -> bool {
         return false;
     }
     #[cfg(target_os = "linux")]
-    if super::linux::local_pointer() && (super::linux::has_popup(cx) || !super::linux::hovering(host::Kind::Right, cx)) {
-        dismiss(cx);
-        return false;
+    if super::linux::local_pointer() {
+        let grid = super::panel::overflow_rect(cx).is_some_and(|r| r.covers(&icon));
+        let over = if grid {
+            geo::cursor().is_some_and(|(x, y)| icon.contains(x, y))
+        } else {
+            !super::linux::has_popup(cx) && super::linux::hovering(host::Kind::Right, cx)
+        };
+        if !over {
+            dismiss(cx);
+            return false;
+        }
     }
     if geo::cursor().is_some_and(|c| rules::pointer_off(c, icon)) {
         feed(TipInput::Icon(None), cx);

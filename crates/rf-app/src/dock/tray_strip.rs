@@ -677,8 +677,20 @@ pub fn wire(cell: Stateful<Div>, src: Source) -> Stateful<Div> {
             cx.stop_propagation();
         }
     });
-    cell.on_hover(move |on: &bool, _, cx| hover(src, *on, cx))
-        .on_mouse_move(move |_: &MouseMoveEvent, _, cx| hover_move(src, cx))
+    cell.on_hover(move |on: &bool, _window, cx| {
+            // A newly mapped Wayland grid can report its first cell as
+            // hovered before the compositor has sent any enter (#4875).
+            #[cfg(target_os = "linux")]
+            if *on && super::linux::wayland() && !_window.is_window_hovered() { return; }
+            hover(src, *on, cx)
+        })
+        .on_mouse_move(move |_: &MouseMoveEvent, _window, cx| {
+            #[cfg(target_os = "linux")]
+            if super::linux::wayland() && _window.is_window_hovered() {
+                hover(src, true, cx);
+            }
+            hover_move(src, cx)
+        })
         .on_mouse_down(MouseButton::Left, move |e: &MouseDownEvent, _, cx| press(src, PointerButton::Left, e.click_count, cx))
         .on_mouse_down(MouseButton::Right, move |e: &MouseDownEvent, _, cx| {
             // Right-clicking the overflow chevron (or Shift+Right-clicking any tray icon) is handled by the right island to open the
@@ -913,13 +925,17 @@ pub fn overflow_position(key: IconKey, cx: &App) -> Option<usize> {
 /// A click from the keyboard on the icon `key` of the overflow panel (the panel closes after it, whatever became of the icon: the view
 /// that asked for this has stopped listening to keys).
 pub fn overflow_key_click(key: IconKey, kind: ClickKind, cx: &mut App) {
+    open_key_menu(key, kind, cx);
+    super::panel::close(CloseCause::Chosen, cx);
+}
+
+pub(super) fn open_key_menu(key: IconKey, kind: ClickKind, cx: &mut App) {
     if let Some(k) = overflow_position(key, cx)
         && let Some(rect) = source_rect(Source::Overflow(k), cx)
         && let Some(icon) = cx.try_global::<TrayState>().and_then(|st| st.icon_of(Source::Overflow(k)))
     {
         deliver(icon, kind, (rect.left, rect.top), cx);
     }
-    super::panel::close(CloseCause::Chosen, cx);
 }
 
 /// The island's glass (the tip's tone is the island's).

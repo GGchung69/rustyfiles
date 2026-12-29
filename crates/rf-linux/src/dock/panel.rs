@@ -150,8 +150,10 @@ pub fn island_pointer(surface: u64, origin: (i32, i32), relative: (i32, i32), do
     POINTER.set(Some(Pointer { surface, at, down }));
 }
 
-pub fn left_island(surface: u64) {
-    if POINTER.get().is_some_and(|p| p.surface == surface) { POINTER.set(None); }
+pub fn left_island(surface: u64) -> bool {
+    let left = POINTER.get().is_some_and(|p| p.surface == surface);
+    if left { POINTER.set(None); }
+    left
 }
 
 /// Whether a mouse button is held now.
