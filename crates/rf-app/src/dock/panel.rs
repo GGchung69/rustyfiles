@@ -47,6 +47,10 @@ use super::left::LeftIsland;
 use super::look::{Env, Palette};
 use super::start::StartView;
 
+#[cfg(target_os = "linux")]
+#[path = "wayland_motion.rs"]
+mod wayland_motion;
+
 // The clock's panel and the bell's panel (the calendar and the notifications): their slots and hooks are in `panel_more.rs`, a child of
 // this module so that it can use the machinery below.
 #[path = "panel_more.rs"]
@@ -113,6 +117,8 @@ struct Slot {
 
 struct PanelHost {
     slots: Vec<Slot>,
+    #[cfg(target_os = "linux")]
+    motion: Option<wayland_motion::Motion>,
     /// The left island (it shows what is typed in the Start panel).
     left: Option<Entity<LeftIsland>>,
     start: Option<Entity<StartView>>,
@@ -169,6 +175,8 @@ fn host_global(cx: &mut App) -> &mut PanelHost {
     if !cx.has_global::<PanelHost>() {
         cx.set_global(PanelHost {
             slots: Vec::new(),
+            #[cfg(target_os = "linux")]
+            motion: None,
             left: None,
             start: None,
             open: None,
@@ -698,6 +706,12 @@ fn panel_palette(dark: bool) -> crate::theme::Palette {
     }
 }
 
+#[cfg(target_os = "linux")]
+pub(super) fn popup_frame(id: PanelId, window: &Window, cx: &App) -> Option<(rf_win::dock::grow::Frame, bool)> {
+    let m = panel(cx)?.motion.as_ref().filter(|m| m.id == id)?;
+    Some(m.frame(window))
+}
+
 fn open_panel(id: PanelId, cx: &mut App) {
     super::sys_menu::close(CloseCause::ForegroundLost, cx);
     // the dock whose island asked is the one the panel sits above: everything below asks about THAT monitor
@@ -755,8 +769,17 @@ fn open_panel(id: PanelId, cx: &mut App) {
     }
     let front = rf_win::dock::foreground_root();
     let front_is_island = host::is_island_window(front, cx);
+    #[cfg(target_os = "linux")]
+    let mut motion = wayland_motion::Motion::begin(id, kind, glass, scale, cx);
     let serial = {
         let p = cx.global_mut::<PanelHost>();
+        #[cfg(target_os = "linux")]
+        {
+            if let (Some(m), Some(prev)) = (&mut motion, &p.motion) {
+                m.resume(prev);
+            }
+            p.motion = motion;
+        }
         p.serial += 1;
         // (a panel that is still easing out has no `open`, and the window in front is the panel itself then: nothing to remember. An island
         // in front is the tray strip's keyboard walk: not a window to go back to either; the strip says which one it took the keyboard from.)
@@ -1155,6 +1178,12 @@ pub fn close(cause: CloseCause, cx: &mut App) {
     };
     let was_grown = wait.is_some();
     let animate = crate::settings::animations() && !(forced && was_grown);
+    #[cfg(target_os = "linux")]
+    let wait = wait.or_else(|| {
+        let m = host_global(cx).motion.as_mut().filter(|m| m.id == id)?;
+        let ms = m.close(animate && !forced);
+        Some(if ms == 0 { 0 } else { ms + 20 })
+    });
     {
         let p = cx.global_mut::<PanelHost>();
         p.open = None;

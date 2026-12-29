@@ -30,7 +30,7 @@ use gpui::*;
 use rf_ui::{FluentBuilder as _, h_flex, v_flex};
 use rf_win::dock::calendar::{self, CalendarLocale, Date, Grid, Key};
 use rf_win::dock::clock;
-use rf_win::dock::panel::{self as geo, CloseCause};
+use rf_win::dock::panel::CloseCause;
 
 use super::cal_feed::FeedDay;
 use super::panel_parts::{self, Look};
@@ -676,10 +676,7 @@ impl Render for CalView {
         // The island's glass is growing into this panel (`grow_host.rs`): the motion decides what is seen, the 120 ms easing stays out of it.
         let grown = super::grow_host::view_frame(super::panel::CALENDAR, window, cx);
         let fill = glass_watch::dock_panel_fill(look.dark, grown.map_or_else(|| self.popup.as_ref().is_none_or(|g| g.fallback()), |g| g.plain));
-        let frame = match (self.anim, grown) {
-            (_, Some(_)) | (None, None) => geo::Frame { opacity: 1.0, drop_px: 0.0, done: true },
-            (Some((t, opening)), None) => geo::frame(t.elapsed().as_millis() as u32, opening, crate::settings::animations()),
-        };
+        let (frame, surface) = super::grow_view::panel_frame(super::panel::CALENDAR, self.anim, grown.is_some(), window, cx);
         if !frame.done || grown.is_some_and(|g| g.moving) {
             window.request_animation_frame();
         }
@@ -713,7 +710,6 @@ impl Render for CalView {
             .relative()
             .size_full()
             .when_some(font, |d, f| d.font_family(f))
-            .when(grown.is_none(), |d| d.bg(fill))
             .children(grown.map(|g| super::grow_view::wash(&g, fill)))
             .children(grown.and_then(|g| super::grow_view::hairline(&g, look.pal)))
             .text_color(look.pal.text().hsla())
@@ -741,7 +737,7 @@ impl Render for CalView {
                 Some(g) => super::grow_view::body(&g, body).into_any_element(),
                 None => body.into_any_element(),
             })
-            .into_any_element()
+            .map(|d| surface.draw(d, fill))
     }
 }
 

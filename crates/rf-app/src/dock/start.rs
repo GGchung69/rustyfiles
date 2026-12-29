@@ -2012,11 +2012,7 @@ impl Render for StartView {
         // which is up to 50 ms late and used to paint one opaque dark frame at the start of the motion, see `Run::wash`)
         let plain = grown.map_or_else(|| self.popup.as_ref().is_none_or(|g| g.fallback()), |g| g.plain);
         let fill = glass_watch::dock_panel_fill(dark, plain);
-        let frame = match (self.anim, grown) {
-            (_, Some(_)) => geo::Frame { opacity: 1.0, drop_px: 0.0, done: true },
-            (Some((t, opening)), None) => geo::frame(t.elapsed().as_millis() as u32, opening, crate::settings::animations()),
-            (None, None) => geo::Frame { opacity: 1.0, drop_px: 0.0, done: true },
-        };
+        let (frame, surface) = super::grow_view::panel_frame(PanelId::START, self.anim, grown.is_some(), window, cx);
         if !frame.done || grown.is_some_and(|g| g.moving) {
             window.request_animation_frame();
         }
@@ -2080,7 +2076,6 @@ impl Render for StartView {
             .relative()
             .size_full()
             .when_some(font, |d, f| d.font_family(f))
-            .when(grown.is_none(), |d| d.bg(fill))
             .text_color(pal.text().hsla())
             .text_size(px(13.))
             .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| this.on_key(ev, window, cx)))
@@ -2103,7 +2098,7 @@ impl Render for StartView {
             .child(div().absolute().inset_0().children(overlays))
             .child(drag_listeners)
             .children(ghost)
-            .into_any_element()
+            .map(|d| surface.draw(d, fill))
     }
 }
 

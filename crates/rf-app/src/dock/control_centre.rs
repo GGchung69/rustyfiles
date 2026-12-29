@@ -66,7 +66,7 @@ use gpui::*;
 use rf_ui::{FluentBuilder as _, h_flex, v_flex};
 use rf_win::appvolume::{self, MixerApp, MixerDevice};
 use rf_win::dock::IconSource;
-use rf_win::dock::panel::{self as geo, CloseCause, PanelId};
+use rf_win::dock::panel::{CloseCause, PanelId};
 use rf_win::sysstatus::Subscription;
 use rf_win::sysstatus::audio;
 use rf_win::sysstatus::bluetooth::{self, BluetoothSnapshot};
@@ -2652,10 +2652,7 @@ impl Render for CcView {
         let grown = super::grow_host::view_frame(PanelId::CONTROL_CENTRE, window, cx);
         let panel_width = grown.map_or(f32::from(window.viewport_size().width), |frame| frame.area[2]).max(0.0);
         let fill = glass_watch::dock_panel_fill(dark, grown.map_or_else(|| self.popup.as_ref().is_none_or(|g| g.fallback()), |g| g.plain));
-        let frame = match (self.anim, grown) {
-            (_, Some(_)) | (None, None) => geo::Frame { opacity: 1.0, drop_px: 0.0, done: true },
-            (Some((t, opening)), None) => geo::frame(t.elapsed().as_millis() as u32, opening, crate::settings::animations()),
-        };
+        let (frame, surface) = super::grow_view::panel_frame(PanelId::CONTROL_CENTRE, self.anim, grown.is_some(), window, cx);
         let now = self.now_ms();
         if grown.is_none() {
             self.refit(cx);
@@ -2691,7 +2688,6 @@ impl Render for CcView {
             .size_full()
             .when_some(font, |d, f| d.font_family(f))
             // (an ordinary panel paints its fill over its whole window; a growing one over the glass's rectangle of the moment)
-            .when(grown.is_none(), |d| d.bg(fill))
             .children(grown.map(|g| super::grow_view::wash(&g, fill)))
             .children(grown.and_then(|g| super::grow_view::hairline(&g, look.pal)))
             .text_color(look.pal.text().hsla())
@@ -2717,7 +2713,7 @@ impl Render for CcView {
                 None if cfg!(target_os = "linux") => body.id("cc-scroll").overflow_y_scroll().into_any_element(),
                 None => body.into_any_element(),
             })
-            .into_any_element()
+            .map(|d| surface.draw(d, fill))
     }
 }
 

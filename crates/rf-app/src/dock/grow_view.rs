@@ -14,6 +14,57 @@ use gpui::*;
 use super::grow_host::ViewFrame;
 use super::look::Palette;
 
+pub(super) enum Surface {
+    Grown,
+    Plain,
+    #[cfg(target_os = "linux")]
+    Popup(rf_win::dock::grow::Frame, Size<Pixels>),
+}
+
+/// Native Wayland panels keep their compositor-assigned size. Their
+/// background and clipping, not a new surface, follow the motion (#4875).
+pub(super) fn panel_frame(
+    _id: rf_win::dock::panel::PanelId,
+    anim: Option<(std::time::Instant, bool)>,
+    grown: bool,
+    _window: &Window,
+    _cx: &App,
+) -> (rf_win::dock::panel::Frame, Surface) {
+    use rf_win::dock::panel as geo;
+    let still = geo::Frame { opacity: 1.0, drop_px: 0.0, done: true };
+    if grown { return (still, Surface::Grown); }
+    #[cfg(target_os = "linux")]
+    if let Some((frame, done)) = super::panel::popup_frame(_id, _window, _cx) {
+        return (geo::Frame { done, ..still }, Surface::Popup(frame, _window.viewport_size()));
+    }
+    let frame = anim.map_or(still, |(t, opening)| geo::frame(t.elapsed().as_millis() as u32, opening, crate::settings::animations()));
+    (frame, Surface::Plain)
+}
+
+impl Surface {
+    pub fn draw(self, view: Stateful<Div>, fill: Hsla) -> AnyElement {
+        match self {
+            Self::Grown => view.into_any_element(),
+            Self::Plain => {
+                #[cfg(target_os = "linux")]
+                let view = view.rounded(px(rf_win::dock::layout::panel_radius()));
+                view.bg(fill).into_any_element()
+            }
+            #[cfg(target_os = "linux")]
+            Self::Popup(f, size) => {
+                let [x, y, w, h] = f.rect;
+                // Lay out the content only at its final size. Reflowing on
+                // every frame would move the caret and the scroll targets.
+                div().relative().size_full().child(
+                    div().absolute().left(px(x)).top(px(y)).w(px(w)).h(px(h))
+                        .rounded(px(f.radius)).overflow_hidden().bg(fill.opacity(f.u))
+                        .child(view.absolute().left(px(-x)).top(px(-y)).w(size.width).h(size.height).opacity(f.content)),
+                ).into_any_element()
+            }
+        }
+    }
+}
+
 /// The panel's fill, over the glass of the moment. `fill` is `glass_watch::panel_fill(dark, g.plain)`.
 pub fn wash(g: &ViewFrame, fill: Hsla) -> Div {
     div().absolute().left(px(g.wash[0])).top(px(g.wash[1])).w(px(g.wash[2])).h(px(g.wash[3])).rounded(px(g.wash_radius)).bg(fill.opacity(g.wash_alpha))
