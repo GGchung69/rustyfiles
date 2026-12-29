@@ -306,6 +306,7 @@ pub mod apps {
         /// An installed launcher can identify a running window without being offered in Start (#4875).
         no_display: bool,
         dbus: bool,
+        search_terms: Vec<String>,
     }
 
     /// What the dock needs from an installed application to identify its windows and start it: the entry's id as the
@@ -346,6 +347,8 @@ pub mod apps {
     fn entry_named(id: &str, text: &str, lang: &str) -> Option<Entry> {
         let name_keys = crate::openwith::name_keys(lang);
         let mut names = vec![String::new(); name_keys.len()];
+        let mut generic = vec![""; name_keys.len()];
+        let mut keywords = vec![""; name_keys.len()];
         let mut section = false;
         let (mut exec, mut icon, mut kind) = (String::new(), String::new(), String::new());
         let (mut try_exec, mut hidden, mut no_display, mut terminal) = (None, false, false, false);
@@ -367,6 +370,15 @@ pub mod apps {
                 k if k.starts_with("Name") => {
                     if let Some(i) = name_keys.iter().position(|n| n == k) {
                         names[i] = v.to_string();
+                    }
+                }
+                k if k.starts_with("GenericName") || k.starts_with("Keywords") => {
+                    let (suffix, values) = match k.strip_prefix("GenericName") {
+                        Some(s) => (s, &mut generic),
+                        None => (&k["Keywords".len()..], &mut keywords),
+                    };
+                    if let Some(i) = name_keys.iter().position(|n| &n["Name".len()..] == suffix) {
+                        values[i] = v;
                     }
                 }
                 "Exec" => exec = v.to_string(),
@@ -398,7 +410,10 @@ pub mod apps {
         if only.is_some() || except.is_some() {
             no_display |= !show_in(&std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default(), only, except);
         }
-        Some(Entry { id: id.to_string(), name, exec, icon, wm_class, no_display, terminal, folder, dbus })
+        fn localized(values: Vec<&str>) -> &str { values.into_iter().find(|s| !s.is_empty()).unwrap_or_default() }
+        let search_terms = std::iter::once(localized(generic)).chain(localized(keywords).split(';'))
+            .map(str::trim).filter(|s| !s.is_empty() && *s != name).map(str::to_owned).collect();
+        Some(Entry { id: id.to_string(), name, exec, icon, wm_class, no_display, terminal, folder, dbus, search_terms })
     }
 
     /// The `.desktop` files of one data folder with their ids. One in a folder of its own (Wine puts its programs in
@@ -449,6 +464,15 @@ pub mod apps {
     /// The installed applications of the desktop: what "All apps" lists and what the default-app chooser offers.
     pub fn list() -> anyhow::Result<Vec<App>> {
         Ok(entries_in(&data_dirs()).into_iter().map(|e| App { name: e.name, id: e.id }).collect())
+    }
+
+    /// Read aliases on the listing worker, once per change rather than on every keypress (#4875).
+    pub fn search_list() -> Vec<(App, Vec<String>)> {
+        entries_in(&data_dirs()).into_iter().map(|e| (App { name: e.name, id: e.id }, e.search_terms)).collect()
+    }
+
+    pub fn application_dirs() -> Vec<PathBuf> {
+        data_dirs().into_iter().filter(|dir| dir.is_absolute()).map(|dir| dir.join("applications")).collect()
     }
 
     /// The application entries of these data folders with the details the dock needs to identify their windows.
@@ -805,6 +829,16 @@ pub mod apps {
                 assert_eq!((&*app.id, &*app.name, &*app.icon), (id, "Discord", "com.discord.libdiscord"));
             }
             let _ = std::fs::remove_dir_all(d);
+        }
+
+        #[test]
+        fn start_uses_localized_keywords_and_falls_back_to_the_generic_name() {
+            let text = desktop("Kate", "kate") + "GenericName=Text Editor\nKeywords=write;file;\n\
+                Keywords[de]=schreiben;\nKeywords[tr]=yazı;metin;\n[Desktop Action New]\nKeywords[tr]=wrong;\n";
+            let entry = entry_named("kate.desktop", &text, "tr_TR.UTF-8").unwrap();
+            assert_eq!(entry.name, "Kate");
+            assert_eq!(entry.search_terms, ["Text Editor", "yazı", "metin"]);
+            assert_eq!(entry_named("kate.desktop", &text, "en").unwrap().search_terms, ["Text Editor", "write", "file"]);
         }
 
         #[test]
