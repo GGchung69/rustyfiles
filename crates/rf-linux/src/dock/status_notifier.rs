@@ -76,7 +76,7 @@ fn pixmaps(r: &mut Reader<'_>) -> Option<Option<Picture>> {
         if (1..=512).contains(&w) && (1..=512).contains(&h) && (w * h * 4) as usize == bytes.len() {
             let side = w.max(h);
             let rank = (side < 32, side.abs_diff(32));
-            if rank < score {
+            if rank < score && bytes.chunks_exact(4).any(|p| p[0] != 0) {
                 best = Some((w, h, bytes));
                 score = rank;
             }
@@ -90,25 +90,43 @@ fn pixmaps(r: &mut Reader<'_>) -> Option<Option<Picture>> {
     }))
 }
 
-fn named(name: &str) -> Option<Picture> {
+fn named(name: &str, root: &str) -> Option<Picture> {
     // A peer must not turn a theme lookup into a blocking read from a pipe.
     if name.is_empty() || name.len() > 256 || name.contains(['/', '\\', '\0']) || matches!(name, "." | "..") {
         return None;
     }
-    let mut icon = iconload::load_one(&[IconSource::Shell(name.to_owned())], 32).ok()?;
+    let mut icon = iconload::indicator_icon(root, name, 32)
+        .or_else(|| iconload::load_one(&[IconSource::Shell(name.to_owned())], 32).ok())?;
     for pixel in icon.data.chunks_exact_mut(4) { pixel.swap(0, 2); }
     Some(Picture { width: icon.width, height: icon.height, rgba: icon.data })
+}
+
+// Keep the program recognizable under its status emblem (#4875).
+fn with_overlay(base: Picture, emblem: Picture) -> Picture {
+    use image::{RgbaImage, imageops};
+    let Picture { width, height, rgba } = base;
+    let mut img = RgbaImage::from_raw(width, height, rgba).expect("validated tray pixels");
+    let badge = RgbaImage::from_raw(emblem.width, emblem.height, emblem.rgba).expect("validated tray pixels");
+    let side = (width.min(height) / 2).max(1);
+    let badge = imageops::resize(&badge, side, side, imageops::FilterType::Triangle);
+    imageops::overlay(&mut img, &badge, (width - side).into(), (height - side).into());
+    Picture { width, height, rgba: img.into_raw() }
 }
 
 fn decode(body: &[u8], le: bool, address: Address) -> Option<Item> {
     let (mut id, mut title, mut tip, mut status) = ("", "", String::new(), "");
     let (mut icon, mut alert, mut normal, mut attention) = ("", "", None, None);
+    let (mut root, mut emblem, mut overlay) = ("", "", None);
+    let (mut tip_name, mut tip_picture) = ("", None);
     let (mut menu_only, mut menu) = (false, None);
     Reader::new(body, le).properties(|key, ty, r| {
         match (key, ty) {
             ("Id", "s") => id = r.string()?,
             ("Title", "s") => title = r.string()?,
             ("Status", "s") => status = r.string()?,
+            ("IconThemePath", "s") => root = r.string()?,
+            ("OverlayIconName", "s") => emblem = r.string()?,
+            ("OverlayIconPixmap", "a(iiay)") => overlay = pixmaps(r)?,
             ("IconName", "s") => icon = r.string()?,
             ("AttentionIconName", "s") => alert = r.string()?,
             ("IconPixmap", "a(iiay)") => normal = pixmaps(r)?,
@@ -122,8 +140,8 @@ fn decode(body: &[u8], le: bool, address: Address) -> Option<Item> {
             }
             ("ToolTip", "(sa(iiay)ss)") => {
                 r.pad(8)?;
-                r.string()?;
-                r.skip_property("a(iiay)")?;
+                tip_name = r.string()?;
+                tip_picture = pixmaps(r)?;
                 let (head, detail) = (r.string()?, r.string()?);
                 tip = [head, detail].into_iter().filter(|s| !s.trim().is_empty())
                     .map(|s| s.chars().take(256).collect::<String>()).collect::<Vec<_>>().join("\n");
@@ -140,8 +158,14 @@ fn decode(body: &[u8], le: bool, address: Address) -> Option<Item> {
     if tip.is_empty() {
         tip = if title.is_empty() { id.clone() } else { title.chars().take(256).collect() };
     }
-    let picture = (status == "NeedsAttention").then(|| attention.or_else(|| named(alert))).flatten()
-        .or(normal).or_else(|| named(icon)).or_else(|| named("application-x-executable")).map(Arc::new);
+    let picture = (status == "NeedsAttention").then(|| attention.or_else(|| named(alert, root))).flatten()
+        .or(normal).or_else(|| named(icon, root))
+        .or(tip_picture).or_else(|| named(tip_name, root))
+        .or_else(|| named("application-x-executable", ""))
+        .map(|base| match overlay.or_else(|| named(emblem, root)) {
+            Some(badge) => Arc::new(with_overlay(base, badge)),
+            None => Arc::new(base),
+        });
     Some(Item { address, id, tip, picture, menu_only, menu })
 }
 
@@ -390,6 +414,34 @@ mod tests {
         assert_eq!(&pic.rgba[..4], &[20, 30, 42, 128]);
         assert!(decode(&data[..data.len()-1], true, address(":1.8")).is_none());
         assert!(decode(&properties("Passive"), true, address(":1.8")).is_none());
+    }
+
+    #[test]
+    fn a_transparent_alert_falls_back_to_the_icon_and_its_status_badge() {
+        let mut w = Writer::new();
+        w.array(8, |w| {
+            w.string("Status");
+            w.signature("s");
+            w.string("NeedsAttention");
+            for (key, argb) in [
+                ("AttentionIconPixmap", [0, 2, 4, 5]),
+                ("IconPixmap", [255, 210, 12, 10]),
+                ("OverlayIconPixmap", [255, 30, 140, 180]),
+            ] {
+                w.pad(8);
+                w.string(key);
+                w.signature("a(iiay)");
+                w.array(8, |w| {
+                    w.u32(4);
+                    w.u32(4);
+                    w.array(1, |w| for _ in 0..16 { for byte in argb { w.u8(byte); } });
+                });
+            }
+        });
+        let pic = decode(&w.into_bytes(), true, address(":1.8")).unwrap().picture.unwrap();
+        assert_eq!(&pic.rgba[..4], &[210, 12, 10, 255]);
+        assert_eq!(&pic.rgba[32..36], &[210, 12, 10, 255]);
+        assert_eq!(&pic.rgba[40..44], &[30, 140, 180, 255]);
     }
 
     #[test]

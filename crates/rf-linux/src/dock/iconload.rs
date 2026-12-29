@@ -511,6 +511,34 @@ fn decode_file(path: &Path, need: u32) -> anyhow::Result<Bgra> {
     Ok(rgba_to_bgra(rgba))
 }
 
+/// AppIndicators also publish icons outside the desktop theme. Accept a
+/// flat folder or a private hicolor tree, without parsing an index file
+/// supplied by a D-Bus peer or changing the theme for other icons (#4875).
+pub(super) fn indicator_icon(root: &str, name: &str, need: u32) -> Option<Bgra> {
+    let root = Path::new(root);
+    let stem = [".png", ".svg", ".xpm"].iter().find_map(|ext| name.strip_suffix(ext)).unwrap_or(name);
+    if !root.is_absolute() || root.as_os_str().len() > 4096 || root.components().any(|c| c == std::path::Component::ParentDir)
+        || !super::identity::icon_name(stem) || !root.is_dir()
+    {
+        return None;
+    }
+    let mut files = Vec::new();
+    push_candidates(root, stem, || None, &mut files);
+    for base in [root.join("hicolor"), root.to_owned()] {
+        if !base.is_dir() { continue; }
+        for dir in theme_dirs(&base, "") {
+            let path = base.join(&dir);
+            if path.is_dir() {
+                let size = dir.split('/').find_map(|s| s.split('x').next()?.parse().ok());
+                push_candidates(&path, stem, || size, &mut files);
+            }
+        }
+    }
+    files.sort_by_key(|c| candidate_order(c, need));
+    let raw = files.iter().find_map(|c| decode_file(&c.path, need).ok().filter(visible))?;
+    super::resample::levels(&raw, &[need]).pop()
+}
+
 fn icon_by_name(name: &str, need: u32, env: &IconEnv) -> anyhow::Result<Bgra> {
     let name = name.trim();
     anyhow::ensure!(!name.is_empty(), "empty icon name");
@@ -748,6 +776,19 @@ mod tests {
     fn center(b: &Bgra) -> [u8; 4] {
         let i = (((b.height / 2) * b.width + b.width / 2) * 4) as usize;
         [b.data[i], b.data[i + 1], b.data[i + 2], b.data[i + 3]]
+    }
+
+    #[test]
+    fn an_indicator_can_ship_a_flat_folder_or_its_own_hicolor_tree() {
+        let root = scratch("indicator");
+        let dir = root.to_str().unwrap();
+        solid_png(&root.join("player.png"), 16, [19, 8, 3, 255]);
+        assert_eq!(center(&indicator_icon(dir, "player", 32).unwrap()), [3, 8, 19, 255]);
+        solid_png(&root.join("hicolor/48x48/status/player.png"), 48, [90, 80, 70, 255]);
+        assert_eq!(center(&indicator_icon(dir, "player.png", 32).unwrap()), [70, 80, 90, 255]);
+        assert!(indicator_icon(dir, "../player", 32).is_none());
+        assert!(indicator_icon(".", "player", 32).is_none());
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
