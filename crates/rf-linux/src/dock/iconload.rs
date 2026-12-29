@@ -193,6 +193,7 @@ fn current_icon_theme(env: &IconEnv) -> Option<String> {
         let name = name.trim().trim_matches(|c| c == '"' || c == '\'').trim().to_string();
         (!name.is_empty()).then_some(name)
     };
+    // A user's kdeglobals takes precedence over the distribution's GTK defaults (#4875).
     for dir in &env.config_dirs {
         for rel in ["gtk-3.0/settings.ini", "gtk-4.0/settings.ini"] {
             if let Ok(text) = std::fs::read_to_string(dir.join(rel))
@@ -201,8 +202,6 @@ fn current_icon_theme(env: &IconEnv) -> Option<String> {
                 return Some(name);
             }
         }
-    }
-    for dir in &env.config_dirs {
         if let Ok(text) = std::fs::read_to_string(dir.join("kdeglobals"))
             && let Some(name) = ini_value(&text, Some("Icons"), "Theme").and_then(clean)
         {
@@ -279,13 +278,22 @@ fn theme_dirs(theme_dir: &Path) -> Vec<String> {
             out.push(format!("{size}/{context}"));
         }
     }
+    // A user can also install just part of a Breeze or Colloid theme without its index.
+    for context in CONTEXTS {
+        if theme_dir.join(context).is_dir() {
+            for size in SIZES {
+                let side = size.split_once('x').map_or(size, |(w, _)| w);
+                out.push(format!("{context}/{side}"));
+            }
+        }
+    }
     out
 }
 
 #[derive(Clone, Debug)]
 enum CandidateKind {
     Png(Option<u32>),
-    Svg,
+    Svg(Option<u32>),
 }
 
 #[derive(Clone, Debug)]
@@ -294,7 +302,7 @@ struct Candidate {
     kind: CandidateKind,
 }
 
-fn push_candidates(dir: &Path, name: &str, out: &mut Vec<Candidate>) {
+fn push_candidates(dir: &Path, name: &str, size_dir: &str, out: &mut Vec<Candidate>) {
     let png = dir.join(format!("{name}.png"));
     if png.is_file() {
         let size = image::image_dimensions(&png).ok().map(|(w, h)| w.max(h));
@@ -302,7 +310,9 @@ fn push_candidates(dir: &Path, name: &str, out: &mut Vec<Candidate>) {
     }
     let svg = dir.join(format!("{name}.svg"));
     if svg.is_file() {
-        out.push(Candidate { path: svg, kind: CandidateKind::Svg });
+        // The same name can have a monochrome drawing at 16 and a full-colour one at 48 (#4875).
+        let size = size_dir.split(['x', '@']).next().and_then(|s| s.parse().ok()).filter(|&s| s > 0);
+        out.push(Candidate { path: svg, kind: CandidateKind::Svg(size) });
     }
 }
 
@@ -318,12 +328,16 @@ fn theme_candidates(name: &str, env: &IconEnv) -> Vec<Candidate> {
                 if rel.starts_with('/') || rel.split(['/', '\\']).any(|c| c == "..") {
                     continue;
                 }
-                // Icon themes also carry animations, emotes and stock pictures; dock icons live in the contexts below.
-                let context = rel.rsplit('/').next().unwrap_or("");
-                if !CONTEXTS.contains(&context) {
+                // hicolor has 48x48/apps, Breeze has apps/48 and Colloid has apps/scalable (#4875).
+                let (parent, leaf) = rel.rsplit_once('/').unwrap_or(("", &rel));
+                let size_dir = if CONTEXTS.contains(&leaf) {
+                    parent.rsplit('/').next().unwrap_or("")
+                } else if CONTEXTS.contains(&parent) {
+                    leaf
+                } else {
                     continue;
-                }
-                push_candidates(&theme_dir.join(rel), name, &mut out);
+                };
+                push_candidates(&theme_dir.join(&rel), name, size_dir, &mut out);
             }
         }
         // A theme that has the icon (even one size) decides; icons it does not have fell through to its parents.
@@ -339,9 +353,11 @@ fn theme_candidates(name: &str, env: &IconEnv) -> Vec<Candidate> {
 fn candidate_order(c: &Candidate, need: u32) -> (u8, u32) {
     match c.kind {
         CandidateKind::Png(Some(size)) if size >= need => (0, size - need),
-        CandidateKind::Svg => (1, 0),
-        CandidateKind::Png(Some(size)) => (2, u32::MAX - size),
-        CandidateKind::Png(None) => (3, 0),
+        CandidateKind::Svg(Some(size)) if size >= need => (1, size - need),
+        CandidateKind::Svg(None) => (2, 0),
+        CandidateKind::Svg(Some(size)) => (3, u32::MAX - size),
+        CandidateKind::Png(Some(size)) => (4, u32::MAX - size),
+        CandidateKind::Png(None) => (5, 0),
     }
 }
 
@@ -857,6 +873,69 @@ mod tests {
         let png = load_one_in(&[IconSource::Packaged("rf-dock-png.desktop".into())], 32, &env).unwrap();
         assert!(center(&png)[2] > 180, "red icon from the user's hicolor folder");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_users_kde_theme_precedes_the_system_gtk_default() {
+        let root = scratch("kde-theme");
+        let mut env = env_in(&root);
+        env.config_dirs = vec![root.join("user"), root.join("system")];
+        write(&root.join("user/kdeglobals"), "[Icons]\nTheme=breeze-dark\n");
+        write(&root.join("system/gtk-3.0/settings.ini"), "[Settings]\ngtk-icon-theme-name=Yaru\n");
+        assert_eq!(current_icon_theme(&env).as_deref(), Some("breeze-dark"));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn breeze_uses_the_smallest_sufficient_svg_or_the_largest_one_left() {
+        let root = scratch("breeze");
+        let mut env = env_in(&root);
+        env.config_dirs.push(root.join("config"));
+        write(&root.join("config/kdeglobals"), "[Icons]\nTheme=breeze-dark\n");
+        let theme = root.join("icons/breeze-dark");
+        // Breeze lists 96 before 64. A small monochrome icon must not win just because it comes first.
+        write(&theme.join("index.theme"), "[Icon Theme]\nDirectories=places/16,places/48,places/96,places/64,apps/48\n");
+        for size in [16, 48, 96, 64] {
+            write(&theme.join(format!("places/{size}/user-trash.svg")), &format!(
+                r##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><rect fill="#00{size:02x}00" width="16" height="16"/></svg>"##));
+        }
+        for (need, expected) in [(16, 16), (40, 48), (48, 48), (55, 64), (72, 96), (128, 96)] {
+            let got = load_one_in(&[IconSource::Shell("user-trash".into())], need, &env).unwrap();
+            assert_eq!(center(&got), [0, expected, 0, 255], "requested {need}px");
+        }
+        solid_png(&theme.join("apps/48/Example.png"), 48, [20, 100, 140, 255]);
+        let got = load_one_in(&[IconSource::Packaged("Example".into())], 32, &env).unwrap();
+        assert_eq!(center(&got), [140, 100, 20, 255]);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_theme_fragment_without_an_index_can_have_the_context_first() {
+        let root = scratch("fragment");
+        let env = env_in(&root);
+        solid_png(&root.join("icons/hicolor/apps/48/fragment.png"), 48, [80, 40, 20, 255]);
+        assert_eq!(center(&icon_by_name("fragment", 32, &env).unwrap()), [20, 40, 80, 255]);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn scalable_app_icons_beat_small_variants_in_either_directory_order() {
+        let root = scratch("scalable");
+        let env = env_in(&root);
+        let theme = root.join("icons/hicolor");
+        write(&theme.join("index.theme"), "[Icon Theme]\nDirectories=apps/22,apps/scalable,16x16/places,scalable/places,emotes/48,../apps/48\n");
+        for (name, small, large) in [("editor", "apps/22", "apps/scalable"), ("folder-download", "16x16/places", "scalable/places")] {
+            for (dir, colour) in [(small, "red"), (large, "blue")] {
+                write(&theme.join(dir).join(format!("{name}.svg")), &format!(
+                    r#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><rect fill="{colour}" width="16" height="16"/></svg>"#));
+            }
+            assert_eq!(center(&icon_by_name(name, 48, &env).unwrap()), [255, 0, 0, 255]);
+        }
+        for dir in ["emotes/48", "../apps/48"] {
+            solid_png(&theme.join(dir).join("other.png"), 48, [1, 2, 3, 255]);
+        }
+        assert!(theme_candidates("other", &env).is_empty());
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
