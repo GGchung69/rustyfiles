@@ -62,9 +62,9 @@ pub enum Place {
     TaskManager,
 }
 
-/// Linux has no registry icon for the Recycle Bin's two states; the desktop icon theme gives one picture.
-pub fn recycle_bin_icon(_full: bool) -> Option<IconSource> {
-    None
+/// The ordinary user-trash icon stays the fallback in themes without a full bin.
+pub fn recycle_bin_icon(full: bool) -> Option<IconSource> {
+    full.then(|| IconSource::Shell("user-trash-full".into()))
 }
 
 // A minimal desktop may have no user-dirs.dirs. Prefer the user's actual

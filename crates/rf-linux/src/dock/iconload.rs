@@ -751,6 +751,20 @@ mod tests {
     }
 
     #[test]
+    fn a_full_bin_uses_the_status_picture_or_falls_back_to_the_place() {
+        let root = scratch("bin");
+        let env = env_in(&root);
+        let source = super::super::model::recycle_bin_icon;
+        let base = super::super::model::Place::RecycleBin.icon_source();
+        let icons = [source(true).unwrap(), base];
+        assert!(source(false).is_none());
+        assert_eq!(load_levels_in(&icons, &[32], &env).unwrap().source, 1);
+        solid_png(&root.join("icons/hicolor/48x48/status/user-trash-full.png"), 48, [180, 44, 55, 255]);
+        assert_eq!(load_levels_in(&icons, &[32], &env_in(&root)).unwrap().source, 0);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
     fn a_session_without_an_icon_theme_still_has_trash_and_downloads() {
         let root = scratch("places");
         let env = env_in(&root);

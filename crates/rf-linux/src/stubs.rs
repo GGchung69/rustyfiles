@@ -532,8 +532,7 @@ pub mod desktop {
         pub fn reinsert_all() {}
     }
     pub mod binwatch {
-        use std::path::PathBuf;
-        pub fn existing_bin_dirs() -> Vec<PathBuf> { Vec::new() }
+        pub use crate::recycle::existing_bin_dirs;
     }
     pub mod explorer_icons {
         use std::path::Path;

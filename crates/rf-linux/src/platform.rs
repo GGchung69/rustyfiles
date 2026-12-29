@@ -5914,6 +5914,22 @@ pub mod recycle {
             d
         }
 
+        #[test]
+        fn the_dock_bin_follows_the_first_delete_and_ignores_orphan_records() {
+            let d = scratch("dock");
+            let bin = Trash::new(d.join("Trash"));
+            assert_eq!(watch_dirs(&bin), vec![d.clone()]);
+            assert_eq!(has_item(&bin), Some(false));
+            let file = d.join("notes.txt");
+            std::fs::write(&file, "one").unwrap();
+            let saved = bin.trash(&[file]).pop().unwrap().1.unwrap();
+            assert_eq!(watch_dirs(&bin), vec![bin.info_dir(), bin.files_dir()]);
+            assert_eq!(has_item(&bin), Some(true));
+            std::fs::remove_file(saved).unwrap();
+            assert_eq!(has_item(&bin), Some(false));
+            std::fs::remove_dir_all(&d).unwrap();
+        }
+
         /// Issue 3183: the bin's page listed nothing and its delete did nothing on Linux, although
         /// the freedesktop trash was already there. The page now lists, deletes and empties it.
         #[test]
@@ -6103,8 +6119,39 @@ pub mod recycle {
         Ok(items.into_iter().max_by_key(|i| i.deleted_ms))
     }
 
+    // The first delete creates the home trash. Until then watch its parent
+    // without creating directories on behalf of the dock (#4875).
+    fn watch_dirs(bin: &Trash) -> Vec<PathBuf> {
+        let dirs = [bin.info_dir(), bin.files_dir()];
+        if dirs.iter().all(|d| d.is_dir()) { return Vec::from(dirs); }
+        [Some(bin.root()), bin.root().parent()].into_iter().flatten()
+            .find(|d| d.is_dir()).map(Path::to_path_buf).into_iter().collect()
+    }
+
+    pub fn existing_bin_dirs() -> Vec<PathBuf> {
+        trash().as_ref().map(watch_dirs).unwrap_or_default()
+    }
+
+    // Stop at one valid item. Listing the whole bin also measures every
+    // deleted directory recursively on each change and every 30 seconds.
+    fn has_item(bin: &Trash) -> Option<bool> {
+        let entries = match std::fs::read_dir(bin.info_dir()) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(false),
+            Err(_) => return None,
+        };
+        let files = bin.files_dir();
+        Some(entries.flatten().any(|e| {
+            let path = e.path();
+            path.extension().is_some_and(|s| s == "trashinfo")
+                && e.file_type().is_ok_and(|t| t.is_file())
+                && path.file_stem().is_some_and(|s| std::fs::symlink_metadata(files.join(s)).is_ok())
+                && std::fs::read_to_string(path).ok().and_then(|s| rf_core::freedesktop_trash::parse_trashinfo(&s)).is_some()
+        }))
+    }
+
     pub fn is_full() -> Option<bool> {
-        list().ok().map(|v| !v.is_empty())
+        trash().as_ref().map_or(Some(false), has_item)
     }
 
     /// Where the last read of the bin stands: only Windows' reader says.
