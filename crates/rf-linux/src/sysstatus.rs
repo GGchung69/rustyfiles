@@ -192,11 +192,27 @@ pub mod audio {
         clamp01(volume)
     }
 
+    // PipeWire and PulseAudio take whole percentages including both 0 and
+    // 100. Reporting 100 positions made the slider skip 50% (#4875).
+    const PERCENT_POSITIONS: u32 = 101;
+
+    fn volume_parts(steps: u32) -> f32 {
+        if steps >= 2 { (steps - 1).min(100) as f32 } else { 100.0 }
+    }
+
     /// The volume to ask the endpoint for when the slider is at `fraction`.
     pub fn slider_to_volume(fraction: f32, steps: u32) -> f32 {
-        let parts = if steps >= 2 { (steps - 1).min(100) } else { 100 };
-        let f = clamp01(fraction);
-        (f * parts as f32).round() / parts as f32
+        let parts = volume_parts(steps);
+        (clamp01(fraction) * parts).round() / parts
+    }
+
+    /// A small turn of the wheel must reach the next level even when the
+    /// device has fewer levels than the dock's configured wheel step needs.
+    pub fn step_towards(now: f32, wanted: f32, steps: u32) -> f32 {
+        let to = slider_to_volume(wanted, steps);
+        let from = slider_to_volume(now, steps);
+        if to != from || wanted == now { return to; }
+        slider_to_volume(from + (wanted - now).signum() / volume_parts(steps), steps)
     }
 
     /// The volume as a whole percent.
@@ -263,7 +279,7 @@ pub mod audio {
         let Some((volume, muted)) = level else {
             return AudioSnapshot { devices, device, ..Default::default() };
         };
-        AudioSnapshot { available: true, volume, muted, steps: 100, device, devices }
+        AudioSnapshot { available: true, volume, muted, steps: PERCENT_POSITIONS, device, devices }
     }
 
     // wpctl marks the default node with a star. Read only the Audio group so
@@ -338,7 +354,7 @@ pub mod audio {
         if let Some(text) = run(&["wpctl", "get-volume", wpctl_entity])
             && let Some((volume, muted)) = parse_wpctl_volume(&text)
         {
-            return AudioSnapshot { available: true, volume, muted, steps: 100, ..Default::default() };
+            return AudioSnapshot { available: true, volume, muted, steps: PERCENT_POSITIONS, ..Default::default() };
         }
         let list = if output { "sinks" } else { "sources" };
         if let Some(text) = run(&["pactl", "-f", "json", "list", list])
@@ -353,7 +369,7 @@ pub mod audio {
             && let Some(volume) = parse_pactl_volume(&text)
         {
             let muted = run(&["pactl", mute_arg.as_str(), pactl_entity]).is_some_and(|m| parse_pactl_mute(&m));
-            return AudioSnapshot { available: true, volume, muted, steps: 100, ..Default::default() };
+            return AudioSnapshot { available: true, volume, muted, steps: PERCENT_POSITIONS, ..Default::default() };
         }
         AudioSnapshot::default()
     }
@@ -567,6 +583,19 @@ pub mod audio {
         }
 
         #[test]
+        fn the_wheel_reaches_every_percent_and_moves_on_coarse_devices() {
+            for n in 0..=100 {
+                let v = n as f32 / 100.;
+                assert_eq!(slider_to_volume(v, PERCENT_POSITIONS), v);
+                assert_eq!(step_towards(v, v + 0.01, PERCENT_POSITIONS), (n + 1).min(100) as f32 / 100.);
+                assert_eq!(step_towards(v, v - 0.01, PERCENT_POSITIONS), (n - 1).max(0) as f32 / 100.);
+            }
+            assert_eq!(step_towards(0.5, 0.49, 5), 0.25);
+            assert_eq!(step_towards(0.5, 0.51, 5), 0.75);
+            assert_eq!(step_towards(0.5, 0.5, 5), 0.5);
+        }
+
+        #[test]
         fn wpctl_and_pactl_volume_lines_are_read() {
             assert_eq!(parse_wpctl_volume("Volume: 0.42\n"), Some((0.42, false)));
             assert_eq!(parse_wpctl_volume("Volume: 0.42 [MUTED]\n"), Some((0.42, true)));
@@ -585,7 +614,7 @@ pub mod audio {
             let wp = [("wpctl get-volume @DEFAULT_AUDIO_SINK@", "Volume: 0.42 [MUTED]\n")];
             let got = read_output_with(&fake(&wp));
             assert!(got.available);
-            assert_eq!((got.volume, got.muted, got.steps), (0.42, true, 100));
+            assert_eq!((got.volume, got.muted, got.steps), (0.42, true, 101));
 
             let pa = [
                 ("pactl get-sink-volume @DEFAULT_SINK@", "Volume: mono: 16384 /  25% / -36.12 dB\n"),
@@ -599,7 +628,7 @@ pub mod audio {
             let mic = [("wpctl get-volume @DEFAULT_AUDIO_SOURCE@", "Volume: 0.75\n")];
             let got = read_input_with(&fake(&mic));
             assert!(got.available);
-            assert_eq!((got.volume, got.muted, got.steps), (0.75, false, 100));
+            assert_eq!((got.volume, got.muted, got.steps), (0.75, false, 101));
 
             assert_eq!(read_output_with(&fake(&[])), AudioSnapshot::default());
             assert_eq!(read_input_with(&fake(&[])), AudioSnapshot::default());
