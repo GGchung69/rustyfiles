@@ -110,6 +110,8 @@ fn run_silent(args: &[&str]) -> bool {
         .is_ok_and(|s| s.success())
 }
 
+mod wireless;
+
 pub mod radio {
     /// A radio the machine can switch.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -137,13 +139,19 @@ pub mod radio {
         }
     }
 
-    /// The radio's state now. None on Linux in stage 1.
-    pub fn read_once(_kind: Kind) -> Option<Power> {
-        None
+    pub fn read_once(kind: Kind) -> Option<Power> {
+        match kind {
+            Kind::WiFi => super::wireless::power(),
+            Kind::Bluetooth => None,
+        }
     }
 
-    /// Switches a radio. No-op on Linux in stage 1.
-    pub fn set(_kind: Kind, _on: bool) {}
+    pub fn set(kind: Kind, on: bool) {
+        std::thread::spawn(move || match kind {
+            Kind::WiFi => super::wireless::enable(on),
+            Kind::Bluetooth => (),
+        });
+    }
 }
 
 pub mod audio {
@@ -1759,7 +1767,8 @@ pub mod wifi {
     }
 
     pub fn valid_password(password: &str) -> bool {
-        (8..=63).contains(&password.chars().count())
+        ((8..=63).contains(&password.len()) || password.len() == 64 && password.bytes().all(|b| b.is_ascii_hexdigit()))
+            && !password.contains(['\0', '\r', '\n'])
     }
 
     pub fn profile_xml(ssid: &str, auth: Auth, password: &str, auto: bool) -> Option<String> {
@@ -1777,24 +1786,46 @@ pub mod wifi {
         ))
     }
 
-    /// The Wi-Fi watcher. Dropping it stops the watcher on Windows; here it holds nothing.
+    /// Only an explicit scan needs to wake the adapter. Normal refreshes
+    /// read NetworkManager's cached list while the panel is open (#4875).
     pub struct Wifi {
-        _private: (),
+        sub: super::Subscription,
+        scan: std::sync::Arc<std::sync::atomic::AtomicBool>,
     }
 
     impl Wifi {
-        pub fn scan(&self) {}
+        pub fn scan(&self) {
+            self.scan.store(true, std::sync::atomic::Ordering::Release);
+            self.sub.refresh();
+        }
     }
 
-    pub fn subscribe(_callback: impl Fn(&WifiSnapshot) + Send + Sync + 'static) -> Wifi {
-        Wifi { _private: () }
+    pub fn subscribe(callback: impl Fn(&WifiSnapshot) + Send + Sync + 'static) -> Wifi {
+        use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+        let scan = Arc::new(AtomicBool::new(false));
+        let requested = scan.clone();
+        let sub = super::Subscription::poll(
+            |s: &WifiSnapshot| std::time::Duration::from_secs(if s.available { 3 } else { 12 }),
+            move || super::wireless::read(requested.swap(false, Ordering::AcqRel)), callback,
+        );
+        Wifi { sub, scan }
     }
     pub fn read_once() -> WifiSnapshot {
-        WifiSnapshot::default()
+        super::wireless::read(false)
     }
-    pub fn connect(_ssid: &str) {}
-    pub fn disconnect() {}
-    pub fn connect_with_password(_ssid: &str, _password: &str, _auto: bool) {}
+    pub fn connect(ssid: &str) {
+        let ssid = ssid.to_owned();
+        std::thread::spawn(move || super::wireless::join(&ssid, None, true));
+    }
+    pub fn disconnect_from(ssid: &str) {
+        let ssid = ssid.to_owned();
+        std::thread::spawn(move || super::wireless::disconnect(&ssid));
+    }
+    pub fn connect_with_password(ssid: &str, password: &str, auto: bool) {
+        if !valid_password(password) { return; }
+        let (ssid, password) = (ssid.to_owned(), password.to_owned());
+        std::thread::spawn(move || super::wireless::join(&ssid, Some(&password), auto));
+    }
 }
 
 #[path = "../../rf-win/src/sysstatus/netspeed.rs"]

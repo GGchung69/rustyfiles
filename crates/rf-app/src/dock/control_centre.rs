@@ -523,6 +523,12 @@ impl CcView {
                 // (two: the field, and "Connect automatically" under it)
                 let asking = 2 * usize::from(d == Detail::Wifi && self.wifi_asking.is_some());
                 let rows = cc_model::detail_rows(d, audio.as_ref(), self.mic.as_ref(), wifi.as_ref(), bt.as_ref(), net.as_ref()) + mixer + asking;
+                // NetworkManager has a rescan row and no pair of Windows
+                // location-permission rows when listing is denied (#4875).
+                #[cfg(target_os = "linux")]
+                let rows = if d == Detail::Wifi && let Some(w) = wifi.as_ref().filter(|w| w.power == RadioPower::On) {
+                    if w.listing == Listing::Denied { 2 } else { rows + 1 }
+                } else { rows };
                 let rows = rows.saturating_sub(usize::from(!detail_link_available(d)));
                 (d, rows)
             }),
@@ -661,6 +667,11 @@ impl CcView {
 
     /// The panel is being put away: ease out.
     pub fn on_close(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        #[cfg(target_os = "linux")]
+        if let Some(input) = &self.wifi_input {
+            input.update(cx, |s, cx| s.set_value("", _window, cx));
+            self.wifi_asking = None;
+        }
         self.closing = true;
         self.anim = Some((Instant::now(), false));
         self.detail = None;
@@ -849,6 +860,9 @@ impl CcView {
         } else if n.connected {
             self.joining = None;
             self.wifi_asking = None;
+            #[cfg(target_os = "linux")]
+            wifi::disconnect_from(ssid);
+            #[cfg(not(target_os = "linux"))]
             wifi::disconnect();
         } else if wifi::way_to(&n).is_some() {
             wifi::connect(ssid);
@@ -2120,9 +2134,14 @@ impl CcView {
             RadioPower::Disabled => rows.push(self.detail_line(t!("Kullanılamıyor"), look)),
             RadioPower::Off => rows.push(self.detail_line(t!("Wi-Fi kapalı"), look)),
             RadioPower::On if w.listing == Listing::Denied => {
+                #[cfg(target_os = "linux")]
+                rows.push(self.detail_line(t!("Wi-Fi ağları listelenemedi"), look));
+                #[cfg(not(target_os = "linux"))]
+                {
                 // (the names of the networks in range are location data to Windows: with location off it does not give them)
                 rows.push(self.detail_note(t!("Ağları listelemek için Windows'ta konum izni gerekiyor"), look));
                 rows.push(self.detail_link("cc-wifi-location", t!("Konum ayarları"), "ms-settings:privacy-location", look, cx));
+                }
             }
             RadioPower::On if w.networks.is_empty() => rows.push(self.detail_line(t!("Ağlar aranıyor…"), look)),
             RadioPower::On => {
@@ -2167,7 +2186,9 @@ impl CcView {
             });
             rows.push(self.detail_row(("cc-wifi-rescan", 0), Some(L::RotateCw), t!("Ağları yeniden ara").to_string(), None, None, look, Some(click), cx));
         }
-        rows.push(self.detail_link("cc-wifi-settings", t!("Wi-Fi ayarları"), "ms-settings:network-wifi", look, cx));
+        if detail_link_available(Detail::Wifi) {
+            rows.push(self.detail_link("cc-wifi-settings", t!("Wi-Fi ayarları"), "ms-settings:network-wifi", look, cx));
+        }
         // (no "Wi-Fi 6E" / "Bluetooth 5.4" in the tiles and their headings: the user, 2026-12-15, take the versions out; the
         // reading stays in `cc_model` for a later use)
         (self.detail_head("Wi-Fi".into(), Some((RadioKind::WiFi, w.power)), look, cx), rows)
@@ -2517,6 +2538,7 @@ fn detail_link_available(detail: Detail) -> bool {
     match detail {
         Detail::Outputs | Detail::Inputs => rf_win::dock::desktop::has_page("ms-settings:sound"),
         Detail::Network => rf_win::dock::desktop::has_page("ms-settings:network"),
+        Detail::Wifi => rf_win::dock::desktop::has_page("ms-settings:network-wifi"),
         _ => true,
     }
     #[cfg(not(target_os = "linux"))]

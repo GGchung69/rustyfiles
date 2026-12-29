@@ -507,6 +507,15 @@ pub(crate) struct SessionBus {
 }
 
 impl SessionBus {
+    pub(crate) fn system() -> io::Result<Self> {
+        let addr = match std::env::var_os("DBUS_SYSTEM_BUS_ADDRESS") {
+            Some(raw) => raw.to_str().and_then(parse_bus_address)
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid D-Bus system address"))?,
+            None => BusAddress::Path("/run/dbus/system_bus_socket".into()),
+        };
+        Self::handshake(connect_address(&addr)?)
+    }
+
     pub(crate) fn connect() -> io::Result<Self> {
         let addr = session_bus_address().ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no D-Bus session bus address"))?;
         let stream = connect_address(&addr)?;
