@@ -42,11 +42,47 @@ pub enum Command {
     ToggleCalendar,
     /// A test run only (as `ToggleNotifications`): open or close Start, whose button follows the real pointer too.
     ToggleStart,
+    #[cfg(target_os = "linux")]
+    Shortcut(Shortcut),
     /// "ping", the hello of a second `--dock` launch, or anything unknown: nothing to do.
     Nothing,
 }
 
+// Let the desktop handle global shortcuts. Only these actions can be
+// forwarded from the command line to the dock's control socket (#4875).
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Shortcut {
+    Start,
+    Controls,
+    Calendar,
+    App(usize),
+}
+
+#[cfg(target_os = "linux")]
+fn shortcut(key: &str) -> Option<Shortcut> {
+    match key {
+        "start" => Some(Shortcut::Start),
+        "controls" => Some(Shortcut::Controls),
+        "calendar" => Some(Shortcut::Calendar),
+        _ => match key.as_bytes() {
+            [n @ b'1'..=b'9'] => Some(Shortcut::App(usize::from(*n - b'1'))),
+            _ => None,
+        },
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn shortcut_message(args: &[String]) -> Option<String> {
+    let [flag, key] = args else { return None };
+    (flag == super::ARG && shortcut(key).is_some()).then(|| format!("shortcut {key}"))
+}
+
 pub fn parse_command(line: &str) -> Command {
+    #[cfg(target_os = "linux")]
+    if let Some(key) = line.strip_prefix("shortcut ").and_then(shortcut) {
+        return Command::Shortcut(key);
+    }
     match line.trim() {
         "stop" => Command::Stop,
         "restart" => Command::Restart,
@@ -773,6 +809,25 @@ mod tests {
         assert_eq!(main.dock_enabled, !dock.dock_enabled, "a setting the menu does not change stays the main app's");
         assert_eq!(MenuSettings::decode("C:\\Users\\x"), None, "a folder to open is not this message");
         assert_eq!(MenuSettings::decode(&format!("{MENU_SETTINGS_PREFIX}{{broken")), None);
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn desktop_shortcuts_only_open_panels_and_numbered_apps() {
+        use super::{shortcut, shortcut_message, Shortcut::*};
+        for (key, action) in [("start", Start), ("controls", Controls), ("calendar", Calendar), ("1", App(0)), ("9", App(8))] {
+            assert_eq!(shortcut(key), Some(action));
+            let message = shortcut_message(&["--dock".into(), key.into()]).unwrap();
+            assert_eq!(parse_command(&message), Command::Shortcut(action));
+        }
+        assert_eq!(shortcut_message(&["--dock".into()]), None);
+        assert_eq!(shortcut_message(&["--shell".into(), "1".into()]), None);
+        assert_eq!(shortcut_message(&["--dock".into(), "1".into(), "2".into()]), None);
+        for key in ["stop", "reload", "pin-path x", "0", "10", "-1", "1\nstop", "start\n", ""] {
+            assert_eq!(shortcut(key), None);
+            assert_eq!(shortcut_message(&["--dock".into(), key.into()]), None);
+            assert_eq!(parse_command(&format!("shortcut {key}")), Command::Nothing);
+        }
     }
 
     #[test]

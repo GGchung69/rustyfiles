@@ -199,9 +199,16 @@ pub(super) fn island(kind: Kind, rect: Rect, monitor: Rect, edge: DockEdge, scal
     if !wayland() {
         return WindowKind::Normal;
     }
+    WindowKind::LayerShell(LayerShellOptions {
+        keyboard_interactivity: keyboard(kind, merged),
+        ..layer_at(kind, rect, monitor, edge, scale)
+    })
+}
+
+fn layer_at(kind: Kind, rect: Rect, monitor: Rect, edge: DockEdge, scale: f32) -> LayerShellOptions {
     let anchor = anchor(kind, edge);
     let gap = |side, margin: i32| px(if anchor.contains(side) { margin as f32 / scale } else { 0. });
-    WindowKind::LayerShell(LayerShellOptions {
+    LayerShellOptions {
         namespace: "rustyfiles-dock".into(),
         // The compositor keeps Top panels over ordinary windows but below a
         // full-screen client on that output. Overlay would cover games too.
@@ -214,8 +221,8 @@ pub(super) fn island(kind: Kind, rect: Rect, monitor: Rect, edge: DockEdge, scal
             gap(Anchor::TOP, rect.top - monitor.top), gap(Anchor::RIGHT, monitor.right - rect.right),
             gap(Anchor::BOTTOM, monitor.bottom - rect.bottom), gap(Anchor::LEFT, rect.left - monitor.left),
         )),
-        keyboard_interactivity: keyboard(kind, merged),
-    })
+        keyboard_interactivity: KeyboardInteractivity::None,
+    }
 }
 
 /// Leave the empty area above the app icons available to the window behind the Dock.
@@ -257,6 +264,110 @@ fn popup_at(edge: DockEdge, kind: Kind, near: Rect, at: Option<f32>, scale: f32)
     } else {
         let centre = near.left as f32 + near.width() as f32 * 0.5;
         (anchor, gravity, (at - centre) / scale, dy)
+    }
+}
+
+// Native Wayland has no global pointer. Follow the focused window in
+// the cached task list, keeping the last dock for an empty workspace.
+pub(super) fn shortcut_monitor(cx: &App) -> super::host::MonId {
+    use super::host;
+    if !wayland() {
+        return host::monitor_at_pointer(cx);
+    }
+    let focused = rf_win::dock::monitors::monitor_of_window(rf_win::dock::foreground_root());
+    let docks = host::dock_monitors(cx).into_iter().map(|(id, m)| (id, m.handle));
+    shortcut_target(focused, host::active(cx), docks)
+}
+
+fn shortcut_target(focused: Option<isize>, last: super::host::MonId, mut docks: impl Iterator<Item = (super::host::MonId, isize)>) -> super::host::MonId {
+    docks.find(|(_, handle)| Some(*handle) == focused).map_or(last, |(id, _)| id)
+}
+
+// A desktop shortcut gives us no press serial for a popup grab. Let the
+// panel itself take focus, on the same layer as the dock (#4875).
+struct ShortcutPanel {
+    outside: Vec<gpui::AnyWindowHandle>,
+    display: DisplayId,
+    screen: Rect,
+    window: Option<gpui::WindowId>,
+    closing: bool,
+}
+
+impl gpui::Global for ShortcutPanel {}
+
+struct Outside;
+
+impl gpui::Render for Outside {
+    fn render(&mut self, _: &mut Window, _: &mut gpui::Context<Self>) -> impl gpui::IntoElement {
+        use gpui::{InteractiveElement, Styled};
+        gpui::div().size_full().capture_any_mouse_down(|_, _, cx| {
+            super::panel::close(rf_win::dock::panel::CloseCause::ClickOutside, cx);
+        })
+    }
+}
+
+pub(super) fn shortcut_layer(near: Rect, size: (f32, f32), scale: f32, cx: &App) -> Option<(DisplayId, WindowKind)> {
+    use rf_win::dock::panel::{Side, place_on_edge};
+    let s = cx.try_global::<ShortcutPanel>().filter(|s| s.window.is_none())?;
+    let (_, kind, _) = super::host::popup_parent(near, cx)?;
+    let edge = super::host::dock_edge(cx);
+    let side = if kind == Kind::Right { Side::Right } else { Side::Left };
+    let rect = place_on_edge(near, size, scale, side, s.screen, edge);
+    Some((s.display, WindowKind::LayerShell(LayerShellOptions {
+        namespace: "rustyfiles-dock-panel".into(),
+        keyboard_interactivity: KeyboardInteractivity::Exclusive,
+        ..layer_at(kind, rect, s.screen, edge, scale)
+    })))
+}
+
+pub(super) fn end_shortcut(cx: &mut App) {
+    if cx.has_global::<ShortcutPanel>() {
+        for layer in cx.remove_global::<ShortcutPanel>().outside {
+            let _ = layer.update(cx, |_, w, _| w.remove_window());
+        }
+    }
+}
+
+fn outside_layer(display: DisplayId, m: rf_win::dock::MonitorInfo, cx: &mut App) -> Option<gpui::AnyWindowHandle> {
+    let (x, y, w, h) = super::plan::logical(m.rect, m.scale());
+    let options = gpui::WindowOptions {
+        display_id: Some(display),
+        window_bounds: Some(gpui::WindowBounds::Windowed(Bounds::new(point(px(x), px(y)), size(px(w), px(h))))),
+        titlebar: None,
+        kind: WindowKind::LayerShell(LayerShellOptions {
+            namespace: "rustyfiles-dock-panel".into(),
+            layer: Layer::Top,
+            anchor: Anchor::TOP | Anchor::LEFT,
+            exclusive_zone: Some(px(-1.)),
+            keyboard_interactivity: KeyboardInteractivity::None,
+            ..Default::default()
+        }),
+        is_movable: false,
+        is_resizable: false,
+        is_minimizable: false,
+        window_decorations: Some(gpui::WindowDecorations::Client),
+        window_background: gpui::WindowBackgroundAppearance::Transparent,
+        ..Default::default()
+    };
+    cx.open_window_sync(options, |_, cx| cx.new(|_| Outside)).ok().map(Into::into)
+}
+
+pub(super) fn with_shortcut_layer(mon: super::host::MonId, cx: &mut App, show: impl FnOnce(&mut App)) {
+    use super::host;
+    end_shortcut(cx);
+    let Some(display) = display_for(host::monitor_name_on(mon, cx).as_deref(), cx) else { return };
+    let Some((_, m)) = host::dock_monitors(cx).into_iter().find(|(id, _)| *id == mon) else { return };
+    // Without a grab a click on another output would leave the keyboard
+    // with the panel. These layers go away with the first outside click.
+    let outside = rf_win::dock::monitors::displays().into_iter().filter_map(|d| {
+        outside_layer(display_for(Some(&d.name), cx)?, d.info, cx)
+    }).collect();
+    cx.set_global(ShortcutPanel { outside, display, screen: m.rect, window: None, closing: false });
+    show(cx);
+    if let Some(id) = super::panel::open_window_id(cx) {
+        cx.global_mut::<ShortcutPanel>().window = Some(id);
+    } else {
+        end_shortcut(cx);
     }
 }
 
@@ -316,10 +427,10 @@ pub(super) fn follow_pointer(rect: Rect, window: &mut Window) {
     });
 }
 
-// A click on another surface of the same client does not always send popup_done. Close
-// the old menu before the new panel takes its grab, even across monitors.
-pub(super) fn island_press(mon: super::host::MonId, kind: Kind, button: gpui::MouseButton, cx: &mut App) {
-    use super::{app_menu, host, hover_preview, island_menu, panel, sys_menu};
+// A click on another surface of the same client or a desktop shortcut need not
+// send popup_done. Close the old menu before another panel takes the keyboard.
+pub(super) fn dismiss_menus(cx: &mut App) {
+    use super::{app_menu, hover_preview, island_menu, sys_menu};
     if app_menu::is_open(cx) {
         app_menu::shutdown(cx);
         hover_preview::block(false, cx);
@@ -330,6 +441,11 @@ pub(super) fn island_press(mon: super::host::MonId, kind: Kind, button: gpui::Mo
     if island_menu::is_open(cx) {
         island_menu::shutdown(cx);
     }
+}
+
+pub(super) fn island_press(mon: super::host::MonId, kind: Kind, button: gpui::MouseButton, cx: &mut App) {
+    use super::{host, panel};
+    dismiss_menus(cx);
     let same = host::active(cx) == mon && button == gpui::MouseButton::Left;
     panel::leave_other_island(same.then_some(kind), cx);
     host::set_active(mon, cx);
@@ -390,7 +506,22 @@ pub(super) fn resize_popup(hwnd: isize, rect: Rect, cx: &mut App) {
 
 pub(super) fn remove_popup(hwnd: isize, cx: &mut App) {
     if hwnd < 0 && let Some(handle) = cx.windows().into_iter().find(|w| w.window_id().as_u64() == (-hwnd) as u64) {
+        // Sway 1.10 can keep the focused layer until a workspace returns.
+        // Destroying it with no outputs leaves Sway unable to restore focus
+        // on wake. Wait for the compositor to close it or report an output.
+        if cx.displays().is_empty() && cx.try_global::<ShortcutPanel>().is_some_and(|s| s.window == Some(handle.window_id())) {
+            cx.global_mut::<ShortcutPanel>().closing = true;
+            return;
+        }
         let _ = handle.update(cx, |_, window, _| window.remove_window());
+    }
+}
+
+pub(super) fn outputs_changed(cx: &mut App) {
+    if let Some(id) = cx.try_global::<ShortcutPanel>().filter(|s| s.closing).and_then(|s| s.window)
+        && !cx.displays().is_empty()
+    {
+        remove_popup(-(id.as_u64() as isize), cx);
     }
 }
 
@@ -398,6 +529,9 @@ pub(super) fn remove_popup(hwnd: isize, cx: &mut App) {
 /// its handle on both application-initiated and compositor-initiated dismissals.
 pub(super) fn closed(id: gpui::WindowId, cx: &mut App) {
     use super::{app_menu, hover_preview, island_menu, panel, sys_menu};
+    if cx.try_global::<ShortcutPanel>().is_some_and(|s| s.window == Some(id)) {
+        end_shortcut(cx);
+    }
     rf_win::dock::panel::left_island(id.as_u64());
     rf_win::dock::island::forget(-(id.as_u64() as isize));
     panel::window_closed(id, cx);
@@ -418,6 +552,16 @@ pub(super) fn closed(id: gpui::WindowId, cx: &mut App) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_shortcut_follows_the_foreground_output_or_keeps_the_active_dock() {
+        use super::super::host::MonId;
+        let docks = [(MonId::HOME, 12), (MonId(4), 7)];
+        assert_eq!(shortcut_target(Some(7), MonId::HOME, docks.into_iter()), MonId(4));
+        assert_eq!(shortcut_target(Some(12), MonId(4), docks.into_iter()), MonId::HOME);
+        assert_eq!(shortcut_target(None, MonId(4), docks.into_iter()), MonId(4));
+        assert_eq!(shortcut_target(Some(8), MonId::HOME, docks.into_iter()), MonId::HOME);
+    }
 
     #[test]
     fn start_search_can_receive_keys_in_both_layouts() {

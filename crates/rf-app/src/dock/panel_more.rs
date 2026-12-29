@@ -117,7 +117,7 @@ fn has_slot(id: PanelId, cx: &App) -> bool {
 
 /// Makes the window of a panel, hidden. False when it cannot be made now (no monitor yet, the island's glass is not there). Does
 /// nothing, and says true, when the panel is already made.
-fn create(id: PanelId, cx: &mut App) -> bool {
+pub(super) fn create(id: PanelId, cx: &mut App) -> bool {
     if has_slot(id, cx) {
         return true;
     }

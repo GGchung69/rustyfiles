@@ -4737,6 +4737,7 @@ pub fn run(messages: Option<UnboundedReceiver<String>>, cx: &mut App) {
         cx.on_app_quit(|cx| cx.background_spawn(async { rf_win::tasklist::stop_dock() })).detach();
         cx.observe_displays(|_, cx| {
             if cx.has_global::<Host>() {
+                super::linux::outputs_changed(cx);
                 on_system_event(SystemEvent::LayoutChanged, cx);
             }
         }).detach();
@@ -5056,6 +5057,8 @@ pub fn run(messages: Option<UnboundedReceiver<String>>, cx: &mut App) {
                     Command::ToggleNotifications => cx.update(|cx| super::panel::toggle_notifications_on(MonId::HOME, cx)),
                     Command::ToggleCalendar => cx.update(|cx| super::panel::toggle_calendar_on(MonId::HOME, cx)),
                     Command::ToggleStart => cx.update(|cx| super::panel::toggle_start_on(MonId::HOME, cx)),
+                    #[cfg(target_os = "linux")]
+                    Command::Shortcut(key) => cx.update(|cx| super::panel::shortcut(key, cx)),
                     Command::Size(m) => cx.update(|cx| on_size_message(m, cx)),
                     Command::Nothing => {}
                 }

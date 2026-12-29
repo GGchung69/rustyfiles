@@ -65,7 +65,13 @@ pub fn open_hidden<V: Render + 'static>(
     };
     let (x, y, _, _) = super::plan::logical(near, scale);
     #[cfg(target_os = "linux")]
-    let kind = if super::linux::wayland() { super::linux::popup(near, _at, scale, _grab, cx)? } else { WindowKind::PopUp };
+    let (display, kind) = if let Some((target, layer)) = super::linux::shortcut_layer(near, initial, scale, cx) {
+        (Some(target), layer)
+    } else if super::linux::wayland() {
+        (display, super::linux::popup(near, _at, scale, _grab, cx)?)
+    } else {
+        (display, WindowKind::PopUp)
+    };
     #[cfg(not(target_os = "linux"))]
     let kind = WindowKind::PopUp;
     let opts = WindowOptions {

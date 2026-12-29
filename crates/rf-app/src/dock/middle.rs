@@ -185,6 +185,8 @@ pub struct MiddleIsland {
     mon: MonId,
     pins: Vec<PinnedApp>,
     pins_loaded: bool,
+    #[cfg(target_os = "linux")]
+    pending_shortcuts: Vec<usize>,
     /// The left island's own launchers (apps dropped on that island, `ownpins::PinFile::left`), read with the pins. Their apps,
     /// running or not, stand on the left island and are not among this island's items.
     left_own: Vec<PinnedApp>,
@@ -366,6 +368,8 @@ impl MiddleIsland {
             mon,
             pins,
             pins_loaded,
+            #[cfg(target_os = "linux")]
+            pending_shortcuts: Vec::new(),
             left_own,
             given,
             items: Vec::new(),
@@ -516,6 +520,12 @@ impl MiddleIsland {
                 let again = this.update(cx, |me, cx| {
                     me.running_everywhere = everywhere;
                     me.apply(groups, foreground, cx);
+                    #[cfg(target_os = "linux")]
+                    if me.pins_loaded {
+                        for n in std::mem::take(&mut me.pending_shortcuts) {
+                            me.open_app_number(n, cx);
+                        }
+                    }
                     let again = me.dirty;
                     me.dirty = false;
                     me.refreshing = again;
@@ -1587,6 +1597,13 @@ impl MiddleIsland {
     /// Win+1 .. Win+9 (issue 91): the `n`-th app of the island (pinned or running; the places and the separator do not count), as a
     /// click on its icon: it starts, comes to the front, or goes down when it is in front, as on Windows' taskbar.
     pub(super) fn open_app_number(&mut self, n: usize, cx: &mut Context<Self>) {
+        // A desktop shortcut can start the dock itself. Wait for the
+        // pins before numbering apps or the same key opens a running app.
+        #[cfg(target_os = "linux")]
+        if !self.pins_loaded {
+            self.pending_shortcuts.push(n);
+            return;
+        }
         if let Some(ix) = nth_app(&self.items, n) {
             self.click(ix, false, cx);
         }

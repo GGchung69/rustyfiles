@@ -508,6 +508,42 @@ pub fn start_open(cx: &App) -> bool {
     panel(cx).is_some_and(|p| p.open == Some(PanelId::START))
 }
 
+/// A command from the desktop's keyboard shortcut settings (#4875).
+#[cfg(target_os = "linux")]
+pub(super) fn shortcut(key: super::control::Shortcut, cx: &mut App) {
+    use super::control::Shortcut;
+    super::linux::dismiss_menus(cx);
+    let id = match key {
+        Shortcut::Start => PanelId::START,
+        Shortcut::Calendar => CALENDAR,
+        Shortcut::Controls => CONTROL_CENTRE_ID,
+        Shortcut::App(n) => {
+            leave_other_island(None, cx);
+            super::open_app_number(n, cx);
+            return;
+        }
+    };
+    if panel(cx).is_some_and(|p| p.open == Some(id)) {
+        close(CloseCause::Button, cx);
+        return;
+    }
+    let mon = if id == PanelId::START && super::plan::start_main_only() {
+        MonId::HOME
+    } else {
+        super::linux::shortcut_monitor(cx)
+    };
+    if host::is_fullscreen_on(mon, cx) { return; }
+    leave_other_island(None, cx);
+    host::force_active(mon, cx);
+    if !super::linux::wayland() {
+        more::toggle_made(id, mon, cx);
+        return;
+    }
+    super::linux::with_shortcut_layer(mon, cx, |cx| {
+        if more::create(id, cx) { toggle(id, mon, cx); }
+    });
+}
+
 /// [`toggle_start`], and says whether it ended with the Start panel opened or closed as asked. False: it was asked to open and could
 /// not (a full-screen program in front, the dock being rebuilt, no glass to sit above); nothing happened. The keyboard layer needs
 /// the answer: it has already kept Windows' own Start shut by then.
@@ -1294,6 +1330,8 @@ pub fn shutdown(cx: &mut App) {
     super::start_menu::shutdown(cx);
     super::tray_tip::shutdown(cx);
     super::tray_strip::shutdown(cx);
+    #[cfg(target_os = "linux")]
+    super::linux::end_shortcut(cx);
     if !cx.has_global::<PanelHost>() {
         return;
     }
