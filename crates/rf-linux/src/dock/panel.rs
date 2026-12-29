@@ -194,6 +194,10 @@ pub fn insets_from(_window: Rect, _client_origin: (i32, i32), _client_size: (i32
 pub fn outer_for_client(client: Rect, _insets: [i32; 4]) -> Rect { client }
 pub fn frame_insets(_hwnd: isize) -> [i32; 4] { [0; 4] }
 pub fn client_origin_in_window(_hwnd: isize) -> (i32, i32) { (0, 0) }
+pub fn client_origin(hwnd: isize) -> Option<(i32, i32)> {
+    super::island::rect(hwnd).map(|r| (r.left, r.top))
+}
+
 fn x11_window(hwnd: isize) -> Option<u32> {
     (hwnd > 0 && hwnd <= u32::MAX as isize).then_some(hwnd as u32)
 }

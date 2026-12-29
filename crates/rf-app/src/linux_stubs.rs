@@ -353,6 +353,7 @@ pub mod glass_watch {
     impl PopupGlass {
         pub fn start(_hwnd: isize, _dark: bool) -> Self { Self { _private: () } }
         pub fn start_panel(_hwnd: isize, _dark: bool) -> Self { Self { _private: () } }
+        pub fn start_island_panel(hwnd: isize, dark: bool) -> Self { Self::start_panel(hwnd, dark) }
         pub fn start_panel_thin_rim(_hwnd: isize, _dark: bool, _rim_cap: f32) -> Self { Self { _private: () } }
         pub fn start_panel_shaped(_hwnd: isize, _dark: bool, _shape: [f32; 4], _radius_px: f32) -> Self { Self { _private: () } }
         pub fn start_dock_panel(_hwnd: isize, _dark: bool) -> Self { Self { _private: () } }
