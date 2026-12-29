@@ -483,6 +483,8 @@ struct Dock {
     /// its area (the band) every time.
     monitor: MonitorInfo,
     placed: Vec<Placed>,
+    #[cfg(target_os = "linux")]
+    edge_strip: Option<super::linux::EdgeStrip>,
     left: Option<Entity<LeftIsland>>,
     /// The middle island, told when the dock's size changes (its icons are asked for again at the new size).
     middle: Option<Entity<MiddleIsland>>,
@@ -1299,6 +1301,15 @@ impl<V: Render + 'static> Render for Frame<V> {
             let (mon, kind) = (self.mon, self.kind);
             frame.capture_any_mouse_down(move |ev, _, cx| super::linux::island_press(mon, kind, ev.button, cx))
         });
+        #[cfg(target_os = "linux")]
+        if let Some((x, y)) = local_slide(self.mon, self.kind, cx) {
+            if self.kind != Kind::Middle {
+                let bounds = Bounds::new(point(px(x), px(y)), _window.viewport_size());
+                _window.set_input_region(Some(&[bounds]));
+            }
+            return div().size_full().overflow_hidden()
+                .child(frame.absolute().left(px(x)).top(px(y)).child(self.inner.clone()));
+        }
         frame.child(self.inner.clone())
     }
 }
@@ -1743,6 +1754,8 @@ fn parked_rect(r: Rect, edge: DockEdge) -> Rect {
 
 /// Shows or hides the islands of one dock (a full-screen application is in front on its monitor, or left it).
 fn apply_visibility(mon: MonId, cx: &mut App) {
+    #[cfg(target_os = "linux")]
+    if super::linux::local_pointer() { cx.defer(sync_edge_strips); }
     // A slide that takes the dock away is left to run: it hides the islands at its end anyway. Stopped here, the dock vanished in the
     // middle of its slide whenever a full-screen program came in front during it: the Windows key that put the Start panel away over
     // a game gives the game the keyboard back only after the panel has shrunk into its island, by which time auto-hide's slide has
@@ -2290,6 +2303,8 @@ pub fn band_thickness_for(unit: f32, side_unit: f32, vertical: bool, thin: bool)
 pub(super) fn apply_reserve(cx: &mut App) {
     apply_home_reserve(cx);
     apply_secondary_bands(cx);
+    #[cfg(target_os = "linux")]
+    if super::linux::local_pointer() { cx.defer(sync_edge_strips); }
 }
 
 #[cfg(target_os = "linux")]
@@ -2482,7 +2497,7 @@ fn on_system_event(ev: SystemEvent, cx: &mut App) {
             // GPUI's X11 backend keeps the last in-window point until another
             // X event. Clear its hit test as well as the dock's hover state.
             let windows: Vec<_> = cx.try_global::<Host>().into_iter().flat_map(|h| &h.docks)
-                .flat_map(|d| d.placed.iter().map(|p| p.handle)).collect();
+                .flat_map(|d| d.placed.iter().map(|p| p.handle).chain(d.edge_strip.iter().map(|s| s.handle))).collect();
             for handle in windows {
                 let _ = handle.update(cx, |_, w, cx| {
                     if w.is_window_hovered() {
@@ -2685,6 +2700,8 @@ fn open_dock(d: &monitors::Display, cx: &mut App) {
         name: Some(d.name.clone()),
         monitor: d.info,
         placed: Vec::new(),
+        #[cfg(target_os = "linux")]
+        edge_strip: None,
         left: None,
         middle: None,
         right: None,
@@ -2783,6 +2800,8 @@ fn close_dock(name: &str, cx: &mut App) {
 }
 
 fn close_windows(dock: &mut Dock, cx: &mut App) {
+    #[cfg(target_os = "linux")]
+    if let Some(strip) = dock.edge_strip.take() { strip.close(cx); }
     for p in dock.placed.drain(..) {
         p.glass.borrow_mut().release();
         let _ = p.handle.update(cx, |_, window, _| window.remove_window());
@@ -3050,9 +3069,37 @@ pub(super) fn screen_key(mon: MonId, cx: &App) -> Option<String> {
 
 const MAIN_SCREEN: &str = "main";
 
+// Keep one enter target across each auto-hidden output, even between the
+// islands. A full-screen app gets an uninterrupted edge (#4875).
+#[cfg(target_os = "linux")]
+fn sync_edge_strips(cx: &mut App) {
+    let Some(host) = cx.try_global::<Host>() else { return };
+    let edge = host.prefs.position;
+    let changes: Vec<_> = host.docks.iter().filter_map(|d| {
+        let wanted = !d.fullscreen && !host.prefs.desktop_only && host.prefs.hides_on(d.name.as_deref());
+        let monitor = if wanted { host.area_of(d).map(|(m, _)| m) } else { None };
+        let same = d.edge_strip.as_ref().map(|s| (s.monitor, s.edge)) == monitor.map(|m| (m, edge));
+        (!same).then(|| (d.id, d.name.clone(), monitor))
+    }).collect();
+    for (id, name, monitor) in changes {
+        if let Some(old) = host_mut(cx).and_then(|h| h.dock_mut(id)).and_then(|d| d.edge_strip.take()) {
+            old.close(cx);
+        }
+        if let Some(strip) = monitor.and_then(|m| super::linux::EdgeStrip::open(name.as_deref(), m, edge, cx)) {
+            if let Some(d) = host_mut(cx).and_then(|h| h.dock_mut(id)) {
+                d.edge_strip = Some(strip);
+            } else {
+                strip.close(cx);
+            }
+        }
+    }
+}
+
 /// Auto-hide (Settings > Dock, issue 112): the watch runs only while the setting is on. Turned on, the docks stay up until the pointer
 /// has been away from them for [`AUTOHIDE_AFTER`]; turned off, every dock comes back up.
 fn sync_autohide(cx: &mut App) {
+    #[cfg(target_os = "linux")]
+    if super::linux::local_pointer() { sync_edge_strips(cx); }
     let Some(host) = cx.try_global::<Host>() else { return };
     // a screen just set to "always shown" brings its dock back up
     let back: Vec<MonId> = host.docks.iter().filter(|d| d.tucked && !host.prefs.hides_on(d.name.as_deref())).map(|d| d.id).collect();
@@ -3151,6 +3198,18 @@ fn island_windows(dock: &Dock) -> Vec<(isize, Rect)> {
         .collect()
 }
 
+#[cfg(target_os = "linux")]
+pub(super) fn local_slide(mon: MonId, kind: Kind, cx: &App) -> Option<(f32, f32)> {
+    let host = cx.try_global::<Host>()?;
+    let dock = host.dock(mon)?;
+    if !dock.sliding || !super::linux::local_pointer() { return None; }
+    let handle = dock.placed_of(kind)?.hwnd;
+    let p = dock.slide_each.iter().find(|(h, _)| *h == handle)?.1;
+    let scale = dock.geo?.scale;
+    let (dx, dy) = slide_offset(host.prefs.position, host.area_of(dock)?.0.rect, &island_windows(dock), p);
+    Some((dx as f32 / scale, dy as f32 / scale))
+}
+
 /// How far a slide has moved the islands at `p` (0 up, 1 away), device px: at 1 all of them are past the screen's edge. Along
 /// the inward normal of the dock's edge: down for the bottom, right for the right, up for the top, left for the left.
 /// A `p` a little below 0 puts them a little above their places (the rise before going, the spring's swing past its place coming up).
@@ -3226,7 +3285,9 @@ fn slide_tuck(mon: MonId, cx: &mut App) {
     // slide played up to 1.3.3 and was asked for by turning it on, #5701)
     let on = cx.try_global::<Settings>().is_some_and(|s| s.dock_autohide_slide);
     #[cfg(target_os = "linux")]
-    let on = on && !super::linux::local_pointer();
+    let local = super::linux::local_pointer();
+    #[cfg(not(target_os = "linux"))]
+    let local = false;
     // (the slide's own clock runs at the chosen speed; one that changes meanwhile counts from the next slide on)
     let speed = f32::from(super::plan::animation_speed(cx.try_global::<Settings>())) / 100.0;
     let active = cx.try_global::<Host>().map(|h| h.active_dock().id);
@@ -3239,7 +3300,7 @@ fn slide_tuck(mon: MonId, cx: &mut App) {
     // Past this monitor's edge may be another monitor's screen: there the islands would stand on the neighbour for the
     // slide's length, so the dock goes at once, as without the slide.
     let others: Vec<Rect> = if on { monitors::displays().iter().map(|d| d.info.rect).filter(|r| Some(*r) != screen).collect() } else { Vec::new() };
-    let blocked = on && screen.is_some_and(|s| slide_enters_other(edge, s, &wins, &others));
+    let blocked = on && !local && screen.is_some_and(|s| slide_enters_other(edge, s, &wins, &others));
     let Some(dock) = host.dock_mut(mon) else { return };
     let (Some(screen), true, false, false, false) = (screen, on, wins.is_empty(), dock.fullscreen, blocked) else {
         apply_visibility(mon, cx);
@@ -3256,6 +3317,7 @@ fn slide_tuck(mon: MonId, cx: &mut App) {
     let began = Instant::now();
     dock.slide_gen = dock.slide_gen.wrapping_add(1);
     dock.sliding = true;
+    if local { dock.slide_each.clone_from(&from); }
     let this_slide = dock.slide_gen;
     let init_p = from.first().map_or(start, |(_, p)| *p);
     dock.slide_offset = if unified { slide_offset(edge, screen, &wins, init_p) } else { (0, 0) };
@@ -3269,12 +3331,14 @@ fn slide_tuck(mon: MonId, cx: &mut App) {
                 (*h, Rect::new(r.left + dx, r.top + dy, r.right + dx, r.bottom + dy))
             })
             .collect();
-        on_message_loop(cx, move || {
-            for (h, r) in at {
-                island::place(h, r);
-                island::set_visible(h, true);
-            }
-        });
+        if !local {
+            on_message_loop(cx, move || {
+                for (h, r) in at {
+                    island::place(h, r);
+                    island::set_visible(h, true);
+                }
+            });
+        }
         notify_right_island(mon, cx);
     } else if active == Some(mon) {
         // a panel above a sliding island would float on its own
@@ -3338,6 +3402,21 @@ fn slide_tuck(mon: MonId, cx: &mut App) {
                         (*h, if done { 1.0 - start } else { slide_at(down, p0, t - late) })
                     })
                     .collect();
+                #[cfg(target_os = "linux")]
+                if local {
+                    dock.slide_each = each;
+                    // Moving a layer surface would move its exclusive zone.
+                    // Draw inside the existing windows and update their hit
+                    // regions with the same offset, also on XWayland (#4875).
+                    let handles: Vec<_> = dock.placed.iter().map(|p| p.handle).collect();
+                    for handle in handles {
+                        let _ = handle.update(cx, |_, window, _| {
+                            if done && !down { window.set_input_region(None); }
+                            window.refresh();
+                        });
+                    }
+                    return !done;
+                }
                 let to: Vec<(isize, Rect, Rect)> = wins
                     .iter()
                     .map(|(h, r)| {
@@ -3475,9 +3554,11 @@ fn autohide_step(pointer: Option<(i32, i32)>, cx: &mut App) -> bool {
     let mut changed = Vec::new();
     #[cfg(target_os = "linux")]
     let over: Vec<_> = if local {
-        let handles: Vec<_> = host.docks.iter().flat_map(|d| d.placed.iter().map(|p| (d.id, p.handle))).collect();
+        let handles: Vec<_> = host.docks.iter().flat_map(|d| {
+            d.placed.iter().map(|p| (d.id, p.handle)).chain(d.edge_strip.iter().map(|s| (d.id, s.handle)))
+        }).collect();
         handles.into_iter().filter_map(|(id, handle)| {
-            handle.update(cx, |_, w, _| w.is_window_hovered()).unwrap_or(false).then_some(id)
+            handle.update(cx, |_, w, _| super::linux::pointer_over(w)).unwrap_or(false).then_some(id)
         }).collect()
     } else { Vec::new() };
     let Some(h) = host_mut(cx) else { return false };
@@ -4486,6 +4567,8 @@ pub fn run(messages: Option<UnboundedReceiver<String>>, cx: &mut App) {
         name: None,
         monitor,
         placed: Vec::new(),
+        #[cfg(target_os = "linux")]
+        edge_strip: None,
         left: None,
         middle: None,
         right: None,

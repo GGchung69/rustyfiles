@@ -187,7 +187,7 @@ pub(crate) fn entries() -> Vec<Entry> {
         all.retain(|e| matches!(e.field,
             "dock_enabled" | "dock_size" | "dock_position" | "dock_all_monitors" | "dock_reserve"
             | "dock_pins_main_only" | "dock_places_main_only" | "dock_start_main_only" | "dock_autohide_keep_room"
-            | "dock_autohide" | "dock_autohide_delay" | "dock_reveal_delay"
+            | "dock_autohide" | "dock_autohide_delay" | "dock_reveal_delay" | "dock_autohide_slide" | "dock_animation_speed"
             | "dock_autohide_windows" | "dock_ignore_attention" | "dock_apps_where" | "dock_sway_scratchpad"
             | "dock_thin_when_maximized" | "dock_keep_thin_on_hover" | "dock_thin_when_idle"
             | "dock_corner_radius" | "dock_icon_gap" | "dock_magnify" | "dock_lock_icons"
@@ -200,8 +200,7 @@ pub(crate) fn entries() -> Vec<Entry> {
             | "shell_tray_host" | "dock_tray_all_icons" | "dock_tray_compact"
             | "dock_tray_two_rows" | "dock_tray_chevron_left"
         ) || (workspaces && matches!(e.field, "dock_all_desktops" | "dock_open_on_clicked_monitor"))
-            || (external && e.field == "dock_monitor_brightness")
-            || (e.field == "dock_autohide_slide" && std::env::var_os("WAYLAND_DISPLAY").is_none_or(|v| v.is_empty())));
+            || (external && e.field == "dock_monitor_brightness"));
         for row in &mut all {
             if matches!(row.field, "shell_tray_host" | "dock_tray_all_icons" | "dock_tray_two_rows"
                 | "dock_all_desktops" | "dock_preview_middle_close" | "dock_middle_click_close") {
@@ -3488,6 +3487,8 @@ mod tests {
         assert!(rows.iter().any(|e| e.field == "dock_network_speed"));
         assert!(rows.iter().any(|e| e.field == "dock_autohide"));
         assert!(rows.iter().any(|e| e.field == "dock_reveal_delay"));
+        assert!(rows.iter().any(|e| e.field == "dock_autohide_slide"));
+        assert!(rows.iter().any(|e| e.field == "dock_animation_speed"));
         for field in ["dock_pins_main_only", "dock_places_main_only", "dock_start_main_only", "dock_autohide_keep_room",
             "dock_preview_open_ms", "dock_preview_switch_ms", "dock_preview_near", "dock_preview_middle_close", "dock_middle_click_close"]
         {

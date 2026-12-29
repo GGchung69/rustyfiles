@@ -1,7 +1,7 @@
 //! The compositor controls placement and stacking on Wayland. Keep the changing size of each
 //! island separate from its fixed anchor, and reserve the edge only once per monitor (#4875).
 
-use gpui::{App, Bounds, DisplayId, Pixels, Window, WindowKind, point, px, size};
+use gpui::{App, AppContext, Bounds, DisplayId, Pixels, Window, WindowKind, point, px, size};
 use gpui::popup::{PopupAnchor as A, PopupGravity as G};
 use gpui::layer_shell::{Anchor, KeyboardInteractivity, Layer, LayerShellOptions};
 use rf_win::dock::{Rect, hit, layout::DockEdge};
@@ -59,6 +59,67 @@ pub(super) fn hide(window: &Window, edge: DockEdge, reveal: bool) {
     let [x, y, w, h] = reveal_strip(edge, view.width.into(), view.height.into());
     let strip = [Bounds::new(point(px(x), px(y)), size(px(w), px(h)))];
     window.set_input_region(Some(if reveal { &strip } else { &[] }));
+}
+
+// An island can only receive enter events inside its own surface. A thin,
+// transparent surface spans the gaps while auto-hide is on. It has no
+// keyboard focus, exclusive zone or content to redraw (#4875).
+pub(super) struct EdgeStrip {
+    pub handle: gpui::AnyWindowHandle,
+    pub monitor: rf_win::dock::MonitorInfo,
+    pub edge: DockEdge,
+}
+
+struct EmptyStrip;
+
+impl gpui::Render for EmptyStrip {
+    fn render(&mut self, _: &mut Window, _: &mut gpui::Context<Self>) -> impl gpui::IntoElement {
+        use gpui::Styled;
+        gpui::div().size_full()
+    }
+}
+
+fn strip_rect(screen: Rect, edge: DockEdge) -> Rect {
+    let [x, y, w, h] = reveal_strip(edge, screen.width() as f32, screen.height() as f32);
+    Rect::from_xywh(screen.left + x as i32, screen.top + y as i32, w as i32, h as i32)
+}
+
+impl EdgeStrip {
+    pub fn open(name: Option<&str>, monitor: rf_win::dock::MonitorInfo, edge: DockEdge, cx: &mut App) -> Option<Self> {
+        let rect = strip_rect(monitor.rect, edge);
+        let scale = monitor.scale();
+        let (x, y, w, h) = super::plan::logical(rect, scale);
+        let opts = gpui::WindowOptions {
+            display_id: if wayland() { Some(display_for(name, cx)?) } else { None },
+            window_bounds: Some(gpui::WindowBounds::Windowed(Bounds::new(point(px(x), px(y)), size(px(w), px(h))))),
+            window_min_size: Some(size(px(1.), px(1.))),
+            titlebar: None,
+            focus: false,
+            kind: island(Kind::Middle, rect, monitor.rect, edge, scale),
+            is_movable: false,
+            is_resizable: false,
+            is_minimizable: false,
+            window_decorations: Some(gpui::WindowDecorations::Client),
+            window_background: gpui::WindowBackgroundAppearance::Transparent,
+            ..Default::default()
+        };
+        let handle = cx.open_window_sync(opts, |_, cx| cx.new(|_| EmptyStrip)).ok()?;
+        if !wayland() {
+            let hwnd = handle.update(cx, |_, window, _| super::popup_win::hwnd_of(window)).ok()?;
+            cx.background_spawn(async move {
+                let _ = rf_win::dock::island::make_island(hwnd);
+                rf_win::dock::island::place(hwnd, rect);
+            }).detach();
+        }
+        Some(Self { monitor, edge, handle: handle.into() })
+    }
+
+    pub fn close(self, cx: &mut App) {
+        let _ = self.handle.update(cx, |_, w, _| {
+            rf_win::dock::island::forget(super::popup_win::hwnd_of(w));
+            w.remove_window();
+        });
+    }
 }
 
 // The task list uses another Wayland connection. GPUI's UUID, unlike a
@@ -129,11 +190,11 @@ pub(super) fn island(kind: Kind, rect: Rect, monitor: Rect, edge: DockEdge, scal
 }
 
 /// Leave the empty area above the app icons available to the window behind the Dock.
-pub(super) fn input_region(window: &Window, parts: &[hit::Part], scale: f32) {
+pub(super) fn input_region(window: &Window, parts: &[hit::Part], scale: f32, (dx, dy): (f32, f32)) {
     let regions: Vec<_> = parts.iter().map(|p| {
         let r = match p { hit::Part::Round(round) => round.rect, hit::Part::Rect(r) => *r };
         let (x, y, w, h) = super::plan::logical(r, scale);
-        Bounds::new(point(px(x), px(y)), size(px(w), px(h)))
+        Bounds::new(point(px(x + dx), px(y + dy)), size(px(w), px(h)))
     }).collect();
     window.set_input_region(Some(&regions));
 }
@@ -194,11 +255,18 @@ pub(super) fn has_popup(cx: &App) -> bool {
         || super::island_menu::is_open(cx) || super::panel::is_open(cx)
 }
 
+// On XWayland the extension's PointerLeft clears the in-window point.
+// The backend can keep the hover flag set until the next X11 event.
+pub(super) fn pointer_over(window: &Window) -> bool {
+    let p = window.mouse_position();
+    window.is_window_hovered() && p.x >= px(0.) && p.y >= px(0.)
+}
+
 // Wayland reports enter/leave on each surface, but has no global cursor position.
 pub(super) fn hovering(kind: Kind, cx: &mut App) -> bool {
     use super::host;
     host::island_window_on(host::active(cx), kind, cx)
-        .is_some_and(|(handle, _)| handle.update(cx, |_, window, _| window.is_window_hovered()).unwrap_or(false))
+        .is_some_and(|(handle, _)| handle.update(cx, |_, window, _| pointer_over(window)).unwrap_or(false))
 }
 
 pub(super) fn popup_key(key: gpui::Keystroke, cx: &mut App) {
@@ -272,6 +340,9 @@ mod tests {
         assert_eq!(reveal_strip(DockEdge::Right, 48., 80.), [46., 0., 2., 80.]);
         assert_eq!(reveal_strip(DockEdge::Left, 48., 80.), [0., 0., 2., 80.]);
         assert_eq!(reveal_strip(DockEdge::Right, 1., 80.), [0., 0., 1., 80.]);
+        let screen = Rect::new(-1280, -100, 0, 900);
+        assert_eq!(super::strip_rect(screen, DockEdge::Left), Rect::new(-1280, -100, -1278, 900));
+        assert_eq!(super::strip_rect(screen, DockEdge::Bottom), Rect::new(-1280, 898, 0, 900));
     }
 
     #[test]

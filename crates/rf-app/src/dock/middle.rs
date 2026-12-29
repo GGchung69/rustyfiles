@@ -2426,7 +2426,7 @@ impl Render for MiddleIsland {
             .then(|| crate::seasonal::snow_cap(Some(physical_glass.map(|v| v / env.scale)), r_px / env.scale, pal.mix < 0.5));
         let parts = hit::parts(physical_glass, r_px, &boxes, (physical_w * scale).round() as i32, (physical_h * scale).round() as i32);
         #[cfg(target_os = "linux")]
-        super::linux::input_region(window, &parts, env.scale);
+        super::linux::input_region(window, &parts, env.scale, host::local_slide(mon, Kind::Middle, cx).unwrap_or_default());
         host::set_middle_frame(mon, &self.glass, physical_glass, parts, cx);
         // side islands that are as tall as the dock (a setting) are as low as it is while it is thin
         host::set_side_squeeze(mon, &sq, cx);
