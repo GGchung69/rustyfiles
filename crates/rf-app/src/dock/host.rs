@@ -4480,17 +4480,24 @@ fn publish_linux_displays(cx: &App) -> bool {
             (name, logical.unwrap_or_else(|| rect_of(d.bounds())), logical.unwrap_or_else(|| rect_of(d.visible_bounds())), primary.is_some_and(|p| p == id))
         })
         .collect();
+    let changed = select_home_output(old.as_deref(), &mut list);
+    rf_win::dock::monitors::set_displays(list);
+    changed
+}
+
+#[cfg(target_os = "linux")]
+fn select_home_output(old: Option<&str>, list: &mut [(String, Rect, Rect, bool)]) -> bool {
     if !list.is_empty() && !list.iter().any(|(_, _, _, primary)| *primary) {
-        if let Some(d) = list.iter_mut().find(|d| Some(&d.0) == old.as_ref()) {
+        if let Some(d) = list.iter_mut().find(|d| Some(d.0.as_str()) == old) {
             d.3 = true;
         } else {
             list.sort_by_key(|d| (d.1.left, d.1.top, d.0.clone()));
             list[0].3 = true;
         }
     }
-    let changed = old.is_some() && list.iter().any(|d| d.3 && Some(&d.0) != old.as_ref());
-    rf_win::dock::monitors::set_displays(list);
-    changed
+    // Sway can remove the last output without closing its layers. Even if
+    // the same monitor returns, those live handles belong to the old output.
+    list.iter().any(|d| d.3 && Some(d.0.as_str()) != old)
 }
 
 /// The dock process's start (called once, with the settings loaded, after the application is running).
@@ -4923,6 +4930,23 @@ pub fn run(messages: Option<UnboundedReceiver<String>>, cx: &mut App) {
 mod tests {
     use super::{Changes, Geo, Kind, MiddleRegion, MonId, Prefs, Settings, changes, file_changed, lowered, lowered_rect, panel_is_hit, should_quit_on_islands_closed, side_drop, slide_at, slide_delay, slide_enters_other, slide_offset, spring, stands_on_screen, switch_stops, wayland_reanchor_scope, HIDE_FOR, SHOW_FOR, STAGGER};
     use super::DockEdge;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_first_output_after_sleep_gets_new_layers_even_without_a_close_event() {
+        let output = |name: &str, x| {
+            let r = super::Rect::new(x, 0, x + 1280, 720);
+            (name.to_owned(), r, r, false)
+        };
+        assert!(!super::select_home_output(Some("DP-1"), &mut []));
+        let mut awake = [output("DP-1", 0)];
+        assert!(super::select_home_output(None, &mut awake));
+        assert!(awake[0].3);
+        let mut reordered = [output("DP-2", 0), output("DP-1", 1280)];
+        assert!(!super::select_home_output(Some("DP-1"), &mut reordered));
+        assert!(reordered[1].3);
+        assert!(super::select_home_output(Some("DP-1"), &mut [output("DP-2", 0)]));
+    }
 
     #[test]
     fn wayland_stays_alive_when_layer_surfaces_close_and_reanchors_on_wake() {
