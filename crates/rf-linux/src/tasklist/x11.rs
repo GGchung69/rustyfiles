@@ -7,6 +7,11 @@ use x11rb::connection::Connection;
 use x11rb::protocol::xproto::{AtomEnum, ClientMessageEvent, ConfigureWindowAux, ConnectionExt as _, EventMask, InputFocus, MapState, StackMode};
 
 use super::{process_exe_path, Task};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+static CAN_PLACE: AtomicBool = AtomicBool::new(false);
+
+pub(super) fn can_place() -> bool { CAN_PLACE.load(Ordering::Relaxed) }
 
 /// The result of one task-list read: tasks (top of the stack first), their `WM_CLASS` and the window in front.
 pub(super) struct Snap {
@@ -136,6 +141,8 @@ fn snapshot_inner(all_desktops: bool) -> anyhow::Result<Snap> {
     let stacking = crate::dock::x11::get_property_u32s(root, client_list_stacking)?;
     let listed = crate::dock::x11::get_property_u32s(root, client_list)?;
     let ewmh = stacking.is_some() || listed.is_some();
+    let moveresize = atom("_NET_MOVERESIZE_WINDOW")?;
+    CAN_PLACE.store(ewmh && get_u32s(root, atom("_NET_SUPPORTED")?).contains(&moveresize), Ordering::Relaxed);
     let current_desktop = crate::dock::x11::get_property_u32s(root, net_current_desktop)?.and_then(|v| v.first().copied());
     let mut ids: Vec<u32> = if let Some(s) = stacking {
         s.into_iter().rev().collect()
@@ -242,6 +249,69 @@ fn ewmh_present(root: u32) -> bool {
     list.is_some_and(|atom| crate::dock::x11::get_property_bytes(root, atom, u32::from(AtomEnum::ANY)).ok().flatten().is_some())
 }
 
+// The cached display area predates our own dock strut, so positioning the
+// dock does not subtract it twice. Fitting another app needs the current
+// set of struts on its desktop, including ours (#4875).
+fn usable(screen: crate::dock::Rect, areas: &[u32], desktop: u32) -> crate::dock::Rect {
+    let Some(&[x, y, w, h]) = areas.chunks_exact(4).nth(desktop as usize) else { return screen };
+    let (Ok(w), Ok(h)) = (i32::try_from(w), i32::try_from(h)) else { return screen };
+    let (x, y) = (x as i32, y as i32);
+    let left = x.max(screen.left);
+    let top = y.max(screen.top);
+    let right = x.saturating_add(w).min(screen.right);
+    let bottom = y.saturating_add(h).min(screen.bottom);
+    if left < right && top < bottom { crate::dock::Rect::new(left, top, right, bottom) } else { screen }
+}
+
+/// Keep the window manager's decorations inside the work area too (#4875).
+fn client_area(work: crate::dock::Rect, extents: &[u32]) -> crate::dock::Rect {
+    let [left, right, top, bottom] = extents else { return work };
+    if left.saturating_add(*right) >= work.width().max(0) as u32
+        || top.saturating_add(*bottom) >= work.height().max(0) as u32 { return work; }
+    crate::dock::Rect::new(work.left + *left as i32, work.top + *top as i32, work.right - *right as i32, work.bottom - *bottom as i32)
+}
+
+pub(super) fn place(w: crate::dock::winops::WinRef, target: Option<crate::dock::winmove::Screen>) -> bool {
+    use crate::dock::{monitors, placement, winmove, x11};
+    let Some(win) = valid_xid(w.hwnd) else { return false };
+    let Some(view) = placement::window(w.hwnd) else { return false };
+    let Some(frame) = view.rect else { return false };
+    if !can_place() || view.fullscreen { return false; }
+    let Ok(conn) = x11::conn() else { return false };
+    let Ok(pid) = x11::atom("_NET_WM_PID") else { return false };
+    if !window_alive(conn, win) || get_u32s(win, pid).first().copied().unwrap_or(0) != w.pid { return false; }
+    let Some(on) = monitors::monitor_of_window(w.hwnd) else { return false };
+    let Some(from) = winmove::screens().into_iter().find(|s| s.handle == on) else { return false };
+    let extents = x11::atom("_NET_FRAME_EXTENTS").map(|a| get_u32s(win, a)).unwrap_or_default();
+    let Ok(root) = x11::root_window() else { return false };
+    let areas = x11::atom("_NET_WORKAREA").map(|a| get_u32s(root, a)).unwrap_or_default();
+    let desktop = x11::atom("_NET_CURRENT_DESKTOP").ok().and_then(|a| get_u32s(root, a).first().copied()).unwrap_or(0);
+    let area = |screen: winmove::Screen| usable(screen.work, &areas, desktop);
+    let destination = area(target.unwrap_or(from));
+    let work = client_area(destination, &extents);
+    let to = match target {
+        Some(t) if t.handle != on => winmove::moved_rect(frame, client_area(area(from), &extents), work),
+        Some(_) => return true,
+        None if view.maximized => return true,
+        None => winmove::fitted_rect(frame, work),
+    };
+    if frame == to { return true; }
+    let Ok(kind) = x11::atom("_NET_MOVERESIZE_WINDOW") else { return false };
+    let maximize = |enable: bool| -> anyhow::Result<()> {
+        x11::send_root_message(win, x11::atom("_NET_WM_STATE")?, [
+            u32::from(enable), x11::atom("_NET_WM_STATE_MAXIMIZED_HORZ")?, x11::atom("_NET_WM_STATE_MAXIMIZED_VERT")?, 2, 0,
+        ])
+    };
+    if view.maximized && maximize(false).is_err() { return false; }
+    // With StaticGravity Openbox adds the original client border, now
+    // hidden behind its frame. NorthWestGravity takes the frame origin.
+    let x = to.left - (work.left - destination.left);
+    let y = to.top - (work.top - destination.top);
+    let sent = x11::send_root_message(win, kind, [1 | (15 << 8) | (2 << 12), x as u32, y as u32, to.width() as u32, to.height() as u32]);
+    if view.maximized { let _ = maximize(true); }
+    sent.is_ok()
+}
+
 /// Brings an X11 window to the front: asks an EWMH window manager, else maps, raises and focuses it directly.
 pub(super) fn activate_window(hwnd: isize) -> bool {
     let Some(win) = valid_xid(hwnd) else { return false };
@@ -342,6 +412,24 @@ mod tests {
             window_types: types.into_iter().map(str::to_string).collect(),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn fitting_uses_the_current_desktops_dock_reservation_on_the_target_screen() {
+        let screen = crate::dock::Rect::new(1400, 0, 2800, 998);
+        let areas = [0, 0, 2800, 998, 0, 20, 2800, 899];
+        assert_eq!(usable(screen, &areas, 1), crate::dock::Rect::new(1400, 20, 2800, 919));
+        assert_eq!(usable(screen, &areas, 0), screen);
+        assert_eq!(usable(screen, &areas, u32::MAX), screen);
+        assert_eq!(usable(screen, &[0, 0, 900, 680], 0), screen);
+    }
+
+    #[test]
+    fn fitting_includes_frame_extents_and_rejects_impossible_ones() {
+        let work = crate::dock::Rect::new(-1200, 24, 0, 700);
+        assert_eq!(client_area(work, &[3, 4, 20, 5]), crate::dock::Rect::new(-1197, 44, -4, 695));
+        assert_eq!(client_area(work, &[u32::MAX, 2, 3, 4]), work);
+        assert_eq!(client_area(work, &[]), work);
     }
 
     #[test]

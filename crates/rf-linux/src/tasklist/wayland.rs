@@ -60,6 +60,8 @@ pub(crate) struct WaylandWindow {
 #[serde(default)]
 pub(crate) struct Placement {
     pid: u32,
+    movable: bool,
+    fit: bool,
     #[serde(skip)]
     obscured: bool,
     frame: Option<[i32; 4]>,
@@ -141,6 +143,7 @@ enum WaylandCommand {
     Activate(u32),
     Minimize(u32, bool),
     Close(u32),
+    Place(u32, Option<(i32, i32)>),
     Notifications,
 }
 
@@ -239,6 +242,20 @@ pub(super) fn minimize_window(hwnd: isize) -> bool {
 
 pub(super) fn close_window(hwnd: isize) -> bool {
     window_id(hwnd).is_some_and(|id| send_command(id, WaylandCommand::Close))
+}
+
+pub(super) fn move_actions(hwnd: isize) -> (bool, bool) {
+    let Some(id) = window_id(hwnd) else { return (false, false) };
+    let Some(shared) = shared() else { return (false, false) };
+    let map = shared.windows.lock().unwrap_or_else(|p| p.into_inner());
+    map.get(&id).map_or((false, false), |w| (w.placement.movable, w.placement.fit))
+}
+
+pub(super) fn place(hwnd: isize, target: Option<crate::dock::Rect>) -> bool {
+    let (can_move, can_fit) = move_actions(hwnd);
+    if !target.map_or(can_fit, |_| can_move) { return false; }
+    let centre = target.map(|r| (r.left.midpoint(r.right), r.top.midpoint(r.bottom)));
+    window_id(hwnd).is_some_and(|id| send_command(id, |id| WaylandCommand::Place(id, centre)))
 }
 
 // GPUI uses a DNS namespace UUID v5 for the wl_output name. A proxy id
@@ -340,7 +357,7 @@ impl State {
                     }
                 }
             }
-            WaylandCommand::Notifications => {} // Handled by the GNOME bridge only.
+            WaylandCommand::Notifications | WaylandCommand::Place(..) => {} // No wlr requests for these.
             WaylandCommand::Close(id) => {
                 if let Some(handle) = self.handles.get(&id) {
                     handle.close();

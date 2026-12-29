@@ -167,6 +167,10 @@ export default class Dock extends Extension {
                 if (visible(win)) {
                     const r = win.get_frame_rect();
                     rows.push({id, title: win.get_title() ?? '', app: appId(win),
+                        pid: Math.max(0, win.get_pid()),
+                        movable: win.allows_move(),
+                        fit: win.allows_move() && win.allows_resize() && !win.is_fullscreen() &&
+                            !(win.maximized_horizontally && win.maximized_vertically),
                         frame: [r.x, r.y, r.width, r.height],
                         maximized: win.maximized_horizontally && win.maximized_vertically,
                         fullscreen: win.is_fullscreen(), attention: win.demands_attention,
@@ -214,6 +218,21 @@ export default class Dock extends Extension {
                     win.minimize();
                 else if (action === 'close' && win.can_close())
                     win.delete(time);
+                else if (action.startsWith('move:') && win.allows_move()) {
+                    const [, x, y] = action.split(':').map(Number);
+                    const target = Main.layoutManager.monitors.find(m =>
+                        x >= m.x && x < m.x + m.width && y >= m.y && y < m.y + m.height);
+                    if (target)
+                        win.move_to_monitor(target.index);
+                } else if (action === 'fit' && win.allows_move() && win.allows_resize() && !win.is_fullscreen()) {
+                    const r = win.get_frame_rect();
+                    const work = win.get_work_area_for_monitor(win.get_monitor());
+                    const width = Math.min(work.width, r.width);
+                    const height = Math.min(work.height, r.height);
+                    const x = Math.min(Math.max(r.x, work.x), work.x + work.width - width);
+                    const y = Math.min(Math.max(r.y, work.y), work.y + work.height - height);
+                    win.move_resize_frame(true, x, y, width, height);
+                }
             });
     }
 }

@@ -41,6 +41,10 @@ pub fn wayland_bounds(name: &str) -> Option<Rect> {
     WAYLAND_LAYOUT.lock().unwrap_or_else(|p| p.into_inner()).iter().find(|(n, _)| n == name).map(|(_, r)| *r)
 }
 
+pub(crate) fn has_wayland_layout() -> bool {
+    !WAYLAND_LAYOUT.lock().unwrap_or_else(|p| p.into_inner()).is_empty()
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Screen {
     root: Rect,

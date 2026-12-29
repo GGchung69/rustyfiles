@@ -41,6 +41,8 @@ pub struct Screen {
 
 /// The number at the end of a display's device name (`\\.\DISPLAY12` -> 12).
 pub fn display_number(name: &str) -> Option<u32> {
+    // A Wayland display UUID can end in arbitrary digits (#4875).
+    if name.starts_with("wayland-") { return None; }
     let digits = name.len() - name.trim_end_matches(|c: char| c.is_ascii_digit()).len();
     name[name.len() - digits..].parse().ok().filter(|n| *n > 0)
 }
@@ -103,6 +105,17 @@ pub fn fitted_rect(win: Rect, work: Rect) -> Rect {
 /// The program a launch starts, when that is a program on disk: the program itself, or the target of a shortcut. `None` for a
 /// packaged app and for a shortcut to something that is no program.
 pub fn program_of(launch: &Launch) -> Option<PathBuf> {
+    #[cfg(target_os = "linux")]
+    {
+        let path = match launch {
+            Launch::Packaged(id) => Path::new(id),
+            Launch::Exe { path, .. } | Launch::Link(path) => path.as_path(),
+        };
+        if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("desktop")) {
+            return path.file_name().map(PathBuf::from);
+        }
+        if path.is_absolute() && matches!(launch, Launch::Exe { .. }) { return Some(path.to_owned()); }
+    }
     let is_exe = |p: &Path| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("exe"));
     match launch {
         Launch::Exe { path, .. } => is_exe(path).then(|| path.clone()),
@@ -113,24 +126,45 @@ pub fn program_of(launch: &Launch) -> Option<PathBuf> {
 
 /// The first of `tasks` (a window, its process, that process's program) that is a window of `program` and is not among `known`.
 pub fn new_window_of(tasks: &[(isize, u32, Option<PathBuf>)], known: &HashSet<isize>, program: &Path) -> Option<WinRef> {
-    let same = |p: &Path| p.as_os_str().to_string_lossy().eq_ignore_ascii_case(&program.as_os_str().to_string_lossy());
+    let same = |p: &Path| {
+        #[cfg(target_os = "linux")]
+        if program.is_absolute() || program.extension().is_some_and(|e| e.eq_ignore_ascii_case("desktop")) {
+            return p == program;
+        }
+        p.as_os_str().to_string_lossy().eq_ignore_ascii_case(&program.as_os_str().to_string_lossy())
+    };
     tasks.iter().find(|(hwnd, _, exe)| !known.contains(hwnd) && exe.as_deref().is_some_and(same)).map(|(hwnd, pid, _)| WinRef { hwnd: *hwnd, pid: *pid })
 }
 
-fn tasks_now() -> Vec<(isize, u32, Option<PathBuf>)> {
+#[cfg(windows)]
+fn tasks_now(_program: Option<&Path>) -> Vec<(isize, u32, Option<PathBuf>)> {
     crate::tasklist::tasks().into_iter().map(|t| (t.hwnd, t.pid, t.exe)).collect()
+}
+
+#[cfg(not(windows))]
+fn tasks_now(program: Option<&Path>) -> Vec<(isize, u32, Option<PathBuf>)> {
+    // A launcher can hand off to another process or a sandbox. Match the
+    // new window with the same desktop entry the dock used for its pin.
+    if program.is_some_and(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("desktop"))) {
+        return super::identity::running_groups_on(true).into_iter().flat_map(|(_, tasks)| tasks)
+            .map(|t| (t.hwnd, t.pid, t.app_id.map(PathBuf::from))).collect();
+    }
+    crate::tasklist::tasks_on(true).into_iter().map(|t| {
+        let exe = t.exe.or_else(|| program.and_then(|_| crate::tasklist::process_exe_path(t.pid)));
+        (t.hwnd, t.pid, exe)
+    }).collect()
 }
 
 /// The windows there are now: taken BEFORE an app is started, to tell its new window from the ones that were there.
 pub fn known_windows() -> HashSet<isize> {
-    tasks_now().into_iter().map(|t| t.0).collect()
+    tasks_now(None).into_iter().map(|t| t.0).collect()
 }
 
 /// Waits, at most `limit`, for a window of `program` that is not among `known`, looking five times a second. For a worker thread.
 pub fn wait_for_new_window(program: &Path, known: &HashSet<isize>, limit: Duration) -> Option<WinRef> {
     let start = Instant::now();
     loop {
-        if let Some(w) = new_window_of(&tasks_now(), known, program) {
+        if let Some(w) = new_window_of(&tasks_now(Some(program)), known, program) {
             return Some(w);
         }
         if start.elapsed() >= limit {
@@ -169,10 +203,13 @@ pub fn opened(hwnd: isize, wished: isize) -> Opened {
     }
 }
 
-/// [`Opened`] on Linux: there is no window move, so a window stays where it opened.
+/// Leave games and workspaces the window manager keeps private in place (#4875).
 #[cfg(not(windows))]
-pub fn opened(_hwnd: isize, _wished: isize) -> Opened {
-    Opened::Stay
+pub fn opened(hwnd: isize, wished: isize) -> Opened {
+    let Some(view) = super::placement::window(hwnd) else { return Opened::Passing };
+    if view.fullscreen || !crate::tasklist::move_actions(Some(hwnd)).0 { return Opened::Stay; }
+    let on = monitors::monitor_of_window(hwnd);
+    screens().into_iter().find(|s| s.handle == wished && on != Some(wished)).map_or(Opened::Stay, |s| Opened::Move(s.number))
 }
 
 /// The visible top-level windows there are now, those of the other virtual desktops too: taken BEFORE an app is started, so that
@@ -197,10 +234,9 @@ pub fn windows_before_start() -> HashSet<isize> {
     out
 }
 
-/// Linux has no visible-window enumeration yet: nothing is known before a start.
 #[cfg(not(windows))]
 pub fn windows_before_start() -> HashSet<isize> {
-    HashSet::new()
+    known_windows()
 }
 
 /// Converts a `WINDOWPLACEMENT::rcNormalPosition` (workspace coordinates relative to docked appbars) to screen coordinates.
@@ -253,10 +289,6 @@ fn restored(hwnd: isize) -> Option<(Rect, bool)> {
         Some((Rect::new(r.left, r.top, r.right, r.bottom), was_max))
     }
 }
-#[cfg(not(windows))]
-fn restored(_hwnd: isize) -> Option<(Rect, bool)> {
-    None
-}
 
 #[cfg(windows)]
 fn place(hwnd: isize, r: Rect) -> bool {
@@ -264,10 +296,6 @@ fn place(hwnd: isize, r: Rect) -> bool {
     use windows::Win32::UI::WindowsAndMessaging::{SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPos};
     // SAFETY: a plain call; it fails for a window that is gone or that Windows does not let this process move (an elevated one).
     unsafe { SetWindowPos(HWND(hwnd as *mut _), None, r.left, r.top, r.width().max(1), r.height().max(1), SWP_NOZORDER | SWP_NOACTIVATE).is_ok() }
-}
-#[cfg(not(windows))]
-fn place(_hwnd: isize, _r: Rect) -> bool {
-    false
 }
 
 /// Moves the window to the monitor of that number. False when the window is not the one that was seen any more, there is no such
@@ -308,8 +336,9 @@ pub fn move_to_screen(w: WinRef, number: u32) -> bool {
     ok
 }
 #[cfg(not(windows))]
-pub fn move_to_screen(_w: WinRef, _number: u32) -> bool {
-    false
+pub fn move_to_screen(w: WinRef, number: u32) -> bool {
+    let Some(to) = screens().into_iter().find(|s| s.number == number) else { return false };
+    crate::tasklist::place_window(w, Some(to))
 }
 
 /// Brings the window inside the work area of the monitor it is on. A maximized window fits already and is left as it is. False as
@@ -339,8 +368,8 @@ pub fn fit_to_screen(w: WinRef) -> bool {
     to == win || place(w.hwnd, to)
 }
 #[cfg(not(windows))]
-pub fn fit_to_screen(_w: WinRef) -> bool {
-    false
+pub fn fit_to_screen(w: WinRef) -> bool {
+    crate::tasklist::place_window(w, None)
 }
 
 #[cfg(test)]
@@ -363,11 +392,26 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "linux")]
+    fn a_new_window_can_be_recognized_by_its_desktop_id() {
+        let file = PathBuf::from("/usr/share/applications/org.example.Reader.desktop");
+        let id = "org.example.Reader.desktop";
+        let launch = Launch::Exe { path: file.clone(), args: String::new() };
+        for source in [launch, Launch::Link(file), Launch::Packaged(id.into())] {
+            assert_eq!(program_of(&source).unwrap(), PathBuf::from(id));
+        }
+        let tasks = [(31, 43, Some(PathBuf::from(id))), (34, 44, Some(PathBuf::from(id)))];
+        assert_eq!(new_window_of(&tasks, &HashSet::from([31]), Path::new(id)), Some(WinRef { hwnd: 34, pid: 44 }));
+        assert_eq!(new_window_of(&tasks, &HashSet::new(), Path::new("org.example.reader.desktop")), None);
+    }
+
+    #[test]
     fn a_displays_device_number_is_read_from_its_name() {
         assert_eq!(display_number(r"\\.\DISPLAY1"), Some(1));
         assert_eq!(display_number(r"\\.\DISPLAY12"), Some(12));
         assert_eq!(display_number("DISPLAY"), None);
         assert_eq!(display_number(""), None);
+        assert_eq!(display_number("wayland-b610161c5a3"), None);
         assert_eq!(display_number(r"\\.\DISPLAY0"), None, "Windows counts from 1");
     }
 

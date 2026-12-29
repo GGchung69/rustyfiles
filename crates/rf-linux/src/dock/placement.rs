@@ -83,6 +83,10 @@ pub(super) fn foreground() -> Option<Window> {
     DESKTOP.lock().unwrap_or_else(|p| p.into_inner()).all().find(|w| w.visible && w.active).copied()
 }
 
+pub(crate) fn window(id: isize) -> Option<Window> {
+    DESKTOP.lock().unwrap_or_else(|p| p.into_inner()).all().find(|w| w.id == id).copied()
+}
+
 pub(super) fn fullscreen(monitor: Rect) -> bool {
     DESKTOP.lock().unwrap_or_else(|p| p.into_inner()).fullscreen(monitor)
 }

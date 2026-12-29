@@ -445,6 +445,10 @@ impl MenuView {
         // with no window is offered every monitor, if it is started from a file: its new window is told by its program)
         let monitors = match windows.first() {
             Some(w) => rf_win::dock::winmove::targets(&rf_win::dock::winmove::screens(), rf_win::dock::monitors::monitor_of_window(w.hwnd)),
+            #[cfg(target_os = "linux")]
+            None if app.launch.as_ref().and_then(rf_win::dock::winmove::program_of).is_some() =>
+                rf_win::dock::winmove::targets(&rf_win::dock::winmove::screens(), None),
+            #[cfg(windows)]
             None if on_disk => rf_win::dock::winmove::targets(&rf_win::dock::winmove::screens(), None),
             None => Vec::new(),
         };
@@ -459,7 +463,7 @@ impl MenuView {
         // the rows the user took out of the menu, last: the ones above are placed by rows that may be hidden
         let fixed = model::without_hidden(fixed, &cx.global::<crate::settings::Settings>().dock_app_menu_hidden);
         #[cfg(target_os = "linux")]
-        let fixed = linux_rows(fixed);
+        let fixed = linux_rows(fixed, rf_win::tasklist::move_actions(windows.first().map(|w| w.hwnd)));
         self.active = Some(Active { app, mon, windows, jump, icon, display_name: None, menu: Menu::new(fixed), sections: Vec::new() });
         self.shown = true;
         self.closing = false;
@@ -920,8 +924,13 @@ fn location_of(file: &std::path::Path) -> std::path::PathBuf {
 }
 
 #[cfg(target_os = "linux")]
-fn linux_rows(mut rows: Vec<Fixed>) -> Vec<Fixed> {
-    rows.retain(|f| !matches!(f, Fixed::RunAsAdmin | Fixed::Properties | Fixed::MoveToMonitor(_) | Fixed::FitToScreen | Fixed::EndTask));
+fn linux_rows(mut rows: Vec<Fixed>, (can_move, can_fit): (bool, bool)) -> Vec<Fixed> {
+    rows.retain(|f| match f {
+        Fixed::MoveToMonitor(_) => can_move,
+        Fixed::FitToScreen => can_fit,
+        Fixed::RunAsAdmin | Fixed::Properties | Fixed::EndTask => false,
+        _ => true,
+    });
     rows
 }
 
@@ -932,8 +941,11 @@ mod tests {
     fn linux_offers_launch_pins_and_close_without_windows_shell_commands() {
         use super::Fixed::*;
         let items = super::linux_rows(vec![Open, RunAsAdmin, OpenLocation, Properties, Pin, Unpin, PinStart,
-            MoveToMonitor(2), FitToScreen, CloseWindow, CloseAll(2), EndTask]);
+            MoveToMonitor(2), FitToScreen, CloseWindow, CloseAll(2), EndTask], (false, false));
         assert_eq!(items, [Open, OpenLocation, Pin, Unpin, PinStart, CloseWindow, CloseAll(2)]);
+        let placement = |moves| super::linux_rows(vec![MoveToMonitor(2), FitToScreen, CloseWindow], moves);
+        assert_eq!(placement((true, false)), [MoveToMonitor(2), CloseWindow]);
+        assert_eq!(placement((true, true)), [MoveToMonitor(2), FitToScreen, CloseWindow]);
     }
 
     use super::{Basis, EntryPicture, Fixed, basis_changed, entry_picture, fixed_label};

@@ -45,6 +45,9 @@ function publish() {
         const area = workspace.clientArea(KWin.MaximizeArea, w);
         rows.push({
             id: entry.id,
+            pid: Math.max(0, Number(w.pid) || 0),
+            movable: !!w.moveableAcrossScreens,
+            fit: !!w.moveable && !!w.resizeable && !w.fullScreen,
             title: String(w.caption || ""),
             app: desktop.split("/").pop().replace(/\.desktop$/i, ""),
             active: !!w.active,
@@ -84,6 +87,29 @@ function removed(w) {
     changed();
 }
 
+// A screen number can change between opening the menu and clicking it.
+// Use the requested point in the same logical coordinates as outputs().
+function place(w, action) {
+    if (action.startsWith("move:") && w.moveableAcrossScreens) {
+        const [, x, y] = action.split(":").map(Number);
+        for (const screen of workspace.screens) {
+            const r = screen.geometry;
+            if (x >= r.x && y >= r.y && x < r.x + r.width && y < r.y + r.height) {
+                workspace.sendClientToScreen(w, screen);
+                break;
+            }
+        }
+    } else if (action === "fit" && w.moveable && w.resizeable && !w.fullScreen) {
+        const area = workspace.clientArea(KWin.MaximizeArea, w);
+        const r = w.frameGeometry;
+        r.width = Math.min(r.width, area.width);
+        r.height = Math.min(r.height, area.height);
+        r.x = Math.min(Math.max(r.x, area.x), area.x + area.width - r.width);
+        r.y = Math.min(Math.max(r.y, area.y), area.y + area.height - r.height);
+        w.frameGeometry = r;
+    }
+}
+
 // Wait for the next dock action asynchronously. An empty reply is a keepalive.
 // If the dock exits without a chance to unload the script the watchdog does it.
 function next() {
@@ -105,6 +131,8 @@ function next() {
                     w.minimized = true;
                 } else if (action === "close" && w.closeable) {
                     w.closeWindow();
+                } else if (action === "fit" || action.startsWith("move:")) {
+                    place(w, action);
                 }
                 break;
             }

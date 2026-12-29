@@ -221,6 +221,28 @@ pub fn close_window(hwnd: isize) -> bool {
     if let Some(id) = native_id(hwnd, wayland_session(), gnome_dock()) { wayland::close_window(id) } else { x11::close_window(hwnd) }
 }
 
+/// The icon menu must not offer window placement on a compositor that
+/// shares only a foreign-toplevel handle. Use the last snapshot (#4875).
+pub fn move_actions(hwnd: Option<isize>) -> (bool, bool) {
+    let Some(hwnd) = hwnd else {
+        let supported = if wayland_session() { crate::dock::system::has_wayland_layout() } else { x11::can_place() };
+        return (supported, false);
+    };
+    if let Some(id) = native_id(hwnd, wayland_session(), gnome_dock()) { return wayland::move_actions(id); }
+    let Some(view) = crate::dock::placement::window(hwnd) else { return (false, false) };
+    let movable = x11::can_place() && view.rect.is_some() && !view.fullscreen;
+    (movable, movable && !view.maximized)
+}
+
+pub(crate) fn place_window(w: crate::dock::winops::WinRef, target: Option<crate::dock::winmove::Screen>) -> bool {
+    if !w.is_still() { return false; }
+    if let Some(id) = native_id(w.hwnd, wayland_session(), gnome_dock()) {
+        wayland::place(id, target.map(|s| s.rect))
+    } else {
+        x11::place(w, target)
+    }
+}
+
 pub fn grouped(tasks: Vec<Task>) -> Vec<(String, Vec<Task>)> {
     let mut out: Vec<(String, Vec<Task>)> = Vec::new();
     for t in tasks {

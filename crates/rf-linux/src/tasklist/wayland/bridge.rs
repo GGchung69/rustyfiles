@@ -63,14 +63,17 @@ fn windows(json: &str) -> Result<HashMap<u32, WaylandWindow>> {
     Ok(out)
 }
 
-fn action(command: Option<WaylandCommand>) -> (&'static str, u32) {
-    match command {
+fn action(command: Option<WaylandCommand>) -> (String, u32) {
+    let (name, id) = match command {
         Some(WaylandCommand::Activate(id) | WaylandCommand::Minimize(id, false)) => ("activate", id),
         Some(WaylandCommand::Minimize(id, true)) => ("minimize", id),
         Some(WaylandCommand::Close(id)) => ("close", id),
+        Some(WaylandCommand::Place(id, Some((x, y)))) => return (format!("move:{x}:{y}"), id),
+        Some(WaylandCommand::Place(id, None)) => ("fit", id),
         Some(WaylandCommand::Notifications) => ("notifications", 0),
         None => ("", 0),
-    }
+    };
+    (name.into(), id)
 }
 
 /// The script names this connection's unique D-Bus name. It cannot send window data
@@ -224,7 +227,8 @@ fn serve(bus: &mut SessionBus, owner: &str, shared: &Windows, commands: &Receive
             }
             recv(ready) -> command => {
                 if let Some(serial) = next.take() {
-                    reply(bus, owner, serial, action(Some(command?)))?;
+                    let (word, id) = action(Some(command?));
+                    reply(bus, owner, serial, (&word, id))?;
                 }
             }
             recv(tick) -> _ => {
@@ -236,7 +240,7 @@ fn serve(bus: &mut SessionBus, owner: &str, shared: &Windows, commands: &Receive
                     next = None;
                 }
                 if let Some(serial) = next.take() {
-                    reply(bus, owner, serial, action(None))?;
+                    reply(bus, owner, serial, ("", 0))?;
                 }
             }
         }
@@ -328,10 +332,12 @@ mod tests {
     fn only_the_dock_connection_receives_updates_and_actions_use_numeric_ids() {
         assert!(script("org.example.Name", "dock").is_err());
         assert!(script(":1.4", "dock").unwrap().contains("const service = \":1.4\";"));
-        assert_eq!(action(None), ("", 0));
-        assert_eq!(action(Some(WaylandCommand::Notifications)), ("notifications", 0));
-        assert_eq!(action(Some(WaylandCommand::Activate(5))), ("activate", 5));
-        assert_eq!(action(Some(WaylandCommand::Minimize(5, true))), ("minimize", 5));
-        assert_eq!(action(Some(WaylandCommand::Close(12))), ("close", 12));
+        assert_eq!(action(None), ("".into(), 0));
+        assert_eq!(action(Some(WaylandCommand::Notifications)), ("notifications".into(), 0));
+        assert_eq!(action(Some(WaylandCommand::Activate(5))), ("activate".into(), 5));
+        assert_eq!(action(Some(WaylandCommand::Minimize(5, true))), ("minimize".into(), 5));
+        assert_eq!(action(Some(WaylandCommand::Close(12))), ("close".into(), 12));
+        assert_eq!(action(Some(WaylandCommand::Place(12, Some((-900, 80))))), ("move:-900:80".into(), 12));
+        assert_eq!(action(Some(WaylandCommand::Place(7, None))), ("fit".into(), 7));
     }
 }

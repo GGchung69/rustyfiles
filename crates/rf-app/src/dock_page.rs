@@ -199,7 +199,7 @@ pub(crate) fn entries() -> Vec<Entry> {
             | "dock_battery_level" | "dock_battery_block" | "dock_network_speed"
             | "shell_tray_host" | "dock_tray_all_icons" | "dock_tray_compact"
             | "dock_tray_two_rows" | "dock_tray_chevron_left"
-        ) || (workspaces && e.field == "dock_all_desktops")
+        ) || (workspaces && matches!(e.field, "dock_all_desktops" | "dock_open_on_clicked_monitor"))
             || (external && e.field == "dock_monitor_brightness")
             || (e.field == "dock_autohide_slide" && std::env::var_os("WAYLAND_DISPLAY").is_none_or(|v| v.is_empty())));
         for row in &mut all {

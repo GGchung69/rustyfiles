@@ -81,6 +81,7 @@ struct Node {
 #[derive(Clone)]
 struct View {
     window: WaylandWindow,
+    work: [i32; 4],
     floating: bool,
     in_scratchpad: bool,
 }
@@ -123,6 +124,8 @@ impl Desktop {
                 saved.window.minimized = true;
                 saved.window.activated = false;
                 saved.window.placement.elsewhere = false;
+                saved.window.placement.movable = false;
+                saved.window.placement.fit = false;
                 saved.window.placement.attention = node.urgent;
                 if let Some(title) = &node.name { saved.window.title.clone_from(title); }
                 self.views.insert(id, saved);
@@ -136,6 +139,8 @@ impl Desktop {
         let frame = node.rect.frame();
         let placement = Placement {
             pid,
+            movable: true,
+            fit: floating && node.fullscreen_mode == 0,
             frame: Some(frame),
             output_name: Some(screen.to_owned()),
             maximized: !floating && frame == work,
@@ -151,14 +156,14 @@ impl Desktop {
                 id: id as isize, title: node.name.clone().unwrap_or_default(),
                 app_id, minimized: false, activated: node.focused, placement,
             },
-            floating,
+            work, floating,
             in_scratchpad: node.scratchpad_state.as_deref().is_some_and(|s| s != "none"),
         });
     }
 
     fn action(&self, cmd: WaylandCommand, enabled: bool) -> Option<(String, Option<u32>)> {
         let id = match cmd {
-            WaylandCommand::Activate(id) | WaylandCommand::Minimize(id, _) | WaylandCommand::Close(id) => id,
+            WaylandCommand::Activate(id) | WaylandCommand::Minimize(id, _) | WaylandCommand::Close(id) | WaylandCommand::Place(id, _) => id,
             WaylandCommand::Notifications => return None,
         };
         let view = self.views.get(&id)?;
@@ -171,6 +176,19 @@ impl Desktop {
                 return Some((format!("{prefix} move scratchpad"), Some(id)));
             }
             WaylandCommand::Close(_) => "kill".into(),
+            WaylandCommand::Place(_, Some((x, y))) => {
+                if !view.window.placement.movable { return None; }
+                let (name, _) = self.outputs.iter().find(|(_, r)| r.contains(x, y))?;
+                // Treat the output name as data even for a virtual output.
+                if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b)) { return None; }
+                format!("move container to output \"{name}\"")
+            }
+            WaylandCommand::Place(_, None) => {
+                if !view.window.placement.fit { return None; }
+                let frame = frame_rect(view.window.placement.frame?)?;
+                let r = crate::dock::winmove::fitted_rect(frame, frame_rect(view.work)?);
+                format!("resize set {} {}, move absolute position {} {}", r.width(), r.height(), r.left, r.top)
+            }
             WaylandCommand::Notifications => return None,
             _ if view.window.minimized => {
                 // A window stays a scratchpad member until floating is
@@ -303,6 +321,18 @@ mod tests {
         let desk = Desktop::read(&visible, &mut hidden);
         assert!(hidden.is_empty());
         assert!(desk.action(WaylandCommand::Minimize(5, true), true).is_none());
+    }
+
+    #[test]
+    fn only_known_outputs_can_be_named_and_only_floating_views_are_resized() {
+        let mut desk = Desktop::read(&tree(), &mut Views::new());
+        let target = WaylandCommand::Place(3, Some((-400, 500)));
+        assert_eq!(desk.action(target, false).unwrap().0, r#"[con_id=3] move container to output "DP-1""#);
+        assert!(desk.action(WaylandCommand::Place(3, None), false).is_none());
+        assert!(desk.action(WaylandCommand::Place(3, Some((40, 10))), false).is_none());
+        assert_eq!(desk.action(WaylandCommand::Place(5, None), false).unwrap().0, "[con_id=5] resize set 300 400, move absolute position -555 70");
+        desk.outputs[0].0 = "DP-1\"; exit".to_string();
+        assert!(desk.action(target, false).is_none());
     }
 
     #[test]
