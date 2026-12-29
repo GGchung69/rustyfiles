@@ -699,37 +699,7 @@ pub mod hyperwatch {
     }
 }
 
-pub mod inuse {
-    #[derive(Clone, Debug, PartialEq, Eq, Default)]
-    pub struct InUse {
-        pub microphone: Vec<String>,
-        pub camera: Vec<String>,
-    }
-
-    impl InUse {
-        pub fn any(&self) -> bool {
-            !self.microphone.is_empty() || !self.camera.is_empty()
-        }
-    }
-
-    pub fn read() -> InUse {
-        InUse::default()
-    }
-
-    pub fn app_name(key: &str, packaged: bool) -> String {
-        if packaged {
-            let family = key.split('_').next().unwrap_or(key);
-            return family.rsplit('.').next().unwrap_or(family).to_string();
-        }
-        let file = key.rsplit('#').next().unwrap_or(key);
-        let stem = if file.len() > 4 && file.to_ascii_lowercase().ends_with(".exe") { &file[..file.len() - 4] } else { file };
-        stem.to_string()
-    }
-
-    pub fn is_in_use(start: u64, stop: u64) -> bool {
-        start != 0 && stop == 0
-    }
-}
+pub mod inuse;
 
 pub mod media {
     use std::sync::Arc;
