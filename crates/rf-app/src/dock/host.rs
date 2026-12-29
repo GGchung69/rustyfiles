@@ -575,6 +575,11 @@ pub struct Host {
     last_primary: Option<MonitorInfo>,
     /// Incremented on each display wake so at most one delayed band-backdrop recovery retry stays active.
     wake_gen: u64,
+    /// Incremented on each Linux display topology change so delayed Wayland island recovery runs at most once per layout.
+    #[cfg(target_os = "linux")]
+    wayland_layout_gen: u64,
+    #[cfg(target_os = "linux")]
+    wayland_recover_tried_gen: Option<u64>,
     /// Polls backdrop brightness for adaptive tone; runs only while `Settings::dock_adaptive_tone` is on.
     tone_watch: Option<Task<()>>,
     /// True while an active incoming remote-desktop host session forces the Dock off capture-excluded HyperGlass (#1046).
@@ -2408,7 +2413,13 @@ fn on_system_event(ev: SystemEvent, cx: &mut App) {
     match ev {
         SystemEvent::LayoutChanged => {
             #[cfg(target_os = "linux")]
-            let home_changed = publish_linux_displays(cx);
+            let home_changed = {
+                if let Some(h) = host_mut(cx) {
+                    h.wayland_layout_gen = h.wayland_layout_gen.wrapping_add(1);
+                    h.wayland_recover_tried_gen = None;
+                }
+                publish_linux_displays(cx)
+            };
             let scale = cx.try_global::<Host>().and_then(|h| h.area()).map_or(1.0, |(m, _)| m.scale());
             let scale_changed = cx.try_global::<Env>().is_none_or(|e| (e.scale - scale).abs() > 0.001);
             publish_env(scale, cx);
@@ -2426,8 +2437,12 @@ fn on_system_event(ev: SystemEvent, cx: &mut App) {
             if !super::linux::wayland() {
                 // Root geometry and gaps can change even at the same scale.
                 apply_reserve(cx);
-            } else if home_changed {
-                reanchor_layers(true, cx);
+            } else {
+                let (home_missing, secondary_missing) = closed_islands(cx);
+                let has_displays = !cx.displays().is_empty();
+                if let Some(home_only) = wayland_reanchor_scope(has_displays, home_changed, home_missing, secondary_missing) {
+                    reanchor_layers(home_only, cx);
+                }
             }
             // the islands move; a panel that is open would be left where they were - the panel of a dock that moved, that is: a change of
             // another monitor does not move the island a panel on this monitor grew from
@@ -2881,23 +2896,98 @@ fn open_left_window(mon: MonId, monitor_rect: Rect, edge: DockEdge, geo: &Geo, d
     Some(Placed { kind: Kind::Left, handle, hwnd, glass })
 }
 
+fn should_quit_on_islands_closed(wayland: bool) -> bool {
+    !wayland
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn wayland_reanchor_scope(has_displays: bool, home_changed: bool, home_missing: bool, secondary_missing: bool) -> Option<bool> {
+    if !has_displays {
+        return None;
+    }
+    if secondary_missing {
+        return Some(false);
+    }
+    if home_changed || home_missing {
+        return Some(true);
+    }
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn closed_islands(cx: &App) -> (bool, bool) {
+    let live: Vec<WindowId> = cx.windows().into_iter().map(|w| w.window_id()).collect();
+    let Some(host) = cx.try_global::<Host>() else { return (false, false) };
+    if host.prefs.desktop_only {
+        return (false, false);
+    }
+    let mut home_missing = false;
+    let mut secondary_missing = false;
+    for d in &host.docks {
+        let missing = d.placed.is_empty() || d.placed.iter().any(|p| !live.contains(&p.handle.window_id()));
+        if missing {
+            if d.id.is_home() {
+                home_missing = true;
+            } else {
+                secondary_missing = true;
+            }
+        }
+    }
+    (home_missing, secondary_missing)
+}
+
+#[cfg(target_os = "linux")]
+fn schedule_wayland_island_recovery(cx: &mut App) {
+    if cx.displays().is_empty() {
+        return;
+    }
+    let Some(layout_gen) = host_mut(cx).and_then(|h| {
+        if h.wayland_recover_tried_gen == Some(h.wayland_layout_gen) {
+            return None;
+        }
+        h.wayland_recover_tried_gen = Some(h.wayland_layout_gen);
+        Some(h.wayland_layout_gen)
+    }) else {
+        return;
+    };
+    cx.spawn(async move |cx| {
+        cx.background_executor().timer(Duration::from_millis(300)).await;
+        let _ = cx.update(|cx| {
+            if cx.try_global::<Host>().is_none_or(|h| h.wayland_layout_gen != layout_gen) || cx.displays().is_empty() {
+                return;
+            }
+            let (home_missing, secondary_missing) = closed_islands(cx);
+            if home_missing || secondary_missing {
+                publish_linux_displays(cx);
+                reanchor_layers(!secondary_missing, cx);
+            }
+        });
+    })
+    .detach();
+}
+
 /// Changing an output or edge requires a new layer surface. Keep the views (pins, running
 /// windows, clock and subscriptions) and replace only their native hosts (#4875).
 #[cfg(target_os = "linux")]
 fn reanchor_layers(home_only: bool, cx: &mut App) {
     let Some(host) = cx.try_global::<Host>() else { return };
+    if host.prefs.desktop_only {
+        return;
+    }
+    let desktop_only = host.prefs.desktop_only;
     let edge = host.prefs.position;
     let dark = cx.try_global::<Env>().is_some_and(|e| e.dark);
     let pending: Vec<_> = host.docks.iter().filter(|d| !home_only || d.id.is_home()).filter_map(|d| {
         let display = super::linux::display_for(d.name.as_deref(), cx)?;
-        Some((d.id, host.area_of(d)?.0.rect, display, host.compute_geo(d)?, d.left.clone()?, d.middle.clone()?, d.right.clone()?))
+        let mon_info = host.area_of(d)?.0;
+        Some((d.id, mon_info, display, host.compute_geo(d)?, d.left.clone()?, d.middle.clone()?, d.right.clone()?))
     }).collect();
-    for (mon, monitor, display, geo, left, middle, right) in pending {
+    for (mon, mon_info, display, geo, left, middle, right) in pending {
         let mut windows = Vec::new();
         macro_rules! rehost {
             ($kind:expr, $view:ident) => {
                 if let Some((handle, hwnd, _)) = open_island(geo.placement($kind).window, geo.scale, Some(display),
-                    mon, $kind, $kind != Kind::Middle, monitor, edge, move |_, _| $view, cx)
+                    mon, $kind, $kind != Kind::Middle, mon_info.rect, edge, move |_, _| $view, cx)
                 {
                     windows.push(($kind, handle, hwnd));
                 }
@@ -2918,8 +3008,8 @@ fn reanchor_layers(home_only: bool, cx: &mut App) {
             }
         }
         dock.geo = Some(geo);
-        dock.monitor.rect = monitor;
-        let setup = setup_jobs(dock, &geo, false);
+        dock.monitor = mon_info;
+        let setup = setup_jobs(dock, &geo, desktop_only);
         for handle in previous {
             let _ = handle.update(cx, |_, window, _| window.remove_window());
         }
@@ -4554,6 +4644,10 @@ pub fn run(messages: Option<UnboundedReceiver<String>>, cx: &mut App) {
         autohide_watch: None,
         last_primary: rf_win::dock::primary_monitor(),
         wake_gen: 0,
+        #[cfg(target_os = "linux")]
+        wayland_layout_gen: 0,
+        #[cfg(target_os = "linux")]
+        wayland_recover_tried_gen: None,
         tone_watch: None,
         remote_plain: false,
         #[cfg(windows)]
@@ -4797,12 +4891,29 @@ pub fn run(messages: Option<UnboundedReceiver<String>>, cx: &mut App) {
     // all islands gone for some other reason: nothing left to run
     cx.on_window_closed(|cx, _id| {
         #[cfg(target_os = "linux")]
-        if cx.has_global::<Host>() && super::linux::wayland() {
+        let wayland = super::linux::wayland();
+        #[cfg(not(target_os = "linux"))]
+        let wayland = false;
+        #[cfg(target_os = "linux")]
+        if cx.has_global::<Host>() && wayland {
             super::linux::closed(_id, cx);
         }
-        if super::panel::only_panels_left(cx) {
+        let only_panels = super::panel::only_panels_left(cx);
+        if only_panels && should_quit_on_islands_closed(wayland) {
             crate::shell::exits::log_exit(crate::shell::exits::Exit::IslandsClosed, "");
             shutdown(cx);
+        } else {
+            #[cfg(target_os = "linux")]
+            if wayland && cx.has_global::<Host>() {
+                if only_panels {
+                    super::panel::close(rf_win::dock::panel::CloseCause::LayoutChanged, cx);
+                    log::info!("dock: Wayland layer surfaces closed; keeping host alive until an output is available");
+                }
+                let (hm, sm) = closed_islands(cx);
+                if (hm || sm) && !cx.displays().is_empty() {
+                    schedule_wayland_island_recovery(cx);
+                }
+            }
         }
     })
     .detach();
@@ -4810,8 +4921,19 @@ pub fn run(messages: Option<UnboundedReceiver<String>>, cx: &mut App) {
 
 #[cfg(test)]
 mod tests {
-    use super::{Changes, Geo, Kind, MiddleRegion, MonId, Prefs, Settings, changes, file_changed, lowered, lowered_rect, panel_is_hit, side_drop, slide_at, slide_delay, slide_enters_other, slide_offset, spring, stands_on_screen, switch_stops, HIDE_FOR, SHOW_FOR, STAGGER};
+    use super::{Changes, Geo, Kind, MiddleRegion, MonId, Prefs, Settings, changes, file_changed, lowered, lowered_rect, panel_is_hit, should_quit_on_islands_closed, side_drop, slide_at, slide_delay, slide_enters_other, slide_offset, spring, stands_on_screen, switch_stops, wayland_reanchor_scope, HIDE_FOR, SHOW_FOR, STAGGER};
     use super::DockEdge;
+
+    #[test]
+    fn wayland_stays_alive_when_layer_surfaces_close_and_reanchors_on_wake() {
+        assert!(!should_quit_on_islands_closed(true));
+        assert!(should_quit_on_islands_closed(false));
+        assert_eq!(wayland_reanchor_scope(false, true, true, true), None);
+        assert_eq!(wayland_reanchor_scope(true, false, true, false), Some(true));
+        assert_eq!(wayland_reanchor_scope(true, false, false, true), Some(false));
+        assert_eq!(wayland_reanchor_scope(true, true, false, false), Some(true));
+        assert_eq!(wayland_reanchor_scope(true, false, false, false), None);
+    }
 
     /// A dock hides for a full-screen program, except in the moment after it was brought up over one for the Start panel.
     #[test]
