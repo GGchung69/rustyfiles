@@ -806,7 +806,7 @@ fn open_panel(id: PanelId, cx: &mut App) {
     let front = rf_win::dock::foreground_root();
     let front_is_island = host::is_island_window(front, cx);
     #[cfg(target_os = "linux")]
-    let mut motion = wayland_motion::Motion::begin(id, kind, glass, scale, cx);
+    let mut motion = if grown.is_none() { wayland_motion::Motion::begin(id, kind, glass, scale, cx) } else { None };
     let serial = {
         let p = cx.global_mut::<PanelHost>();
         #[cfg(target_os = "linux")]
@@ -868,6 +868,11 @@ fn open_panel(id: PanelId, cx: &mut App) {
     cx.spawn(async move |cx| {
         rf_win::window::set_dark_mode(hwnd, dark);
         geo::prepare_panel_window(hwnd);
+        #[cfg(target_os = "linux")]
+        if rf_win::dock::x11_shape::active() {
+            let fill = crate::glass_watch::dock_panel_fill(dark, true);
+            rf_win::dock::x11_shape::panel_background(hwnd, fill.to_rgb().into());
+        }
         super::popup_win::show_at(hwnd, rect, cx);
         if is_grown {
             // Applied after `show_at` so `SetWindowRgn` targets the already-visible, already-sized frameless window.

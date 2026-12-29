@@ -21,8 +21,7 @@ pub(super) enum Surface {
     Popup(rf_win::dock::grow::Frame, Size<Pixels>),
 }
 
-/// Native Wayland panels keep their compositor-assigned size. Their
-/// background and clipping, not a new surface, follow the motion (#4875).
+/// Keep the controls in place while the background grows inside a popup (#4875).
 pub(super) fn panel_frame(
     _id: rf_win::dock::panel::PanelId,
     anim: Option<(std::time::Instant, bool)>,
@@ -34,8 +33,21 @@ pub(super) fn panel_frame(
     let still = geo::Frame { opacity: 1.0, drop_px: 0.0, done: true };
     if grown { return (still, Surface::Grown); }
     #[cfg(target_os = "linux")]
-    if let Some((frame, done)) = super::panel::popup_frame(_id, _window, _cx) {
-        return (geo::Frame { done, ..still }, Surface::Popup(frame, _window.viewport_size()));
+    {
+        let motion = super::panel::popup_frame(_id, _window, _cx);
+        let size = _window.viewport_size();
+        if rf_win::dock::x11_shape::active() {
+            // An X server without a compositor shows every transparent
+            // pixel as black. Paint the full background under the mask.
+            let bounds = [0., 0., f32::from(size.width), f32::from(size.height)];
+            let (rect, radius) = motion.map_or((bounds, rf_win::dock::layout::panel_radius()), |(f, _)| (f.rect, f.radius));
+            rf_win::dock::x11_shape::panel(super::popup_win::hwnd_of(_window), rect, radius, _window.scale_factor());
+            if let Some((frame, done)) = motion {
+                return (geo::Frame { done, opacity: frame.content, ..still }, Surface::Plain);
+            }
+        } else if let Some((frame, done)) = motion {
+            return (geo::Frame { done, ..still }, Surface::Popup(frame, size));
+        }
     }
     let frame = anim.map_or(still, |(t, opening)| geo::frame(t.elapsed().as_millis() as u32, opening, crate::settings::animations()));
     (frame, Surface::Plain)
@@ -43,6 +55,12 @@ pub(super) fn panel_frame(
 
 impl Surface {
     pub fn draw(self, view: Stateful<Div>, fill: Hsla) -> AnyElement {
+        // The X server clips this window to the current rounded outline.
+        // Fill the backing surface even where the next frame will expand.
+        #[cfg(target_os = "linux")]
+        if rf_win::dock::x11_shape::active() {
+            return view.bg(fill).into_any_element();
+        }
         match self {
             Self::Grown => view.into_any_element(),
             Self::Plain => {

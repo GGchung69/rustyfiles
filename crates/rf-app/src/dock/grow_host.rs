@@ -255,6 +255,10 @@ struct Push {
 
 impl Push {
     fn run(self) {
+        #[cfg(target_os = "linux")]
+        if rf_win::dock::x11_shape::active() {
+            rf_win::dock::x11_shape::panel(self.hwnd, self.shape, self.radius, 1.);
+        }
         let glass = || {
             rf_win::glass::set_options(
                 self.hwnd,

@@ -1,7 +1,6 @@
-//! A Wayland popup stays attached to the layer which opened it. Resize the
-//! painted background inside that surface, keeping its controls at their final
-//! coordinates. Moving the real window would detach the popup or change its
-//! grab, and hiding the parent would dismiss it (#4875).
+//! A Wayland popup must stay attached to the layer which opened it. On
+//! X11 the full growth can cover another island on a narrow screen. In
+//! both cases grow inside the popup with the controls in place (#4875).
 
 use std::time::Instant;
 
@@ -24,7 +23,7 @@ pub(super) struct Motion {
 impl Motion {
     pub fn begin(id: PanelId, kind: Kind, glass: Rect, scale: f32, cx: &App) -> Option<Self> {
         let settings = cx.try_global::<Settings>()?;
-        if !settings.dock_start_grow || !crate::dock::linux::wayland() {
+        if !settings.dock_start_grow {
             return None;
         }
         let mut clock = grow::Motion::closed();

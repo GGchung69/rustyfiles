@@ -37,9 +37,39 @@ pub fn active() -> bool {
     SHAPES.get().is_some()
 }
 
+/// X11 exposes each newly uncovered strip before the next swap. Keep it
+/// the colour of the panel between frames, including its first mapping.
+pub fn panel_background(hwnd: isize, rgba: u32) {
+    use x11rb::protocol::xproto::ChangeWindowAttributesAux;
+    if !active() { return; }
+    let (Ok(window), Ok(conn)) = (u32::try_from(hwnd), x11::conn()) else { return };
+    let attrs = ChangeWindowAttributesAux::new().background_pixel(0xff000000 | (rgba >> 8));
+    // The following map on this same connection flushes the request.
+    if let Ok(cookie) = conn.change_window_attributes(window, &attrs) { cookie.ignore_error(); }
+}
+
 pub fn clip(hwnd: isize, parts: &[Part]) {
     if let Some(tx) = SHAPES.get() && let Ok(window) = u32::try_from(hwnd) && window != 0 {
         let _ = tx.send((window, parts.to_vec()));
+    }
+}
+
+fn panel_part([x, y, w, h]: [f32; 4], radius: f32, scale: f32) -> Part {
+    let px = |p: f32| (p * scale).round() as i32;
+    let rect = Rect::new(px(x), px(y), px(x + w), px(y + h));
+    Part::Round(RoundRect { rect, radius: px(radius) })
+}
+
+/// X Shape takes the actual painted pixels, without pointer hit padding.
+/// Ignore unchanged frames when a clock or a caret redraws the panel.
+pub fn panel(hwnd: isize, glass: [f32; 4], radius: f32, scale: f32) {
+    thread_local! {
+        static LAST: std::cell::Cell<Option<(isize, Part)>> = const { std::cell::Cell::new(None) };
+    }
+    let part = panel_part(glass, radius, scale);
+    let next = Some((hwnd, part));
+    if LAST.replace(next) != next {
+        clip(hwnd, &[part]);
     }
 }
 
@@ -97,6 +127,16 @@ fn rectangles(parts: &[Part]) -> Vec<Rectangle> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_growing_panel_tracks_its_scaled_edges_and_restores_the_full_window() {
+        let r = panel_part([13., 217., 321., 282.], 16., 1.5);
+        assert_eq!(r, Part::Round(RoundRect { rect: Rect::new(20, 326, 501, 749), radius: 24 }));
+        let full = rectangles(&[panel_part([0., 0., 600., 500.], 0., 1.5)]);
+        assert_eq!(full.len(), 1);
+        let r = &full[0];
+        assert_eq!((r.x, r.y, r.width, r.height), (0, 0, 900, 750));
+    }
 
     #[test]
     fn the_bar_keeps_raised_icons_but_no_empty_headroom() {
