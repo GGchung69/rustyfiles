@@ -6837,6 +6837,13 @@ impl Workspace {
                 .checked(self.sidebar_open)
                 .hint("Ctrl+B"),
         );
+        // wide or a strip of icons, for this kind of window: a file dialog keeps its own choice, and there only the edge of the strip
+        // showed that it could be wide
+        items.push(
+            Item::action(t!("Dar kenar çubuğu (yalnızca simgeler)"), MenuIcon::Lucide(L::PanelLeftClose), with(|ws, _, cx| ws.toggle_sidebar_rail(cx)))
+                .checked(self.sidebar_rail)
+                .enabled(sidebar_rail_can_change(self.sidebar_open, self.compact.is_some(), self.sidebar_rail, self.viewport_w, self.vertical_tabs_w(cx))),
+        );
         let tree_on = cx.global::<crate::settings::Settings>().sidebar_tree;
         items.push(Item::action(t!("Klasör ağacı"), MenuIcon::Lucide(L::FolderTree), |_, cx| crate::settings::update(cx, |s| s.sidebar_tree = !s.sidebar_tree)).checked(tree_on));
         // where the preview pane sits (Alt+P shows and hides it); a file dialog's window keeps it at the right, so it has no choice to offer
@@ -8660,13 +8667,28 @@ impl Workspace {
         self.set_pane_width(true, w, cx);
     }
 
+    /// The width the column of tabs takes from the window, 0 without one.
+    fn vertical_tabs_w(&self, cx: &App) -> f32 {
+        let s = cx.global::<crate::settings::Settings>();
+        if s.vertical_tabs && self.compact.is_none() { vertical_tabs_layout(s.vertical_tabs_width, s.vertical_tabs_collapsed, self.viewport_w).0 } else { 0. }
+    }
+
+    /// The corner menu's switch between the wide sidebar and the strip of icons. It goes the way a drag of the edge does, so the
+    /// saved width is brought down to what this window has room for.
+    fn toggle_sidebar_rail(&mut self, cx: &mut Context<Self>) {
+        let w = if self.sidebar_rail { self.sidebar_w } else { RAIL_W };
+        self.set_pane_width(true, w, cx);
+        if self.picker.is_none() {
+            // (a drag is written with the next session save, a choice in a menu at once)
+            let rail = self.sidebar_rail;
+            crate::settings::update(cx, |s| s.sidebar_rail = rail);
+        }
+    }
+
     /// Live pane resize; the width is kept in settings (written with the next session save).
     fn set_pane_width(&mut self, sidebar: bool, w: f32, cx: &mut Context<Self>) {
         // (the column of tabs takes its share of the window from the sidebar's room too)
-        let vtab_w = {
-            let s = cx.global::<crate::settings::Settings>();
-            if s.vertical_tabs && self.compact.is_none() { vertical_tabs_layout(s.vertical_tabs_width, s.vertical_tabs_collapsed, self.viewport_w).0 } else { 0. }
-        };
+        let vtab_w = self.vertical_tabs_w(cx);
         if sidebar {
             let rail = if self.sidebar_rail { w < RAIL_SNAP + 30. } else { w < RAIL_SNAP };
             // (a window with room for the rail only keeps it: the wide sidebar would be hidden at once, with the edge it is dragged
@@ -14133,6 +14155,11 @@ fn sidebar_drag_max(viewport_w: f32) -> f32 {
 fn wide_sidebar_fits(viewport_w: f32, vertical_tabs_w: f32) -> bool {
     main_sidebar_visible(true, false, viewport_w, SIDEBAR_MIN, vertical_tabs_w)
 }
+/// Whether the corner menu can switch between the wide sidebar and the strip of icons: not while there is no sidebar to see, and not
+/// to a wide one that this window would hide at once.
+fn sidebar_rail_can_change(sidebar_open: bool, compact_mode: bool, rail: bool, viewport_w: f32, vertical_tabs_w: f32) -> bool {
+    sidebar_open && !compact_mode && (!rail || wide_sidebar_fits(viewport_w, vertical_tabs_w))
+}
 const PREVIEW_MIN: f32 = 220.;
 /// The widest a saved preview width is taken. While it is dragged the pane may grow as far as the list keeps its own minimum width
 /// (720 px used to be the end: too narrow to read a whole PDF page, a user asked on Threads, 2026-11-18).
@@ -17936,6 +17963,20 @@ mod sidebar_width_tests {
         assert!(!wide_sidebar_fits(504., 0.));
         assert!(wide_sidebar_fits(SIDEBAR_MIN + LIST_MIN_W, 0.));
         assert!(!wide_sidebar_fits(SIDEBAR_MIN + LIST_MIN_W, VTAB_COLLAPSED_W));
+    }
+
+    #[test]
+    fn the_corner_menu_offers_the_wide_sidebar_only_where_it_would_be_seen() {
+        use super::sidebar_rail_can_change;
+        assert!(sidebar_rail_can_change(true, false, true, 1000., 0.));
+        assert!(sidebar_rail_can_change(true, false, false, 1000., 0.));
+        // no room for the wide one: the strip stays, but a wide one can still become a strip
+        assert!(!sidebar_rail_can_change(true, false, true, 504., 0.));
+        assert!(!sidebar_rail_can_change(true, false, true, SIDEBAR_MIN + LIST_MIN_W, VTAB_COLLAPSED_W));
+        assert!(sidebar_rail_can_change(true, false, false, 504., 0.));
+        // hidden, or a compact window, which has none
+        assert!(!sidebar_rail_can_change(false, false, true, 1000., 0.));
+        assert!(!sidebar_rail_can_change(true, true, true, 1000., 0.));
     }
 
     #[test]

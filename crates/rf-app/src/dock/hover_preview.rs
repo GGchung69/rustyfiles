@@ -408,7 +408,9 @@ fn show_now(key: String, started: Instant, cx: &mut App) {
     }
     let controls = !cfg!(target_os = "linux") && cx.try_global::<Settings>().is_some_and(|s| s.dock_preview_controls);
     let grid = preview::grid(alive.len(), work.width() as f32 / scale);
-    let cards: Vec<Card> = alive.iter().take(grid.shown).map(|&w| Card { win: w, title: winops::window_title(w.hwnd), minimized: winops::is_minimized(w.hwnd) }).collect();
+    // (a window without a title, as some games' launchers have, is called by its app's name, as on Windows' taskbar)
+    let title_of = |hwnd| Some(winops::window_title(hwnd)).filter(|t| !t.trim().is_empty()).unwrap_or_else(|| info.app.name.clone());
+    let cards: Vec<Card> = alive.iter().take(grid.shown).map(|&w| Card { win: w, title: title_of(w.hwnd), minimized: winops::is_minimized(w.hwnd) }).collect();
     // The card's height follows the window's shape, so the shapes are asked BEFORE the window is sized: each source is registered to the
     // (hidden or shown) preview window for a moment, asked and given back (`probe_size`); the windows that get no card stay unknown.
     let probe_started = Instant::now();

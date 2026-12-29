@@ -37,6 +37,14 @@ enum SelfTest {
                 && SidebarSectionOrderView.moving(sidebarOrder, from: 1, before: 0).first == .pinned
                 && SidebarSectionOrderView.moving(sidebarOrder, from: 1, before: 2) == sidebarOrder,
               "a sidebar drop can move a section to either end or leave it in place")
+
+        check(FileListController.isDatalessFlags(0x4000_0000) && FileListController.isDatalessFlags(0x4000_0001)
+                && !FileListController.isDatalessFlags(0) && !FileListController.isDatalessFlags(0x8000_0001),
+              "only the SF_DATALESS flag marks an item as online-only")
+        check(!FileListController.isOnlineOnly(a.appendingPathComponent("big.bin").path),
+              "a local file is not treated as online-only")
+        check(!PreviewPane.hoverDetails(a.appendingPathComponent("big.bin"), folder: false).isEmpty,
+              "hover details still read metadata for local files")
         do {
             // a user's own tag list without Finder's red: a file tagged red still gets a red dot (issue 7148)
             let finderRed = NSWorkspace.shared.fileLabels.count > 6 ? NSWorkspace.shared.fileLabels[6] : ""
@@ -276,6 +284,12 @@ enum SelfTest {
             try? "text".write(to: plain.appendingPathComponent("only.txt"), atomically: true, encoding: .utf8)
             check(ThumbnailCache.folderCollage(plain.path, side: 96, scale: 2) == nil,
                   "a folder with no picturable children gets no preview (issue 3249)")
+            check(ThumbnailCache.folderCollage(pics.path, side: 96, scale: 2, onlineOnly: { _ in true }) == nil,
+                  "an online-only folder never probes its dataless children for a collage (issue 7622)")
+            check(ThumbnailCache.folderCollage(pics.path, side: 96, scale: 2, onlineOnly: { $0.hasSuffix("a.png") }) != nil,
+                  "a folder collage skips online-only children and still uses local ones (issue 7622)")
+            check(ThumbnailCache.childThumbnail(pics.appendingPathComponent("a.png").path, side: 96, scale: 2, onlineOnly: { _ in true }) == nil,
+                  "childThumbnail never probes an online-only file (issue 7622)")
             check(ItemDisplay.isPackageDirectory(named: "Demo.app", extraExtensions: [])
                     && !ItemDisplay.isPackageDirectory(named: "Demo", extraExtensions: []),
                   "a package is detected as one, so its tile keeps the package icon (issue 3249)")
@@ -1681,7 +1695,47 @@ enum SelfTest {
                     check(dots("a.txt") == 0, "with the Tags column on the names carry no dots")
                     for (k, v) in zip(keys, was) { d.set(v, forKey: k) }
                     wc.close()
-                    done()
+                    reloadKeepsFocus(root, then: done)
+                }
+            }
+        }
+    }
+
+    /// A change on disk lists the folder again but leaves the keyboard where it is: the address being typed was closed.
+    private static func reloadKeepsFocus(_ root: URL, then done: @escaping () -> Void) {
+        let dir = root.appendingPathComponent("reload-focus"), fm = FileManager.default
+        try? fm.createDirectory(at: dir.appendingPathComponent("sub"), withIntermediateDirectories: true)
+        let mixed = dir.appendingPathComponent("mixed")
+        try? fm.createDirectory(at: mixed, withIntermediateDirectories: true)
+        for n in 0..<4 { fm.createFile(atPath: mixed.appendingPathComponent("\(n).txt").path, contents: Data("1".utf8)) }
+        let wc = AppDelegate.shared.openWindow(at: dir)
+        func later(_ next: @escaping @MainActor () -> Void) { DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { MainActor.assumeIsolated(next) } }
+        later {
+            wc.focusAddress(nil)
+            let typing = wc.window?.firstResponder is NSTextView
+            fm.createFile(atPath: dir.appendingPathComponent("new.txt").path, contents: Data("1".utf8))
+            later {
+                check(typing && wc.list.folder?.rowOf(name: "new.txt") != nil && wc.window?.firstResponder is NSTextView,
+                      "a file that appears in the folder leaves the keyboard in the address box")
+                wc.navigate(to: dir.appendingPathComponent("sub"))
+                later {
+                    check(wc.window?.firstResponder === (wc.list.viewMode.isGrid ? wc.list.tiles : wc.list.table), "a folder gone to takes the keyboard")
+                    // Adaptive layout: pictures that arrive turn the rows into tiles, and the table with the keyboard is hidden
+                    let d = UserDefaults.standard, keys = ["viewMode", "syncLayout", "adaptiveLayout"]
+                    let was = keys.map { d.object(forKey: $0) }
+                    AppSettings.syncLayout = true
+                    AppSettings.adaptiveLayout = true
+                    wc.navigate(to: mixed)
+                    later {
+                        let rows = wc.list.viewMode == .details && wc.window?.firstResponder === wc.list.table
+                        for n in 0..<8 { fm.createFile(atPath: mixed.appendingPathComponent("\(n).jpg").path, contents: Data("1".utf8)) }
+                        later {
+                            check(rows && wc.list.viewMode == .tiles && wc.window?.firstResponder === wc.list.tiles, "the list keeps the keyboard when a change on disk turns its rows into tiles")
+                            for (key, value) in zip(keys, was) { if let value { d.set(value, forKey: key) } else { d.removeObject(forKey: key) } }
+                            wc.close()
+                            done()
+                        }
+                    }
                 }
             }
         }
@@ -2316,7 +2370,47 @@ enum SelfTest {
             }
         }
         grouped()
-        done()
+        springLoading(root, then: done)
+    }
+
+    /// A folder a drag rests on opens; one the drag has left, or was given up over, does not.
+    private static func springLoading(_ root: URL, then done: @escaping () -> Void) {
+        let dir = root.appendingPathComponent("spring"), file = root.appendingPathComponent("spring-from/a.txt"), fm = FileManager.default
+        for u in [dir.appendingPathComponent("folder"), file.deletingLastPathComponent()] { try? fm.createDirectory(at: u, withIntermediateDirectories: true) }
+        fm.createFile(atPath: file.path, contents: Data("1".utf8))
+        let d = UserDefaults.standard, key = "com.apple.springing.delay", grouped = withoutGroups()
+        d.set(0.3, forKey: key)
+        var steps = [ViewMode.details, .tiles].flatMap { mode in ["rests", "leaves", "ends"].map { (mode: mode, drag: $0) } }
+        @MainActor func next() {
+            guard !steps.isEmpty else {
+                d.removeObject(forKey: key)
+                grouped()
+                return done()
+            }
+            let (mode, what) = steps.removeFirst(), (list, window) = dropList(dir, mode)
+            var opened = false
+            list.onOpenFolder = { _ in opened = true }
+            let view: NSView = mode == .details ? list.table : list.tiles
+            let row = mode == .details ? list.table.rect(ofRow: 0) : list.tiles.layoutAttributesForItem(at: IndexPath(item: 0, section: 0))?.frame ?? .zero
+            let drag = TestDrag(window: window, at: view.convert(NSPoint(x: row.minX + min(row.width / 2, 80), y: row.midY), to: nil), from: nil)
+            drag.draggingPasteboard.clearContents()
+            drag.draggingPasteboard.writeObjects([file as NSURL])
+            _ = view.draggingEntered(drag)
+            _ = view.draggingUpdated(drag)
+            if what == "leaves" { view.draggingExited(drag) }
+            // (as AppKit does: only where the view has it)
+            if what == "ends", view.responds(to: #selector(NSView.draggingEnded(_:))) { view.draggingEnded(drag) }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) {
+                MainActor.assumeIsolated {
+                    check(opened == (what == "rests"), "\(mode): " + (what == "rests" ? "a folder a drag rests on opens" : what == "leaves" ? "a folder the drag has left stays closed" : "a folder stays closed when the drag over it ends"))
+                    drag.draggingPasteboard.releaseGlobally()
+                    list.onOpenFolder = nil
+                    window.orderOut(nil)
+                    next()
+                }
+            }
+        }
+        next()
     }
 
     /// 24. a file brought from elsewhere and let go between two tiles raised an exception (issue 3800):

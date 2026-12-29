@@ -1393,6 +1393,35 @@ mod tests {
     }
 
     #[test]
+    fn reinstalling_while_alt_is_held_gives_the_rest_of_that_alt_tab_hold_to_windows() {
+        // Alt went down in a window whose hook/capture hid it from ours, so two beats later the watchdog reinstalls
+        // with Alt still held. A subsequent Tab in that same hold must stay with Windows' own switcher instead of
+        // opening ours on top of it.
+        let mut r = rig();
+        r.svc.set_wanted(false, true).unwrap();
+        r.svc.heartbeat(false);
+        r.probe.set(VK_LMENU, true);
+        r.clock.set(1_000 + MIN_GAP_MS + 10);
+        assert_eq!(r.svc.heartbeat(false), Beat::Fine);
+        r.clock.set(1_000 + MIN_GAP_MS + 260);
+        assert_eq!(r.svc.heartbeat(false), Beat::Reinstalled(Why::Disagreement));
+        let _ = wait_for(&r.got, 1);
+        r.got.lock().clear();
+        assert!(!r.svc.feed_mut().push_raw(VK_TAB, 0x0F, LLKHF_ALTDOWN, true), "Tab passes to Windows' switcher");
+        assert!(!r.svc.feed_mut().push_raw(VK_TAB, 0x0F, LLKHF_ALTDOWN, false));
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        assert!(r.got.lock().is_empty(), "our switcher must not open during the seeded Alt hold");
+        // Once Alt is released, the next fresh Alt+Tab is ours again.
+        r.probe.set(VK_LMENU, false);
+        assert!(!r.svc.feed_mut().push_raw(VK_LMENU, 0x38, 0, false));
+        r.probe.set(VK_LMENU, true);
+        assert!(!r.svc.feed_mut().push_raw(VK_LMENU, 0x38, LLKHF_ALTDOWN, true));
+        assert!(r.svc.feed_mut().push_raw(VK_TAB, 0x0F, LLKHF_ALTDOWN, true));
+        let posts = wait_for(&r.got, 1);
+        assert!(matches!(posts.as_slice(), [Posted::Chord { effect: crate::switcher::chord::Effect::Open { .. }, .. }]));
+    }
+
+    #[test]
     fn the_service_never_asks_for_the_real_hook_in_tests() {
         // The real service is constructed (nothing is installed by that) and dropped without a setting having been on.
         let svc = KeyService::system(Arc::new(|_: Posted| {}), true);

@@ -5533,7 +5533,7 @@ fn appearance(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         )),
         // (the style row is the heatmap's own, under its switch: it was a card beside it that did nothing with the heatmap off)
         (ag(AppearanceGroup::Files), {
-            let (pp, style, date) = (*p, s.heatmap_style, s.heatmap_date);
+            let (pp, style, date, dialogs) = (*p, s.heatmap_style, s.heatmap_date, s.heatmap_in_dialogs);
             toggle_expander(
                 "heatmap",
                 p,
@@ -5567,6 +5567,12 @@ fn appearance(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
                                 vec![(crate::settings::HeatDate::Latest, t!("En yenisi (değiştirme veya oluşturma)").into()), (crate::settings::HeatDate::Modified, t!("Yalnızca değiştirme tarihi").into())],
                                 |s, v| s.heatmap_date = v,
                             ),
+                        )),
+                        Kid::of(sub(
+                            &pp,
+                            t!("Aç ve Kaydet pencerelerinde de"),
+                            Some(t!("Kapalıyken bu pencerelerde öğeler renklenmez, seçili olanlar daha kolay görünür.")),
+                            sw("heatmap-dialogs", &pp, dialogs, |s, v| s.heatmap_in_dialogs = v),
                         )),
                     ]
                 },

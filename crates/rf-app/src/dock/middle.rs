@@ -1284,7 +1284,7 @@ impl MiddleIsland {
     /// Windows' volume mixer shows; the system's level is not touched. An app that has played nothing has no level: the icon says so and
     /// nothing is changed. The audio service is asked on a worker (`rf_win::appvolume`: a few milliseconds). With
     /// `dock_scroll_volume_overall` on, the wheel turns the system's overall volume instead, by the rule the volume symbol of the right
-    /// island follows, and the icon shows the system's new level (issue 3604).
+    /// island follows, and the icon shows the system's new level (issue 3604), unless HyperIsland shows it.
     fn item_scrolled(&mut self, ix: usize, ev: &ScrollEvent, cx: &mut Context<Self>) {
         if self.drag.is_some() {
             return;
@@ -1309,7 +1309,11 @@ impl MiddleIsland {
         let key = a.key.clone();
         let step = super::right::wheel_step(cx.try_global::<Settings>(), target == WheelTarget::Overall);
         if target == WheelTarget::Overall {
-            if let Some((volume, muted)) = super::right::turn_system_volume(notches, step) {
+            let island = cx.try_global::<Settings>().is_some_and(|s| s.dock_hyperisland);
+            // (HyperIsland's capsule already says the system's level, and the square covered the icon to say it again: issue 7632)
+            if let Some((volume, muted)) = super::right::turn_system_volume(notches, step)
+                && !island
+            {
                 self.volume_shown(key, Some(rf_win::appvolume::Level { volume, muted }), cx);
             }
             return;

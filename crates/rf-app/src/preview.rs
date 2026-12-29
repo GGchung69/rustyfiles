@@ -107,6 +107,10 @@ pub struct Preview {
     ql_box: std::cell::Cell<(f32, f32)>,
     /// Archive top level / shortcut target for the current target.
     extra: Option<(PathBuf, Extra)>,
+    /// The file list the pane follows: a click on a row of its Folder contents selects that item there (issue 4163).
+    folder: Option<WeakEntity<crate::folder_view::FolderView>>,
+    /// Which folders of the Folder contents tree are open, and the children read for them so far.
+    tree: FolderTree,
     _extra_task: Option<Task<()>>,
     /// Our own audio / video player for the current target (Media Foundation, in the host
     /// window): created on the first Play, never by just selecting a file.
@@ -294,6 +298,49 @@ enum Extra {
     Shortcut { target: String, args: String, dir: String },
 }
 
+/// The opened folders of the Folder contents tree: which are open, the children read for them, and the ones being read now.
+#[derive(Default)]
+struct FolderTree {
+    open: std::collections::HashSet<PathBuf>,
+    /// The rows read for a folder and how many items it has in all; None when it could not be read.
+    children: std::collections::HashMap<PathBuf, Option<(Vec<(String, bool, u64)>, usize)>>,
+    loading: std::collections::HashSet<PathBuf>,
+}
+
+/// One row of the Folder contents tree while it is drawn.
+struct FolderRow {
+    path: PathBuf,
+    name: String,
+    dir: bool,
+    size: u64,
+    depth: usize,
+    open: bool,
+    /// Not an item: a line about the folder above it (being read, unreadable, more items than the list holds).
+    note: bool,
+}
+
+/// The rows of `list` under `base`, with the children of every open folder in between.
+fn flatten_folder_rows(list: &[(String, bool, u64)], base: &Path, tree: &FolderTree, depth: usize, out: &mut Vec<FolderRow>) {
+    for (name, dir, size) in list {
+        let path = base.join(name);
+        let open = *dir && tree.open.contains(&path);
+        out.push(FolderRow { path: path.clone(), name: name.clone(), dir: *dir, size: *size, depth, open, note: false });
+        if open {
+            let note = match tree.children.get(&path) {
+                Some(Some((children, total))) => {
+                    flatten_folder_rows(children, &path, tree, depth + 1, out);
+                    (*total > children.len()).then(|| t!("ve {n} öğe daha").replace("{n}", &(total - children.len()).to_string()))
+                }
+                Some(None) => Some(t!("Klasör okunamadı").to_string()),
+                None => tree.loading.contains(&path).then(|| t!("Yükleniyor…").to_string()),
+            };
+            if let Some(name) = note {
+                out.push(FolderRow { path, name, dir: false, size: 0, depth: depth + 1, open: false, note: true });
+            }
+        }
+    }
+}
+
 /// What the pane lists of a folder: the items the file list would show (`shown`), folders first and by name, no more of them than an
 /// archive's list has, and how many there are.
 fn folder_rows(mut all: Vec<Entry>, shown: &rf_core::entry::Filter) -> (Vec<(String, bool, u64)>, usize) {
@@ -302,6 +349,37 @@ fn folder_rows(mut all: Vec<Entry>, shown: &rf_core::entry::Filter) -> (Vec<(Str
     all.sort_by(|a, b| b.is_dir().cmp(&a.is_dir()).then_with(|| rf_core::sort::natural_cmp(a.shown(), b.shown())));
     let total = all.len();
     (all.into_iter().take(LISTED).map(|e| (e.shown().to_string(), e.is_dir(), e.size)).collect(), total)
+}
+
+/// The file list's filter, for the folder contents the preview shows.
+fn folder_filter(s: &crate::settings::Settings) -> rf_core::entry::Filter {
+    rf_core::entry::Filter {
+        show_hidden: s.show_hidden,
+        show_system: s.show_system_files,
+        dot_hidden: !s.show_dot_files,
+        hide_names: crate::settings::hide_names(s),
+        ..Default::default()
+    }
+}
+
+/// What is in `path` as the file list shows it, for the preview's folder contents (issue 4163). `None` when it cannot be read.
+fn list_folder_rows(path: &Path, shown: &rf_core::entry::Filter, stopped: &dyn Fn() -> bool) -> Option<(Vec<(String, bool, u64)>, usize)> {
+    let mut all = Vec::new();
+    match crate::archive_view::split_inside(path) {
+        // a folder inside an archive is not on disk: the archive's own list has what is in it
+        Some((archive, _)) if crate::archive_view::password_gate(&archive).is_some() => return None,
+        Some((archive, inner)) => all = crate::archive_view::list_inside(&archive, &inner).ok()?,
+        // (a drive that is not there is left alone: on Linux listing one mounts it, which is for opening it)
+        None if !path.is_dir() => return None,
+        // (a folder that cannot be read has no list: opening it says why)
+        None => {
+            rf_win::list_dir(path, 512, stopped, &mut |b| all.extend(b)).ok()?;
+        }
+    }
+    if stopped() {
+        return None;
+    }
+    Some(folder_rows(all, shown))
 }
 
 /// The most rows of an archive's or a folder's list.
@@ -798,6 +876,8 @@ impl Preview {
             large: false,
             ql_box: Default::default(),
             extra: None,
+            folder: None,
+            tree: FolderTree::default(),
             _extra_task: None,
             player: None,
             resume: None,
@@ -1813,7 +1893,8 @@ impl Preview {
         self.refreshed = true;
     }
 
-    pub(crate) fn set_browsing_target(&mut self, target: Option<(PathBuf, Entry)>, _folder: &Entity<crate::folder_view::FolderView>, cx: &mut Context<Self>) {
+    pub(crate) fn set_browsing_target(&mut self, target: Option<(PathBuf, Entry)>, folder: &Entity<crate::folder_view::FolderView>, cx: &mut Context<Self>) {
+        self.folder = Some(folder.downgrade());
         #[cfg(windows)]
         let enabled = cx.global::<crate::settings::Settings>().preview_prefetch_jpeg && std::env::var_os("RUSTYFILES_NO_PREFETCH").is_none();
         #[cfg(windows)]
@@ -1828,7 +1909,7 @@ impl Preview {
                 if !(entry.ext.eq_ignore_ascii_case("jpg") || entry.ext.eq_ignore_ascii_case("jpeg"))
                     || path.starts_with(r"\") || crate::nav_touch::may_hold_archive(path)
                     || rf_win::ftp::is_remote(path) || rf_win::sftp::is_sftp(path) || entry.is_cloud_placeholder() { return None; }
-                let [before, after] = _folder.read(cx).photo_neighbours(path)?;
+                let [before, after] = folder.read(cx).photo_neighbours(path)?;
                 let backward = after.as_ref().is_some_and(|e| self.target.as_ref().is_some_and(|(old, _)| {
                     old.parent() == path.parent() && old.file_name() == Some(std::ffi::OsStr::new(&*e.name))
                 }));
@@ -1861,7 +1942,7 @@ impl Preview {
                 cx.notify();
                 return;
             }
-            TargetDecision::New => {}
+            TargetDecision::New => self.tree = FolderTree::default(),
         }
         self.histogram = None;
         // A video poster must not stand in for a document while its handler is being looked up.
@@ -1987,33 +2068,12 @@ impl Preview {
                 // selection goes on
                 let s = cx.global::<crate::settings::Settings>();
                 s.preview_folder_contents.then(|| {
-                    let shown = rf_core::entry::Filter {
-                        show_hidden: s.show_hidden,
-                        show_system: s.show_system_files,
-                        dot_hidden: !s.show_dot_files,
-                        hide_names: crate::settings::hide_names(s),
-                        ..Default::default()
-                    };
+                    let shown = folder_filter(s);
                     let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
                     self.contents_cancel = stop.clone();
                     cx.background_spawn(async move {
                         let stopped = || stop.load(std::sync::atomic::Ordering::Relaxed);
-                        let mut all = Vec::new();
-                        match crate::archive_view::split_inside(&p) {
-                            // a folder inside an archive is not on disk: the archive's own list has what is in it
-                            Some((archive, _)) if crate::archive_view::password_gate(&archive).is_some() => return None,
-                            Some((archive, inner)) => all = crate::archive_view::list_inside(&archive, &inner).ok()?,
-                            // (a drive that is not there is left alone: on Linux listing one mounts it, which is for opening it)
-                            None if !p.is_dir() => return None,
-                            // (a folder that cannot be read has no list: opening it says why)
-                            None => {
-                                rf_win::list_dir(&p, 512, &stopped, &mut |b| all.extend(b)).ok()?;
-                            }
-                        }
-                        if stopped() {
-                            return None;
-                        }
-                        let (rows, total) = folder_rows(all, &shown);
+                        let (rows, total) = list_folder_rows(&p, &shown, &stopped)?;
                         Some(Extra::Folder(rows, total))
                     })
                 })
@@ -2160,6 +2220,42 @@ impl Preview {
 }
 
 impl Preview {
+    /// Opens or closes a folder in the Folder contents tree; its children are read off the UI thread the first time.
+    fn toggle_folder_tree(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        if self.tree.open.remove(&path) {
+            // (a folder that could not be read is tried again when it is opened again)
+            if matches!(self.tree.children.get(&path), Some(None)) {
+                self.tree.children.remove(&path);
+            }
+            cx.notify();
+            return;
+        }
+        self.tree.open.insert(path.clone());
+        if self.tree.children.contains_key(&path) || self.tree.loading.contains(&path) {
+            cx.notify();
+            return;
+        }
+        self.tree.loading.insert(path.clone());
+        cx.notify();
+        let shown = folder_filter(cx.global::<crate::settings::Settings>());
+        let root = self.target.as_ref().map(|(p, _)| p.clone());
+        let p = path.clone();
+        let work = cx.background_spawn(async move { list_folder_rows(&p, &shown, &|| false) });
+        cx.spawn(async move |this, cx| {
+            let r = work.await;
+            let _ = this.update(cx, |v, cx| {
+                let still = v.target.as_ref().is_some_and(|(p, _)| root.as_deref() == Some(p.as_path()));
+                if !still {
+                    return;
+                }
+                v.tree.loading.remove(&path);
+                v.tree.children.insert(path, r);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     /// Walks `path` for the pane's folder size, on a background thread (the shared size cache); a newer target stops it.
     fn start_folder_size(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -2296,24 +2392,85 @@ fn read_text_head(path: &Path) -> Option<String> {
     Some(s.lines().take(400).collect::<Vec<_>>().join("\n"))
 }
 
-/// Archive contents / shortcut target block of the pane.
-fn render_extra(p: &Palette, x: &Extra) -> AnyElement {
-    render_extra_sized(p, x, false)
-}
-
-/// `tall`: the block fills the height of its box (the pane at the bottom) instead of stopping at 300 px.
-fn render_extra_sized(p: &Palette, x: &Extra, tall: bool) -> AnyElement {
+/// Archive contents / shortcut target block of the pane. A folder's rows select the item in the file list they came from.
+fn render_extra_sized(
+    p: &Palette,
+    x: &Extra,
+    folder: &Option<WeakEntity<crate::folder_view::FolderView>>,
+    tree: &FolderTree,
+    folder_path: &Path,
+    tall: bool,
+    cx: &mut Context<Preview>,
+) -> AnyElement {
     match x {
         Extra::Archive(list, total) | Extra::Folder(list, total) => {
             let title = if matches!(x, Extra::Folder(..)) { t!("Klasör içeriği") } else { t!("Arşiv içeriği") };
-            let rows = list.iter().map(|(name, dir, size)| {
+            // (an archive's items are not files on the disk: only a folder's rows open)
+            let following = matches!(x, Extra::Folder(..));
+            let flat: Vec<FolderRow> = if following {
+                let mut out = Vec::new();
+                flatten_folder_rows(list, folder_path, tree, 0, &mut out);
+                out
+            } else {
+                list.iter().map(|(name, dir, size)| FolderRow { path: folder_path.join(name), name: name.clone(), dir: *dir, size: *size, depth: 0, open: false, note: false }).collect()
+            };
+            let rows = flat.into_iter().enumerate().map(|(i, row)| {
+                let folder = folder.clone();
+                let row_path = row.path.clone();
+                let is_dir = row.dir;
+                let toggle_path = row.path.clone();
+                let chevron: AnyElement = if following && row.dir {
+                    div()
+                        .id(("pv-extra-toggle", i))
+                        .w(px(14.))
+                        .h(px(14.))
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(theme::RADIUS_SM)
+                        .cursor_pointer()
+                        .hover(|s| s.bg(p.pressed))
+                        .child(Icon::new(if row.open { L::ChevronDown } else { L::ChevronRight }).size(icon::XS).text_color(p.text_secondary))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.toggle_folder_tree(toggle_path.clone(), cx);
+                            }),
+                        )
+                        .into_any_element()
+                } else {
+                    div().w(px(14.)).flex_shrink_0().into_any_element()
+                };
                 h_flex()
+                    .id(("pv-extra-row", i))
+                    .pl(px(row.depth as f32 * 12.))
                     .gap_2()
                     .items_center()
                     .text_xs()
-                    .child(Icon::new(if *dir { L::Folder } else { L::File }).size(icon::XS).text_color(p.text_secondary))
-                    .child(crate::rtl::cut_name(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap(), crate::rtl::display_text(&name)))
-                    .children((!*dir).then(|| div().text_color(p.text_tertiary).child(format::size(*size))))
+                    .when(following && folder.is_some() && !row.note, |d| {
+                        d.cursor_pointer().hover(|s| s.bg(p.hover)).on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |_, ev: &MouseDownEvent, _, cx| {
+                                // (a single click stays: selecting the item would change the pane under the pointer
+                                // before the second click arrives)
+                                if ev.click_count >= 2
+                                    && let Some(folder) = folder.clone().and_then(|f| f.upgrade())
+                                {
+                                    folder.update(cx, |v, cx| v.open_preview_row(row_path.clone(), is_dir, cx));
+                                }
+                            }),
+                        )
+                    })
+                    // (an archive's list has nothing to open, and keeps its rows at the edge)
+                    .when(following, |d| d.child(chevron))
+                    .when(!row.note, |d| {
+                        d.child(Icon::new(if row.dir { L::Folder } else { L::File }).size(icon::XS).text_color(p.text_secondary))
+                            .child(crate::rtl::cut_name(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap(), crate::rtl::display_text(&row.name)))
+                            .children((!row.dir).then(|| div().text_color(p.text_tertiary).child(format::size(row.size))))
+                    })
+                    .when(row.note, |d| d.child(div().flex_1().min_w_0().text_color(p.text_tertiary).child(row.name)))
             });
             v_flex()
                 .id("pv-archive")
@@ -2675,7 +2832,7 @@ impl Preview {
         }
         if let Some((xp, x)) = &self.extra {
             if *xp == path {
-                col = col.child(render_extra(&p, x));
+                col = col.child(render_extra_sized(&p, x, &self.folder, &self.tree, &path, false, cx));
             }
         }
 
@@ -3034,6 +3191,38 @@ mod tests {
         assert_eq!((rows.len(), total), (super::LISTED, 500), "the count is of all of them");
         assert_eq!(super::folder_rows(Vec::new(), &Filter::default()).1, 0);
         assert!(!crate::settings::Settings::default().preview_folder_contents, "off by default");
+    }
+
+    #[test]
+    fn an_open_folder_shows_its_children_and_a_collapsed_one_hides_them() {
+        use super::{FolderTree, flatten_folder_rows};
+        let base = Path::new(r"C:\Work\Photos");
+        let list = vec![("Sub".to_string(), true, 0), ("a.txt".to_string(), false, 3)];
+        let open = base.join("Sub");
+        let tree = FolderTree {
+            open: [open.clone()].into_iter().collect(),
+            children: [(open.clone(), Some((vec![("b.txt".to_string(), false, 5)], 1)))].into_iter().collect(),
+            ..Default::default()
+        };
+        let mut rows = Vec::new();
+        flatten_folder_rows(&list, base, &tree, 0, &mut rows);
+        let seen: Vec<(&str, usize, bool)> = rows.iter().map(|r| (r.name.as_str(), r.depth, r.open)).collect();
+        assert_eq!(seen, [("Sub", 0, true), ("b.txt", 1, false), ("a.txt", 0, false)]);
+        assert!(rows.iter().all(|r| !r.note));
+
+        // more items than the list holds, and a folder that cannot be read: a line under the folder says so
+        for (read, lines) in [(Some((vec![("b.txt".to_string(), false, 5)], 9)), 4), (None, 3)] {
+            let tree = FolderTree { open: tree.open.clone(), children: [(open.clone(), read)].into_iter().collect(), ..Default::default() };
+            let mut rows = Vec::new();
+            flatten_folder_rows(&list, base, &tree, 0, &mut rows);
+            assert_eq!(rows.len(), lines);
+            assert!(rows[lines - 2].note && rows[lines - 2].depth == 1);
+        }
+
+        let closed = FolderTree { children: tree.children.clone(), ..Default::default() };
+        let mut rows = Vec::new();
+        flatten_folder_rows(&list, base, &closed, 0, &mut rows);
+        assert_eq!(rows.len(), 2, "a closed folder's children are not listed");
     }
 
     /// A size under one unit is said once (the hover card showed "14 bytes (14 bytes)").

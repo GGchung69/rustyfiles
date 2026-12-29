@@ -589,6 +589,7 @@ pub(crate) const PLACEMENT: &[Place] = {
     p("heatmap", Some(FilesView), Top),
     p("heatmap_style", Some(FilesView), Child),
     p("heatmap_date", Some(FilesView), Child),
+    p("heatmap_in_dialogs", Some(FilesView), Child),
     // 1.4 files/layout
     p("sync_layout", Some(FilesLayout), Top),
     p("default_view", Some(FilesLayout), Top),
@@ -1428,6 +1429,7 @@ pub(crate) const LABELS: &[(&str, &str, Shown)] = &[
     ("heatmap", "Son değişiklikler ısı haritası", Shown::Switch),
     ("heatmap_style", "Isı haritası stili", Shown::Name),
     ("heatmap_date", "Isı haritası tarihi", Shown::Name),
+    ("heatmap_in_dialogs", "Aç ve Kaydet pencerelerinde de", Shown::Switch),
     ("hide_shortcut_arrows", "Kısayol oklarını gizle", Shown::Switch),
     ("hide_shortcut_extensions", "Kısayol uzantılarını gizle", Shown::Switch),
     ("list_thumbnails", "Liste düzeninde de", Shown::Switch),
@@ -1787,7 +1789,11 @@ pub(crate) fn value_words(field: &str, s: &Settings) -> Option<String> {
 /// words stand only in its own control.
 fn said(field: &str, s: &Settings) -> Option<String> {
     use crate::i18n::pct;
-    use crate::settings::{BackdropPref, FerryVisibility, ThemePref};
+    use crate::settings::{
+        AnimPref, BackdropPref, DatePref, FerryVisibility, FolderAnimPref, GridLines, HeatDate, HeatStyle, InactiveTabStyle,
+        LastTabClose, LayoutDirection, NewTabOpens, PlainDrag, SidebarRecyclePlace, SizeUnit, StartupPref, ThemePref, TransferProgress,
+    };
+    use rf_core::previewpane::PreviewPos;
     use rf_core::thumbcache;
     let or = |text: &str, none: &str| if text.trim().is_empty() { none.to_string() } else { text.to_string() };
     let after = |hours: u32| match hours {
@@ -1878,6 +1884,100 @@ fn said(field: &str, s: &Settings) -> Option<String> {
             FerryVisibility::Trusted => t!("Yalnız güvenilir cihazlar").to_string(),
             FerryVisibility::Everyone => t!("Herkes (10 dakika)").to_string(),
         },
+        "date_format" => match s.date_format {
+            DatePref::Application => t!("Göreli (“5 dakika önce”)").to_string(),
+            DatePref::System if cfg!(target_os = "linux") => t!("Sistemin").to_string(),
+            DatePref::System => t!("Windows'unki").to_string(),
+            DatePref::Universal => t!("Evrensel (2026-11-05 13:45)").to_string(),
+        },
+        "animations" => match s.animations {
+            AnimPref::System => t!("Windows ayarına uy").to_string(),
+            AnimPref::On => t!("Açık").to_string(),
+            AnimPref::Off => t!("Kapalı").to_string(),
+        },
+        "folder_animations" => match s.folder_animations {
+            FolderAnimPref::Off => t!("Kapalı").to_string(),
+            FolderAnimPref::Auto => t!("Otomatik (WinUI)").to_string(),
+            FolderAnimPref::BottomToTop => t!("Alttan üste").to_string(),
+            FolderAnimPref::TopToBottom => t!("Üstten alta").to_string(),
+            FolderAnimPref::RightToLeft => t!("Sağdan sola").to_string(),
+            FolderAnimPref::LeftToRight => t!("Soldan sağa").to_string(),
+        },
+        "layout_direction" => match s.layout_direction {
+            LayoutDirection::Auto => t!("Otomatik").to_string(),
+            LayoutDirection::Ltr => t!("Soldan sağa").to_string(),
+            LayoutDirection::Rtl => t!("Sağdan sola").to_string(),
+        },
+        "inactive_tab_style" => match s.inactive_tab_style {
+            InactiveTabStyle::Off => t!("Kapalı").to_string(),
+            InactiveTabStyle::Dividers => t!("Ayırıcı çizgiler").to_string(),
+            InactiveTabStyle::ThickDividers => t!("Kalın ayırıcılar").to_string(),
+            InactiveTabStyle::Outlines => t!("İnce çerçeve").to_string(),
+            InactiveTabStyle::Pills => t!("Yumuşak dolgu").to_string(),
+        },
+        "grid_lines" => match s.grid_lines {
+            GridLines::Off => t!("Yok").to_string(),
+            GridLines::Horizontal => t!("Yatay").to_string(),
+            GridLines::Vertical => t!("Dikey").to_string(),
+            GridLines::Both => t!("İkisi de").to_string(),
+        },
+        "size_column_unit" => match s.size_column_unit {
+            SizeUnit::Auto => t!("Otomatik").to_string(),
+            SizeUnit::Bytes => t!("Bayt").to_string(),
+            SizeUnit::Kb => rf_core::format::unit_name(1).to_string(),
+            SizeUnit::Mb => rf_core::format::unit_name(2).to_string(),
+            SizeUnit::Gb => rf_core::format::unit_name(3).to_string(),
+        },
+        "heatmap_style" => match s.heatmap_style {
+            HeatStyle::Row => t!("Tüm satır").to_string(),
+            HeatStyle::Column => t!("Yaş sütunu").to_string(),
+        },
+        "heatmap_date" => match s.heatmap_date {
+            HeatDate::Latest => t!("En yenisi (değiştirme veya oluşturma)").to_string(),
+            HeatDate::Modified => t!("Yalnızca değiştirme tarihi").to_string(),
+        },
+        "preview_position" => match s.preview_position {
+            PreviewPos::Right => t!("Sağda").to_string(),
+            PreviewPos::Bottom => t!("Altta").to_string(),
+        },
+        "sidebar_recycle_place" => match s.sidebar_recycle_place {
+            SidebarRecyclePlace::Bottom => t!("En altta").to_string(),
+            SidebarRecyclePlace::List => t!("Listede").to_string(),
+            SidebarRecyclePlace::Pinned => t!("Sabitlenenlerde").to_string(),
+        },
+        "transfer_progress" => match s.transfer_progress {
+            TransferProgress::StatusBar => t!("Durum çubuğu").to_string(),
+            TransferProgress::FloatingCard => t!("Yüzen kart").to_string(),
+            TransferProgress::StatusCenter => t!("Yalnız Durum Merkezi").to_string(),
+        },
+        "startup" => match s.startup {
+            StartupPref::Continue => t!("Kaldığınız yerden devam edin").to_string(),
+            StartupPref::NewTab => t!("Yeni sekme aç").to_string(),
+            StartupPref::Pages => t!("Belirli sayfaları aç").to_string(),
+        },
+        "new_tab_opens" => match s.new_tab_opens {
+            NewTabOpens::Home => t!("Ana sayfa").to_string(),
+            NewTabOpens::Current => t!("Açık olan klasör").to_string(),
+            NewTabOpens::Folder => t!("Seçtiğim klasör").to_string(),
+        },
+        "last_tab_close" => match s.last_tab_close {
+            LastTabClose::Window => t!("Pencereyi kapat").to_string(),
+            LastTabClose::Home => t!("Ana sayfaya dön").to_string(),
+        },
+        "plain_drag" => match s.plain_drag {
+            PlainDrag::Auto => t!("Windows gibi: aynı sürücüde taşı, başka sürücüye kopyala").to_string(),
+            PlainDrag::Move => t!("Her zaman taşı").to_string(),
+            PlainDrag::Copy => t!("Her zaman kopyala").to_string(),
+        },
+        "decimal_sizes" | "binary_prefixes" => {
+            if s.decimal_sizes {
+                t!("1 KB = 1000 bayt").to_string()
+            } else if s.binary_prefixes {
+                t!("1 KiB = 1024 bayt").to_string()
+            } else {
+                t!("1 KB = 1024 bayt").to_string()
+            }
+        }
         _ => return None,
     })
 }

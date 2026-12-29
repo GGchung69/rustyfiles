@@ -1149,6 +1149,21 @@ fn sync_name(ws: &Workspace, s: &PickSession, window: &mut Window, cx: &mut App)
     s.name.update(cx, |st, cx| st.set_value(text, window, cx));
 }
 
+/// Changing type on Home can hide some or all checked files. Update the suggested names only if the user kept them.
+fn recent_name_after_type_change(ws: &Workspace, window: &mut Window, cx: &mut App) {
+    let Some(s) = ws.picker() else { return };
+    if s.req.mode != Mode::Open || s.last_selection.borrow().is_empty() || !matches!(ws.active_view().read(cx).location(), Location::Home) {
+        return;
+    }
+    let files: Vec<_> = selection(ws, cx).into_iter().filter(|(_, dir)| !dir).map(|(path, _)| path).collect();
+    if files.len() < s.last_selection.borrow().len() {
+        let previous = s.last_selection.replace(files.clone());
+        if s.name.read(cx).value().as_str() == names_text(&previous) {
+            s.name.update(cx, |st, cx| st.set_value(names_text(&files), window, cx));
+        }
+    }
+}
+
 fn finish(ws: &mut Workspace, paths: Vec<PathBuf>, window: &mut Window, cx: &mut App) {
     if let Some(s) = ws.picker() {
         let key = app_key(&s.req);
@@ -1472,7 +1487,10 @@ pub(crate) fn footer(ws: &mut Workspace, s: &Rc<PickSession>, p: &Palette, strip
                     let me = me.clone();
                     crate::select_box::Choice::new(f.name.clone(), sel == i as u32 + 1, move |window, cx| {
                         if let Some(ws) = me.upgrade() {
-                            ws.update(cx, |ws, cx| ws.set_pick_filter(i as u32 + 1, window, cx));
+                            ws.update(cx, |ws, cx| {
+                                ws.set_pick_filter(i as u32 + 1, window, cx);
+                                recent_name_after_type_change(ws, window, cx);
+                            });
                         }
                     })
                 })

@@ -1881,6 +1881,8 @@ pub struct Settings {
     /// Which date the heatmap colors by: later of modified and created (default) or modified only (issue 6503).
     #[serde(default)]
     pub heatmap_date: HeatDate,
+    /// The tint also in Open and Save windows, where a tinted tile was taken for a selected one (issue 7623). On, as it always was.
+    pub heatmap_in_dialogs: bool,
     /// Lines of a name under a tile in the grid (2 to 4; issue 452: two cut long names short). The row grows by a line each.
     pub tile_name_lines: u8,
     /// A line with the size under each tile's name in the grid (off; discussion 529: Cards show it, the grid did not). A folder's
@@ -3340,6 +3342,7 @@ impl Default for Settings {
             heatmap: false,
             heatmap_style: HeatStyle::Row,
             heatmap_date: HeatDate::Latest,
+            heatmap_in_dialogs: true,
             tile_name_lines: 2,
             tile_size_line: false,
             grid_fill_width: false,
