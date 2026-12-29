@@ -1,4 +1,4 @@
-﻿//! The middle island, the dock itself: the apps pinned to the Windows taskbar in the taskbar's order, then the other running apps,
+//! The middle island, the dock itself: the apps pinned to the Windows taskbar in the taskbar's order, then the other running apps,
 //! a thin separator, the Recycle Bin and the Downloads folder. Icons are 44 px at rest. With the pointer over the dock they grow like
 //! the Mac's dock (`rf_win::dock::magnify`): by a smooth bell of the distance from the pointer to each icon's rest centre, up to 1.55
 //! times for the one under it (a setting: off / subtle 1.25 / full 1.55), standing on one baseline so they grow UP, over the glass's top
@@ -947,7 +947,7 @@ impl MiddleIsland {
         let at_once = cx.try_global::<Settings>().is_some_and(|s| s.dock_gap_click_at_once);
         self.gap_pressed = !at_once && self.press_at.is_none() && super::empty::in_gap(self.last_glass, &self.last_icons, point);
         let rooms = self.press_at.is_none() && !(self.gap_pressed && clicks > 1);
-        let edge_ix = if rooms { super::empty::cell_owner(&self.last_icons, point, self.last_glass[1], self.last_edge) } else { None };
+        let edge_ix = if rooms { super::empty::row_target(&self.last_icons, point, self.last_glass[1], self.last_edge) } else { None };
         self.edge_pressed_ix = edge_ix;
         if let Some(ix) = edge_ix {
             self.item_pressed(ix, raw_at, cx);
@@ -971,7 +971,7 @@ impl MiddleIsland {
         let at = self.on_dock_axes(at, cx);
         let k = host::size_on(self.mon, cx);
         let point = (f32::from(at.x) / k, f32::from(at.y) / k);
-        let edge_release = if self.over_leading(point.0) { None } else { super::empty::cell_owner(&self.last_icons, point, self.last_glass[1], self.last_edge) };
+        let edge_release = if self.over_leading(point.0) { None } else { super::empty::row_target(&self.last_icons, point, self.last_glass[1], self.last_edge) };
         let edge_down = self.edge_pressed_ix.take().or_else(|| {
             edge_release.filter(|ix| self.press_at.is_some_and(|(pressed_ix, _, _)| pressed_ix == *ix))
         });
@@ -1471,7 +1471,7 @@ impl MiddleIsland {
         // the icon's: its menu
         if super::empty::in_gap(self.last_glass, &self.last_icons, point) {
             open_glass(self, cx);
-        } else if let Some(ix) = super::empty::cell_owner(&self.last_icons, point, self.last_glass[1], self.last_edge) {
+        } else if let Some(ix) = super::empty::row_target(&self.last_icons, point, self.last_glass[1], self.last_edge) {
             self.right_click(ix, cx);
         } else if super::empty::middle_is_empty(self.last_glass, &self.last_icons, point) {
             open_glass(self, cx);
@@ -1882,7 +1882,7 @@ impl MiddleIsland {
         if self.over_leading(point.0) {
             return;
         }
-        if let Some(ix) = super::empty::cell_owner(&self.last_icons, point, self.last_glass[1], self.last_edge) {
+        if let Some(ix) = super::empty::row_target(&self.last_icons, point, self.last_glass[1], self.last_edge) {
             self.middle_click(ix, cx);
         }
     }
