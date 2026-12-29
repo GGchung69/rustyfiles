@@ -128,25 +128,68 @@ pub(crate) fn parse_kde_favorites(text: &str) -> Vec<String> {
     out
 }
 
-/// The desktop's favourites as the running desktop records them: GNOME's `gsettings` list first, else KDE's `kdeglobals`.
+// Read just the launchers owned by a Plasma task manager. Other applets in
+// this file use the same key. An explicitly empty list is a choice (#4875).
+fn plasma_launchers(text: &str, defaults: &std::collections::HashMap<String, Vec<String>>) -> Option<Vec<String>> {
+    let mut tasks = HashSet::new();
+    let mut lists = Vec::new();
+    let mut group = "";
+    for line in text.lines().map(str::trim) {
+        if line.starts_with('[') {
+            group = line;
+        } else if let Some((key, value)) = line.split_once('=') {
+            match (key.trim(), value.trim()) {
+                ("plugin", "org.kde.plasma.icontasks" | "org.kde.plasma.taskmanager") => { tasks.insert(group); }
+                ("launchers", value) => {
+                    if let Some(applet) = group.strip_suffix("[Configuration][General]") {
+                        lists.push((applet, value));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut pins = Vec::new();
+    let mut found = false;
+    for (applet, value) in lists {
+        if !tasks.contains(applet) { continue; }
+        found = true;
+        for item in value.split(',').map(str::trim) {
+            let id = match item {
+                "preferred://browser" => defaults.get("x-scheme-handler/https").or_else(|| defaults.get("text/html")),
+                "preferred://filemanager" => defaults.get("inode/directory"),
+                "preferred://mailer" => defaults.get("x-scheme-handler/mailto"),
+                _ => None,
+            }.and_then(|ids| ids.first().map(String::as_str)).or_else(|| item.strip_prefix("applications:"));
+            if let Some(id) = id.filter(|id| ownpins::is_desktop_id(Path::new(id)))
+                && !pins.iter().any(|p| p == id)
+            {
+                pins.push(id.to_owned());
+            }
+        }
+    }
+    found.then_some(pins)
+}
+
+fn kde_favorites() -> Vec<String> {
+    let Some(cfg) = dirs::config_dir() else { return Vec::new() };
+    if let Ok(text) = std::fs::read_to_string(cfg.join("plasma-org.kde.plasma.desktop-appletsrc"))
+        && let Some(ids) = plasma_launchers(&text, &crate::openwith::MimeApps::desktop_defaults())
+    {
+        return ids;
+    }
+    std::fs::read_to_string(cfg.join("kdeglobals")).map(|s| parse_kde_kdeglobals(&s)).unwrap_or_default()
+}
+
+/// GNOME's schema may be installed even in a Plasma session.
 fn desktop_favorites() -> Vec<String> {
+    if crate::kio::on_kde() { return kde_favorites(); }
     if let Ok(out) = std::process::Command::new("gsettings").args(["get", "org.gnome.shell", "favorite-apps"]).output()
         && out.status.success()
     {
-        let list = parse_gnome_favorites(&String::from_utf8_lossy(&out.stdout));
-        if !list.is_empty() {
-            return list;
-        }
+        return parse_gnome_favorites(&String::from_utf8_lossy(&out.stdout));
     }
-    if let Some(cfg) = dirs::config_dir()
-        && let Ok(text) = std::fs::read_to_string(cfg.join("kdeglobals"))
-    {
-        let list = parse_kde_kdeglobals(&text);
-        if !list.is_empty() {
-            return list;
-        }
-    }
-    Vec::new()
+    kde_favorites()
 }
 
 /// The `[Favorites]` value in a KDE `kdeglobals` file.
@@ -210,7 +253,9 @@ fn read_pins_in(config_dir: &Path) -> Option<Vec<PinnedApp>> {
         ownpins::Loaded::Found(file) => Some(file.pins.iter().map(OwnPin::to_pinned).collect()),
         ownpins::Loaded::Unreadable => None,
         ownpins::Loaded::Absent => {
-            let apps = crate::apps::list().unwrap_or_default();
+            // Favourites are explicit ids. NoDisplay applications can be pinned too.
+            let apps: Vec<_> = crate::apps::details().unwrap_or_default().into_iter()
+                .map(|app| crate::apps::App { id: app.id, name: app.name }).collect();
             Some(seed_pins_in(config_dir, &desktop_favorites(), &apps))
         }
     }
@@ -296,6 +341,23 @@ mod tests {
             parse_kde_kdeglobals("[General]\nfoo=bar\n[Favorites]\nApplicationLauncherFavorites=applications:dolphin.desktop,applications:firefox.desktop\n"),
             ["dolphin.desktop", "firefox.desktop"]
         );
+    }
+
+    #[test]
+    fn plasma_import_preserves_panel_order_and_an_empty_panel() {
+        let defaults = std::collections::HashMap::from([
+            ("x-scheme-handler/https".into(), vec!["firefox.desktop".into()]),
+            ("inode/directory".into(), vec!["org.kde.dolphin.desktop".into()]),
+        ]);
+        let header = "[Containments][1][Applets][2]\nplugin=org.kde.plasma.icontasks\n\
+            [Containments][1][Applets][2][Configuration][General]\nlaunchers=";
+        let other = "[Containments][1][Applets][3][Configuration][General]\nlaunchers=applications:other.desktop\n";
+        assert_eq!(plasma_launchers(other, &defaults), None);
+        assert_eq!(plasma_launchers(header, &defaults), Some(Vec::new()));
+        let text = format!("{other}{header}preferred://filemanager,applications:org.kde.kate.desktop,\
+            preferred://browser,applications:firefox.desktop,applications:../bad.desktop");
+        assert_eq!(plasma_launchers(&text, &defaults).unwrap(),
+            ["org.kde.dolphin.desktop", "org.kde.kate.desktop", "firefox.desktop"]);
     }
 
     #[test]
