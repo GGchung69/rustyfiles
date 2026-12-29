@@ -111,6 +111,7 @@ fn run_silent(args: &[&str]) -> bool {
 }
 
 mod wireless;
+mod bluez;
 
 pub mod radio {
     /// A radio the machine can switch.
@@ -142,14 +143,14 @@ pub mod radio {
     pub fn read_once(kind: Kind) -> Option<Power> {
         match kind {
             Kind::WiFi => super::wireless::power(),
-            Kind::Bluetooth => None,
+            Kind::Bluetooth => super::bluez::power(),
         }
     }
 
     pub fn set(kind: Kind, on: bool) {
         std::thread::spawn(move || match kind {
             Kind::WiFi => super::wireless::enable(on),
-            Kind::Bluetooth => (),
+            Kind::Bluetooth => super::bluez::enable(on),
         });
     }
 }
@@ -607,14 +608,16 @@ pub mod bluetooth {
         Background,
     }
 
-    pub fn subscribe(_callback: impl Fn(&BluetoothSnapshot) + Send + Sync + 'static) -> Subscription {
-        Subscription::none()
+    pub fn subscribe(callback: impl Fn(&BluetoothSnapshot) + Send + Sync + 'static) -> Subscription {
+        subscribe_paced(Pace::Panel, callback)
     }
-    pub fn subscribe_paced(_pace: Pace, _callback: impl Fn(&BluetoothSnapshot) + Send + Sync + 'static) -> Subscription {
-        Subscription::none()
+    pub fn subscribe_paced(pace: Pace, callback: impl Fn(&BluetoothSnapshot) + Send + Sync + 'static) -> Subscription {
+        Subscription::poll(move |s: &BluetoothSnapshot| {
+            std::time::Duration::from_secs(if !s.available { 15 } else if pace == Pace::Panel { 2 } else { 8 })
+        }, read_once, callback)
     }
     pub fn read_once() -> BluetoothSnapshot {
-        BluetoothSnapshot::default()
+        super::bluez::read()
     }
     pub fn devices_of(paired: Vec<String>, connected: &[String]) -> Vec<Device> {
         let mut out: Vec<Device> = connected.iter().map(|n| Device { name: n.clone(), connected: true, ..Default::default() }).collect();
@@ -636,23 +639,28 @@ pub mod btaudio {
     }
 
     pub fn sounds() -> Vec<Sound> {
-        Vec::new()
+        super::bluez::read().devices.into_iter().filter(|d| d.audio)
+            .filter_map(|d| Some(Sound { address: d.address?, name: d.name, connected: d.connected })).collect()
     }
     pub fn battery_levels() -> Vec<(String, u8)> {
-        Vec::new()
+        super::bluez::read().devices.into_iter().filter(|d| d.connected)
+            .filter_map(|d| Some((d.address?, d.battery?))).collect()
     }
     pub fn adapter_present() -> bool {
-        false
+        super::bluez::power().is_some()
     }
-    /// Connects or lets go a Bluetooth sound device. Not supported on Linux in stage 1.
-    pub fn set_connected(_address: &str, _connect: bool) -> Result<usize, String> {
-        Err("not supported on Linux yet".into())
+    pub fn set_connected(address: &str, connect: bool) -> Result<usize, String> {
+        super::bluez::connect(address, connect)
     }
-    pub fn sound_links(_ends: &[Sound]) -> Vec<(String, bool, bool)> {
-        Vec::new()
+    pub fn sound_links(ends: &[Sound]) -> Vec<(String, bool, bool)> {
+        // Device1.Connected alone does not identify the active profile.
+        audio_of(ends).into_iter().map(|a| (a, false, false)).collect()
     }
-    pub fn audio_of(_ends: &[Sound]) -> Vec<String> {
-        Vec::new()
+    pub fn audio_of(ends: &[Sound]) -> Vec<String> {
+        let mut addresses: Vec<_> = ends.iter().map(|d| d.address.clone()).collect();
+        addresses.sort_unstable();
+        addresses.dedup();
+        addresses
     }
 }
 

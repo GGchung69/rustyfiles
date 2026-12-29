@@ -2291,7 +2291,9 @@ impl CcView {
                 }
             }
         }
-        rows.push(self.detail_link("cc-bt-settings", t!("Bluetooth ayarları"), "ms-settings:bluetooth", look, cx));
+        if detail_link_available(Detail::Bluetooth) {
+            rows.push(self.detail_link("cc-bt-settings", t!("Bluetooth ayarları"), "ms-settings:bluetooth", look, cx));
+        }
         (self.detail_head("Bluetooth".into(), Some((RadioKind::Bluetooth, b.power)), look, cx), rows)
     }
 
@@ -2539,6 +2541,7 @@ fn detail_link_available(detail: Detail) -> bool {
         Detail::Outputs | Detail::Inputs => rf_win::dock::desktop::has_page("ms-settings:sound"),
         Detail::Network => rf_win::dock::desktop::has_page("ms-settings:network"),
         Detail::Wifi => rf_win::dock::desktop::has_page("ms-settings:network-wifi"),
+        Detail::Bluetooth => rf_win::dock::desktop::has_page("ms-settings:bluetooth"),
         _ => true,
     }
     #[cfg(not(target_os = "linux"))]
