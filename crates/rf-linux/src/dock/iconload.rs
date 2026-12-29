@@ -140,6 +140,7 @@ pub fn watch_icons(changed: impl Fn() + Send + Sync + Clone + 'static) -> Vec<cr
             if let Ok(watch) = watch_dir_changes(&config.join(dir), delay, move |batch| {
                 if batch.rescan || batch.names.iter().any(|name| name == file) {
                     *SESSION_THEME.lock().unwrap_or_else(|p| p.into_inner()) = None;
+                    crate::accent::refresh_dock();
                     notify();
                 }
             }) {
@@ -147,6 +148,16 @@ pub fn watch_icons(changed: impl Fn() + Send + Sync + Clone + 'static) -> Vec<cr
             }
         }
     }
+    if let Some(wal) = dirs::home_dir().map(|dir| dir.join(".cache/wal"))
+        && let Ok(watch) = watch_dir_changes(&wal, delay, |batch| {
+            if batch.rescan || batch.names.iter().any(|name| name == "colors.json") {
+                crate::accent::refresh_dock();
+            }
+        })
+    {
+        watches.push(watch);
+    }
+    crate::accent::refresh_dock();
     for dir in [dirs::data_dir().map(|d| d.join("icons")), dirs::home_dir().map(|d| d.join(".icons")),
                 dirs::data_dir().map(|d| d.join("pixmaps"))].into_iter().flatten() {
         if let Ok(watch) = watch_dir_tree(&dir, delay, changed.clone()) {

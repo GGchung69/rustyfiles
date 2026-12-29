@@ -22,6 +22,7 @@ fn first(paths: &[PathBuf], programs: &[&str]) -> Option<PathBuf> {
 }
 
 pub fn prepare() {
+    crate::accent::prepare_dock();
     TOOLS.get_or_init(|| {
         let paths: Vec<_> = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()).filter(|p| p.is_absolute()).collect();
         let kde = crate::kio::on_kde();

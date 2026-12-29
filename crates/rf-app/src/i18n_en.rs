@@ -2544,6 +2544,7 @@ pub const EN: &[(&str, &str)] = &[
     ("rustyfiles Başlat menüsünü kullan", "Use the rustyfiles Start menu"),
     ("Dock'taki logo ve arama alanı Windows'un Başlat menüsü yerine rustyfiles'ın kendi panelini açar. Kapalıyken Windows'un Başlat menüsü ve hızlı arama açılır.", "The dock's logo and search field open the rustyfiles Start panel instead of Windows' Start menu. When off, Windows' Start menu and the quick search open."),
     ("rustyfiles denetim merkezini kullan", "Use the rustyfiles control centre"),
+    ("Ağ, ses ve pil simgeleri rustyfiles panelini açar. Kapalıyken varsa masaüstünün ilgili ayarlar sayfası açılır.", "The network, sound and battery icons open the rustyfiles panel. When off, they open the corresponding desktop settings page if available."),
     ("Dock'taki ağ ve ses simgeleri Windows'un hızlı ayarları yerine rustyfiles'ın panelini açar: ses, ağ, Bluetooth, şimdi çalan, parlaklık. Kapalıyken Windows'un hızlı ayarları açılır.", "The dock's network and volume symbols open the rustyfiles panel instead of Windows' quick settings: sound, network, Bluetooth, now playing, brightness. When off, Windows' quick settings open."),
     ("Harici monitörlerin parlaklığı", "Brightness of external monitors"),
     ("Denetim merkezinde her harici monitör için bir parlaklık kaydırıcısı gösterir. Panel açılınca bir monitör kararıyor ya da bağlantısı kopup geliyorsa bunu kapatın.", "Shows a brightness slider for each external monitor in the control centre. Turn it off if a monitor goes black or reconnects when the panel opens."),

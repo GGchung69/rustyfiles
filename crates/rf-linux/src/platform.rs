@@ -94,19 +94,21 @@ pub mod accent {
         })
     }
 
+    fn gnome_colors() -> (Option<u32>, Option<bool>) {
+        let ask = |key: &str| {
+            std::process::Command::new("gsettings").args(["get", "org.gnome.desktop.interface", key]).stderr(std::process::Stdio::null()).output().ok()
+                .filter(|o| o.status.success()).map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        };
+        (ask("accent-color").and_then(|n| gnome_named(&n)), ask("color-scheme").map(|s| s.contains("dark")))
+    }
+
     fn gnome() -> (Option<u32>, Option<bool>) {
         if let Some(v) = GNOME.get() {
             return *v;
         }
         if !ASKED.swap(true, Ordering::Relaxed) {
             std::thread::spawn(|| {
-                let ask = |key: &str| {
-                    std::process::Command::new("gsettings").args(["get", "org.gnome.desktop.interface", key]).stderr(std::process::Stdio::null()).output().ok()
-                        .filter(|o| o.status.success()).map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-                };
-                let accent = ask("accent-color").and_then(|n| gnome_named(&n));
-                let dark = ask("color-scheme").map(|s| s.contains("dark"));
-                let _ = GNOME.set((accent, dark));
+                let _ = GNOME.set(gnome_colors());
             });
         }
         (None, None)
@@ -126,7 +128,35 @@ pub mod accent {
     /// it showed only once the 3 s were over).
     pub fn forget() { *LAST.lock() = None; }
 
+    // The dock lives through theme changes (#4875). Its watcher reads the
+    // palette on a worker so repainting an island never runs a desktop tool.
+    static DOCK: parking_lot::Mutex<Option<(Option<u32>, bool)>> = parking_lot::Mutex::new(None);
+
+    pub(crate) fn prepare_dock() {
+        *DOCK.lock() = Some((None, true));
+    }
+
+    pub(crate) fn refresh_dock() {
+        let kde = crate::kio::on_kde();
+        let gnome = std::env::var("XDG_CURRENT_DESKTOP").is_ok_and(|d| d.split(':').any(|s| s.eq_ignore_ascii_case("GNOME")));
+        let colors = if kde {
+            let accent = kde_value("General", "AccentColor").and_then(|v| rgb_of(&v));
+            let dark = kde_value("Colors:Window", "BackgroundNormal").and_then(|v| rgb_of(&v)).map(|c| luminance(c) < 0.5);
+            (accent, dark)
+        } else if !gnome && let Some((color, dark)) = pywal() {
+            (Some(color), Some(dark))
+        } else {
+            gnome_colors()
+        };
+        let dark = colors.1.unwrap_or_else(|| std::env::var("GTK_THEME").map_or(true, |t| t.to_ascii_lowercase().contains("dark")));
+        let changed = DOCK.lock().replace((colors.0, dark)) != Some((colors.0, dark));
+        if changed {
+            crate::dock::system::notify(crate::dock::system::SystemEvent::ThemeChanged);
+        }
+    }
+
     fn desktop() -> (Option<u32>, bool) {
+        if let Some(palette) = *DOCK.lock() { return palette; }
         let mut last = LAST.lock();
         let gnome_now = GNOME.get().is_some();
         if let Some((at, a, d, had_gnome)) = *last {

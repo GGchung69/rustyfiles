@@ -195,7 +195,7 @@ pub(crate) fn entries() -> Vec<Entry> {
             | "dock_hover_previews" | "dock_preview_size" | "dock_preview_close_ms"
             | "dock_preview_open_ms" | "dock_preview_switch_ms" | "dock_preview_near" | "dock_preview_middle_close" | "dock_middle_click_close"
             | "dock_hide_recycle_bin" | "dock_hide_downloads" | "dock_running_divider"
-            | "dock_scroll_volume" | "dock_scroll_volume_step" | "dock_volume_mixer" | "dock_volume_right_click_menu"
+            | "dock_own_control_centre" | "dock_scroll_volume" | "dock_scroll_volume_step" | "dock_volume_mixer" | "dock_volume_right_click_menu"
             | "dock_clock_seconds" | "dock_clock_hide_date" | "dock_calendar_weeks"
             | "dock_battery_level" | "dock_battery_block" | "dock_network_speed"
             | "shell_tray_host" | "dock_tray_all_icons" | "dock_tray_compact"
@@ -203,6 +203,9 @@ pub(crate) fn entries() -> Vec<Entry> {
         ) || (workspaces && matches!(e.field, "dock_all_desktops" | "dock_open_on_clicked_monitor"))
             || (external && e.field == "dock_monitor_brightness"));
         for row in &mut all {
+            if row.field == "dock_own_control_centre" {
+                row.desc = Some(t!("Ağ, ses ve pil simgeleri rustyfiles panelini açar. Kapalıyken varsa masaüstünün ilgili ayarlar sayfası açılır."));
+            }
             if matches!(row.field, "shell_tray_host" | "dock_tray_all_icons" | "dock_tray_two_rows"
                 | "dock_all_desktops" | "dock_preview_middle_close" | "dock_middle_click_close") {
                 // These descriptions refer to the Windows shell or controls absent on Linux (#4875).
@@ -3457,11 +3460,12 @@ mod tests {
         let all: Vec<Entry> = all.into_iter().filter(dock_pages).collect();
         // (+ "What the Dock takes over": its heading and its card under the one switch, M28; + the card of the icons' menu rows;
         // + the Glass section's line under its heading)
-        let extras = if cfg!(windows) { 2 + crate::dock::weather_card::cards(&p, &s).len() + 3 + 1 } else { 0 };
+        // Linux also has the control centre's own card, even when the dock is off.
+        let extras = if cfg!(windows) { 2 + crate::dock::weather_card::cards(&p, &s).len() + 3 + 1 } else { usize::from(cfg!(target_os = "linux")) };
         let ungrouped = 1 + sections + all.len() + extras;
         assert_eq!(page(&p, &s, None, None, None).len(), ungrouped, "every entry is a row of its own: the style is no longer drawn inside the backdrop's card");
         let off = Settings { dock_enabled: false, ..Default::default() };
-        let off_extras = if cfg!(windows) { 2 + crate::dock::weather_card::cards(&p, &off).len() + 3 + 1 } else { 0 };
+        let off_extras = if cfg!(windows) { 2 + crate::dock::weather_card::cards(&p, &off).len() + 3 + 1 } else { usize::from(cfg!(target_os = "linux")) };
         assert_eq!(page(&p, &off, None, None, None).len(), 1 + sections + all.len() + off_extras);
     }
 
@@ -3498,7 +3502,7 @@ mod tests {
         assert_eq!(rows.iter().any(|e| e.field == "dock_monitor_brightness"), rf_win::sysstatus::brightness::supports_external());
         assert!(rows.iter().any(|e| e.field == "shell_tray_host"));
         assert!(rows.iter().any(|e| e.field == "dock_tray_all_icons"));
-        for key in ["dock_volume_mixer", "dock_volume_right_click_menu", "dock_scroll_volume", "dock_scroll_volume_step"] {
+        for key in ["dock_own_control_centre", "dock_volume_mixer", "dock_volume_right_click_menu", "dock_scroll_volume", "dock_scroll_volume_step"] {
             assert!(rows.iter().any(|e| e.field == key));
         }
         assert!(rows.iter().all(|e| !matches!(e.field, "dock_windows_font" | "dock_win_search")));

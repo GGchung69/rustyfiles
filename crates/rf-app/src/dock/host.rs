@@ -2489,6 +2489,8 @@ fn on_system_event(ev: SystemEvent, cx: &mut App) {
         SystemEvent::ThemeChanged => {
             let scale = cx.try_global::<Env>().map_or(1.0, |e| e.scale);
             publish_env(scale, cx);
+            #[cfg(target_os = "linux")]
+            super::panel::desktop_theme_changed(cx);
         }
         SystemEvent::Fullscreen(on) => {
             // Windows says a full-screen program is in front again while a panel or a menu of the dock is open over it (the click
@@ -4117,7 +4119,16 @@ fn apply_reloaded(fresh: Option<Settings>, stamp: Option<SystemTime>, cx: &mut A
     fresh.apply_side_effects();
     let new = Prefs::of(&fresh);
     #[cfg(target_os = "linux")]
-    rf_win::tasklist::set_sway_scratchpad(fresh.dock_sway_scratchpad);
+    {
+        rf_win::tasklist::set_sway_scratchpad(fresh.dock_sway_scratchpad);
+        // Do not keep the desktop awake after the user hides the only
+        // button that can end this dock's request (#4875).
+        let can_release = |s: &Settings| s.dock_own_control_centre
+            && !s.dock_cc_hidden.iter().any(|key| matches!(key.as_str(), "quick" | "quick.awake"));
+        if can_release(cx.global::<Settings>()) && !can_release(&fresh) {
+            cx.background_spawn(async { rf_win::sysstatus::toggles::set_awake(false) }).detach();
+        }
+    }
     rf_win::dock::attention::set_ignored(fresh.dock_ignore_attention);
     cx.set_global(fresh);
     // The desktop follows the file manager's font, even while a dock panel has its own input theme.

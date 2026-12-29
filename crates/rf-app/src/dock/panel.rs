@@ -663,9 +663,21 @@ fn dark_now(cx: &App) -> bool {
 }
 
 /// The colours of the open panel, and of the island's row while that stands on the panel's grown glass (`grow_host::island_fade`): the
-/// tone the panel opened with, which is also its glass's. It does not change while the panel is open.
+/// tone the panel opened with, which is also its glass's.
 pub fn palette(cx: &App) -> Palette {
     Palette::of(panel(cx).map_or_else(|| dark_now(cx), |p| p.dark))
+}
+
+// The Linux control centre can change the desktop theme itself (#4875).
+// Follow that explicit switch, leaving the island's wallpaper tone separate.
+#[cfg(target_os = "linux")]
+pub(super) fn desktop_theme_changed(cx: &mut App) {
+    let dark = dark_now(cx);
+    if panel(cx).is_some_and(|p| p.open.is_some() && p.dark != dark) {
+        cx.global_mut::<PanelHost>().dark = dark;
+        panel_palette(dark).install(cx.global::<rf_ui::Theme>().font_family.clone(), cx);
+        cx.refresh_windows();
+    }
 }
 
 /// An accent or font update must keep the open panel's tone (issue 4160).

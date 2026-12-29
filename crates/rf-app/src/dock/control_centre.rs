@@ -84,7 +84,7 @@ enum Switch {
     Radio(RadioKind),
     Wired,
 }
-use rf_win::sysstatus::toggles::{self, PowerMode};
+use rf_win::sysstatus::toggles;
 use rf_win::sysstatus::wifi::{self, Listing, WifiSnapshot};
 
 use super::cc_model::{self, Area, Detail, Quick, QuickState, Section, Shown, Swap, Tile, Unfold, Words};
@@ -173,14 +173,29 @@ enum TileAct {
 /// What a click on a row of a detail does.
 type RowClick = Rc<dyn Fn(&mut CcView, &mut Window, &mut Context<CcView>)>;
 
+#[cfg(target_os = "linux")]
+type Buttons = toggles::Snapshot;
+#[cfg(not(target_os = "linux"))]
+#[derive(Default)]
+struct Buttons {
+    dark: bool,
+    power: Option<toggles::PowerMode>,
+}
+
+fn read_buttons() -> Buttons {
+    #[cfg(target_os = "linux")]
+    { toggles::read() }
+    #[cfg(not(target_os = "linux"))]
+    { Buttons { dark: toggles::is_dark(), power: toggles::power_mode() } }
+}
+
 /// What the live sources tell the view.
 enum Ev {
     Media(MediaSnapshot),
     Mic(audio::AudioSnapshot),
     /// The output devices and the programs that play on them, with their levels (read while the mixer is out).
     Mixer(Vec<MixerDevice>),
-    /// What was read off the interface's thread: who uses the microphone and the camera, Windows' dark mode, the power mode.
-    Seen(InUse, bool, Option<PowerMode>),
+    Seen(InUse, Buttons),
     Wifi(WifiSnapshot),
     Bluetooth(BluetoothSnapshot),
     Battery(BatterySnapshot),
@@ -234,9 +249,9 @@ pub struct CcView {
     /// The default input device (the microphone), as the sound card's snapshot is the default output's.
     mic: Option<audio::AudioSnapshot>,
     in_use: InUse,
-    /// Windows' dark mode and power mode as last read (a press on their buttons changes them here at once).
-    dark: bool,
-    power: Option<PowerMode>,
+    buttons: Buttons,
+    #[cfg(target_os = "linux")]
+    changing_button: bool,
     wifi: Option<WifiSnapshot>,
     bluetooth: Option<BluetoothSnapshot>,
     battery: Option<BatterySnapshot>,
@@ -359,8 +374,9 @@ impl CcView {
             media_gone: None,
             mic: None,
             in_use: InUse::default(),
-            dark: false,
-            power: None,
+            buttons: Buttons::default(),
+            #[cfg(target_os = "linux")]
+            changing_button: false,
             wifi: None,
             bluetooth: None,
             battery: None,
@@ -497,12 +513,23 @@ impl CcView {
     }
 
     fn quick_state(&self) -> QuickState {
-        QuickState { dark: self.dark, awake: toggles::is_awake(), power: self.power, saver: self.battery.is_some_and(|b| b.saver) }
+        #[cfg(target_os = "linux")]
+        return QuickState { dark: self.buttons.dark.unwrap_or(false), awake: self.buttons.awake.unwrap_or(false), power: self.buttons.power, saver: false };
+        #[cfg(not(target_os = "linux"))]
+        QuickState { dark: self.buttons.dark, awake: toggles::is_awake(), power: self.buttons.power, saver: self.battery.is_some_and(|b| b.saver) }
     }
 
     /// The quick buttons the row shows now (`cc_model::quick_buttons`).
     fn quick_now(&self, cx: &App) -> Vec<Quick> {
-        cc_model::quick_buttons(&|key| hidden(key, cx), &self.quick_state())
+        let buttons = cc_model::quick_buttons(&|key| hidden(key, cx), &self.quick_state());
+        #[cfg(target_os = "linux")]
+        let buttons = buttons.into_iter().filter(|q| match q {
+            Quick::Dark => self.buttons.dark.is_some(),
+            Quick::Awake => self.buttons.awake.is_some(),
+            Quick::Power => true,
+            _ => false,
+        }).collect();
+        buttons
     }
 
     fn shown_now(&self, cx: &App) -> Shown {
@@ -1001,12 +1028,11 @@ impl CcView {
                 }
             }
         });
-        // who uses the microphone and the camera, Windows' dark mode and the power mode: read off this thread now, and the first
-        // of them again every few seconds while the panel is open
+        // The desktop can change the theme or power profile while our panel is open.
         let seen = cx.spawn(async move |this, cx| {
             loop {
-                let read = cx.background_executor().spawn(async { (inuse::read(), toggles::is_dark(), toggles::power_mode()) }).await;
-                if this.update(cx, |me, cx| me.apply(Ev::Seen(read.0, read.1, read.2), cx)).is_err() {
+                let read = cx.background_executor().spawn(async { Ev::Seen(inuse::read(), read_buttons()) }).await;
+                if this.update(cx, |me, cx| me.apply(read, cx)).is_err() {
                     break;
                 }
                 cx.background_executor().timer(IN_USE_POLL).await;
@@ -1095,10 +1121,11 @@ impl CcView {
                     }
                 }
             }
-            Ev::Seen(using, dark, power) => {
+            Ev::Seen(using, buttons) => {
                 self.in_use = using;
-                self.dark = dark;
-                self.power = power;
+                #[cfg(target_os = "linux")]
+                if self.changing_button { cx.notify(); return; }
+                self.buttons = buttons;
             }
             // (Windows has said what was pressed for: the pressed state has done its work)
             Ev::Wifi(w) => {
@@ -1152,6 +1179,34 @@ impl CcView {
         cx.defer(|cx| super::panel::close(CloseCause::Chosen, cx));
     }
 
+    // The session bus or a desktop helper can refuse the change. Show only
+    // the state we read back, and never wait for the desktop on GPUI (#4875).
+    #[cfg(target_os = "linux")]
+    fn press_quick(&mut self, q: Quick, cx: &mut Context<Self>) {
+        if !self.shown || self.closing || self.changing_button || !self.quick_now(cx).contains(&q) {
+            return;
+        }
+        let awake = self.quick_state().awake;
+        self.changing_button = true;
+        cx.spawn(async move |this, cx| {
+            let buttons = cx.background_executor().spawn(async move {
+                match q {
+                    Quick::Dark => toggles::toggle_dark(),
+                    Quick::Awake => toggles::set_awake(!awake),
+                    Quick::Power => toggles::cycle_power(),
+                    _ => {}
+                }
+                read_buttons()
+            }).await;
+            let _ = this.update(cx, |me, cx| {
+                me.changing_button = false;
+                me.buttons = buttons;
+                cx.notify();
+            });
+        }).detach();
+    }
+
+    #[cfg(not(target_os = "linux"))]
     /// A press on a quick button: the three that switch something do it (and show it at once); the others open their page or
     /// panel of Windows, and the panel goes.
     fn press_quick(&mut self, q: Quick, cx: &mut Context<Self>) {
@@ -1160,8 +1215,8 @@ impl CcView {
         }
         match q {
             Quick::Dark => {
-                self.dark = !self.dark;
-                toggles::set_dark(self.dark);
+                self.buttons.dark = !self.buttons.dark;
+                toggles::set_dark(self.buttons.dark);
             }
             Quick::Awake => toggles::set_awake(!toggles::is_awake()),
             Quick::Power => {
@@ -1170,10 +1225,10 @@ impl CcView {
                     self.open_settings(page, cx);
                     return;
                 }
-                if let Some(next) = self.power.map(toggles::next_mode)
+                if let Some(next) = self.buttons.power.map(toggles::next_mode)
                     && toggles::set_power_mode(next)
                 {
-                    self.power = Some(next);
+                    self.buttons.power = Some(next);
                 }
             }
             // (Windows' own "project" panel is a program of Windows: started, and ours gets out of its way)
@@ -2456,10 +2511,8 @@ impl CcView {
         Some(self.card(look).flex_shrink_0().px(px(12.)).py(px(12.)).child(row).child(div().mt(px(4.)).h(px(16.)).pl(px(4.)).text_xs().text_color(secondary).child(t!("Parlaklık"))).into_any_element())
     }
 
-    // The Linux desktop owns the radio, theme, and display switches. Hand
-    // these buttons to its installed settings panels instead of simulating them.
     #[cfg(target_os = "linux")]
-    fn render_bottom(&self, panel_width: f32, look: &Look, _words: Words, cx: &mut Context<Self>) -> AnyElement {
+    fn render_bottom(&self, panel_width: f32, look: &Look, words: Words, cx: &mut Context<Self>) -> AnyElement {
         let pages = [
             (L::Network, t!("Ağ ayarları"), "ms-settings:network"),
             (L::Volume2, t!("Ses ayarları"), "ms-settings:sound"),
@@ -2468,8 +2521,14 @@ impl CcView {
             (L::Settings, t!("Ayarlar"), "ms-settings:"),
         ];
         let pages: Vec<_> = pages.into_iter().filter(|(_, _, uri)| rf_win::dock::desktop::has_page(uri)).collect();
-        let (size, gap) = cc_model::bottom_buttons(pages.len() + 1, (panel_width - 2.0 * cc_model::PAD).max(0.0));
+        let (state, quick) = (self.quick_state(), self.quick_now(cx));
+        let (size, gap) = cc_model::bottom_buttons(quick.len() + pages.len() + 1, (panel_width - 2.0 * cc_model::PAD).max(0.0));
         let mut left = h_flex().items_center().gap(px(gap));
+        for q in quick {
+            let stop = self.stop("cc-quick", q as usize, cx);
+            left = left.child(self.round_button(("cc-quick", q as usize), q.icon(&state), size, q.lit(&state), look, (Some(&stop), Some(q.tip(&state, words))))
+                .on_click(cx.listener(move |this, _, _, cx| this.press_quick(q, cx))));
+        }
         for (i, (icon, tip, uri)) in pages.into_iter().enumerate() {
             let focus = self.stop("cc-desktop", i, cx);
             left = left.child(self.round_button(("cc-desktop", i), icon, size, false, look, (Some(&focus), Some(tip)))

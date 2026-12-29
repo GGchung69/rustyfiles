@@ -963,6 +963,19 @@ impl RightIsland {
 /// that app, the network and the volume symbol open the control centre. (The input language is the island's own:
 /// `RightIsland::open_methods_menu`; the island does not take the focus, so the window the user types in is still in front.)
 fn run_status(which: Status, cx: &mut App) {
+    #[cfg(target_os = "linux")]
+    if !own_control_centre(cx) {
+        let uri = match which {
+            Status::Network => Some("ms-settings:network"),
+            Status::Battery => Some("ms-settings:powersleep"),
+            Status::Volume => Some("ms-settings:sound"),
+            _ => None,
+        };
+        if let Some(uri) = uri.filter(|uri| rf_win::dock::desktop::has_page(uri)) {
+            super::panel_parts::open_uri(uri);
+            return;
+        }
+    }
     match which {
         Status::Eject => super::panel::toggle_eject(cx),
         Status::Security => super::panel_parts::open_uri("windowsdefender:"),
@@ -1526,7 +1539,9 @@ fn volume_after_notches(volume: f32, notches: i32, step: u8) -> f32 {
 
 /// What a click on the network or the volume symbol does (the symbols are the primary monitor's).
 fn open_controls(cx: &mut App) {
-    if own_control_centre(cx) {
+    // A minimal session may not ship a settings app. Keep the controls
+    // reachable there even if the preference came from another desktop.
+    if cfg!(target_os = "linux") || own_control_centre(cx) {
         super::panel::toggle_control_centre_on(MonId::HOME, cx);
     } else {
         rf_win::dock::triggers::quick_settings();
@@ -1567,6 +1582,11 @@ fn volume_right_click_menu(setting: Option<bool>) -> bool {
 /// A right click on the volume symbol with the menu switch off: the output devices, to choose the one Windows plays to (issue 22).
 /// Our control centre opens with its list of them open; with Windows' own quick settings in use, it is Windows' sound page.
 fn open_output_devices(cx: &mut App) {
+    #[cfg(target_os = "linux")]
+    if !rf_win::dock::desktop::has_page("ms-settings:sound") {
+        super::panel::show_output_devices_on(MonId::HOME, cx);
+        return;
+    }
     if own_control_centre(cx) {
         super::panel::show_output_devices_on(MonId::HOME, cx);
     } else {

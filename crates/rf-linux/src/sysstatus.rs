@@ -1610,36 +1610,7 @@ pub mod power {
     }
 }
 
-pub mod toggles {
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub enum PowerMode {
-        Efficiency,
-        Balanced,
-        Performance,
-    }
-
-    pub fn is_dark() -> bool {
-        false
-    }
-    pub fn set_dark(_dark: bool) {}
-    pub fn is_awake() -> bool {
-        false
-    }
-    pub fn set_awake(_on: bool) {}
-    pub fn next_mode(now: PowerMode) -> PowerMode {
-        match now {
-            PowerMode::Balanced => PowerMode::Performance,
-            PowerMode::Performance => PowerMode::Efficiency,
-            PowerMode::Efficiency => PowerMode::Balanced,
-        }
-    }
-    pub fn power_mode() -> Option<PowerMode> {
-        None
-    }
-    pub fn set_power_mode(_mode: PowerMode) -> bool {
-        false
-    }
-}
+pub mod toggles;
 
 pub mod wifi {
     use super::radio::Power;
