@@ -4070,6 +4070,14 @@ fn reload(cx: &mut App) {
     .detach();
 }
 
+// Saving from the dock itself skips process sync. Apply its menu changes
+// now, retaining the stamp so a concurrent file edit is still seen (#4875).
+#[cfg(target_os = "linux")]
+pub(super) fn menu_changed(cx: &mut App) {
+    let Some(host) = cx.try_global::<Host>() else { return };
+    apply_reloaded(Some(cx.global::<Settings>().clone()), host.settings_stamp, cx);
+}
+
 /// Whether a host that last read the Dock's switch as `was_on` stops now that it reads `now_on`: only when the switch went from on
 /// to off under it.
 ///

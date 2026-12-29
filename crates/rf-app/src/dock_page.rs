@@ -1849,7 +1849,7 @@ pub(crate) fn page(p: &Palette, s: &Settings, size_slider: Option<AnyElement>, s
             // the right island's own buttons, their order and which are shown: a list, so a card of its own (`dock/status_card.rs`) at
             // the end of the right island's section; dimmed and inert with its line while the Dock is off, like the entries
             // (the last entry of the section: the language at the caret, after the clock's seconds)
-            if e.field == "dock_language_hint" {
+            if e.field == "dock_language_hint" || (cfg!(target_os = "linux") && e.field == "dock_network_speed") {
                 let live = Needs::DockOn.met(s);
                 out.push(crate::dock::status_card::card(p, s, live).when(!live, |d| d.child(reason_line(p, Needs::DockOn))).into_any_element());
             }
@@ -3460,12 +3460,12 @@ mod tests {
         let all: Vec<Entry> = all.into_iter().filter(dock_pages).collect();
         // (+ "What the Dock takes over": its heading and its card under the one switch, M28; + the card of the icons' menu rows;
         // + the Glass section's line under its heading)
-        // Linux also has the control centre's own card, even when the dock is off.
-        let extras = if cfg!(windows) { 2 + crate::dock::weather_card::cards(&p, &s).len() + 3 + 1 } else { usize::from(cfg!(target_os = "linux")) };
+        // Linux has separate control centre and status cards, even when the dock is off.
+        let extras = if cfg!(windows) { 2 + crate::dock::weather_card::cards(&p, &s).len() + 3 + 1 } else { 2 * usize::from(cfg!(target_os = "linux")) };
         let ungrouped = 1 + sections + all.len() + extras;
         assert_eq!(page(&p, &s, None, None, None).len(), ungrouped, "every entry is a row of its own: the style is no longer drawn inside the backdrop's card");
         let off = Settings { dock_enabled: false, ..Default::default() };
-        let off_extras = if cfg!(windows) { 2 + crate::dock::weather_card::cards(&p, &off).len() + 3 + 1 } else { usize::from(cfg!(target_os = "linux")) };
+        let off_extras = if cfg!(windows) { 2 + crate::dock::weather_card::cards(&p, &off).len() + 3 + 1 } else { 2 * usize::from(cfg!(target_os = "linux")) };
         assert_eq!(page(&p, &off, None, None, None).len(), 1 + sections + all.len() + off_extras);
     }
 

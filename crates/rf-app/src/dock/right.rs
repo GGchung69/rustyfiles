@@ -1857,7 +1857,7 @@ fn classify_home_hit(hit: usize, visible_tray: usize, has_chevron: bool, buttons
 }
 
 #[cfg(target_os = "linux")]
-fn linux_status_buttons(order: &[String], hidden: &[String], removable: bool, battery: bool) -> Vec<Status> {
+pub(super) fn linux_status_buttons(order: &[String], hidden: &[String], removable: bool, battery: bool) -> Vec<Status> {
     // Windows Security and the input language have no source on Linux; safe removal stays while a removable drive is present.
     status_order::drawn(order, hidden, removable, false, false, battery)
         .into_iter()

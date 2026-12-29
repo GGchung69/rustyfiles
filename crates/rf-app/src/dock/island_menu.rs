@@ -258,8 +258,7 @@ pub fn items(spot: Spot, right: bool, home: bool, offered: &[Status], tray: bool
 #[cfg(target_os = "linux")]
 fn linux_items(mut items: Vec<Item>, monitor: bool, has_page: impl Fn(&str) -> bool) -> Vec<Item> {
     items.retain(|item| match item {
-        Item::Row(Row::EmptyBin | Row::DesktopStrip | Row::ShowDesktop | Row::AutoHide
-            | Row::TrayCompact | Row::TrayTwoRows | Row::TrayAllIcons) => false,
+        Item::Row(Row::EmptyBin | Row::DesktopStrip | Row::ShowDesktop) => false,
         Item::Row(Row::Shown(Status::Security | Status::Language | Status::ImeMode)) => false,
         Item::Row(Row::TaskManager) => monitor,
         Item::Row(Row::Page(p)) => has_page(p.uri()),
@@ -896,6 +895,8 @@ impl MenuView {
         let s = cx.global::<crate::settings::Settings>();
         if super::control::MenuSettings::of(s) != before {
             super::control::tell_main_app(s);
+            #[cfg(target_os = "linux")]
+            cx.defer(super::host::menu_changed);
         }
         self.closing = true;
         cx.defer(|cx| close(CloseCause::Chosen, cx));
@@ -973,6 +974,7 @@ fn label(row: Row) -> (Option<L>, String, Option<&'static str>) {
         Row::DesktopStrip => (None, t!("Masaüstünü göster şeridi").to_string(), None),
         Row::TrayCompact => (None, t!("Tepsi simgeleri sık dursun").to_string(), None),
         Row::TrayTwoRows => (None, t!("Tepsi iki satırda").to_string(), None),
+        Row::TrayAllIcons if cfg!(target_os = "linux") => (None, t!("Tüm tepsi simgelerini göster").to_string(), None),
         Row::TrayAllIcons => (None, t!("Tüm tepsi simgeleri adada (^ paneli olmadan)").to_string(), None),
         Row::AutoHide => (None, t!("Dock'u otomatik gizle").to_string(), None),
         Row::ShownHere => (None, t!("Bu ekranda hep görünsün").to_string(), None),
@@ -1175,6 +1177,11 @@ mod tests {
             Row::HidePlace(rf_win::dock::Place::RecycleBin), Row::DockSettings]);
         assert_eq!(trim(Spot::Clock), [Item::Row(Row::DockSettings)]);
         assert!(!rows(&trim(Spot::Glass)).contains(&Row::TaskManager));
+        let menu = rows(&super::linux_items(items(Spot::Glass, true, true, &[], true), false, |_| false));
+        for row in [Row::AutoHide, Row::TrayCompact, Row::TrayTwoRows, Row::TrayAllIcons] {
+            assert!(menu.contains(&row));
+        }
+        assert!(!rows(&trim(Spot::Glass)).contains(&Row::TrayCompact));
     }
 
     fn rows(items: &[Item]) -> Vec<Row> {

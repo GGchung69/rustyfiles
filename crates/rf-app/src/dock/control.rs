@@ -652,6 +652,8 @@ pub struct MenuSettings {
     tray_chevron_left: bool,
     tray_all_icons: bool,
     autohide: bool,
+    #[serde(default)]
+    shown_on: Vec<String>,
     lock_icons: bool,
     labels: bool,
     magnify: crate::settings::DockMagnify,
@@ -670,6 +672,7 @@ impl MenuSettings {
             tray_chevron_left: s.dock_tray_chevron_left,
             tray_all_icons: s.dock_tray_all_icons,
             autohide: s.dock_autohide,
+            shown_on: s.dock_autohide_shown_on.clone(),
             lock_icons: s.dock_lock_icons,
             labels: s.dock_labels,
             magnify: s.dock_magnify,
@@ -687,6 +690,7 @@ impl MenuSettings {
         s.dock_tray_chevron_left = self.tray_chevron_left;
         s.dock_tray_all_icons = self.tray_all_icons;
         s.dock_autohide = self.autohide;
+        s.dock_autohide_shown_on = self.shown_on;
         s.dock_lock_icons = self.lock_icons;
         s.dock_labels = self.labels;
         s.dock_magnify = self.magnify;
@@ -747,6 +751,7 @@ mod tests {
         let mut dock = Settings::default();
         dock.dock_magnify = crate::settings::DockMagnify::Full;
         dock.dock_autohide = !dock.dock_autohide;
+        dock.dock_autohide_shown_on = vec!["screen".into()];
         dock.dock_labels = !dock.dock_labels;
         dock.dock_status_hidden = vec!["network".to_string()];
         let msg = MenuSettings::of(&dock).encode();
