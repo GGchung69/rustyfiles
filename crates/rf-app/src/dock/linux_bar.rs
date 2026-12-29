@@ -12,15 +12,38 @@ use crate::dock::{backdrop, linux, plan, thin};
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct Bar([Rect; 3]);
 
+// A four-unit grid covers quarter scales before the compositor sends its
+// preferred scale. Fractional-scale-v1 reports units of 1/120. Limit the
+// extra margin so unusual scales never squeeze the next group (#4875).
+pub(super) const DEFAULT_STEP: i32 = 4;
+
+fn pixel_step(scale: f32) -> i32 {
+    let units = (scale * 120.).round() as i32;
+    if units % 30 == 0 { return DEFAULT_STEP; }
+    (2..=12).find(|n| units * n % 120 == 0).unwrap_or(DEFAULT_STEP)
+}
+
+// The compositor scales each output independently. Only the middle
+// layer reports changes so an old side layer cannot undo a new scale.
+pub(super) fn observe_scale(mon: MonId, scale: f32, cx: &mut App) {
+    let Some(dock) = cx.try_global::<Host>().and_then(|h| h.dock(mon)) else { return };
+    if dock.geo.is_none_or(|geo| geo.bar.is_none()) { return; }
+    let step = pixel_step(scale);
+    if dock.bar_step != step && let Some(dock) = super::host_mut(cx).and_then(|h| h.dock_mut(mon)) {
+        dock.bar_step = step;
+        cx.defer(super::request_layout);
+    }
+}
+
 impl Geo {
-    pub(super) fn styled(mut self, prefs: &Prefs, area: Rect, screen: Rect) -> Self {
+    pub(super) fn styled(mut self, prefs: &Prefs, area: Rect, screen: Rect, step: i32) -> Self {
         let edge = prefs.position;
         let layers = linux::wayland();
         if prefs.reserve && prefs.maximized_backdrop.is_on() && !prefs.unified {
             let depth = super::band_thickness_for(self.unit, self.side_unit, edge.is_vertical(), prefs.window_titles);
             let a = edge_axes(area, edge);
             let band = Rect::new(a.left, (a.bottom - depth).max(a.top), a.right, a.bottom);
-            self.bar = Some(split(&mut self.placements, band, self.merged, edge, layers));
+            self.bar = Some(split(&mut self.placements, band, self.merged, edge, if layers { step } else { 1 }));
         }
         if layers {
             // Keep the middle layer centred with its single exclusive edge.
@@ -37,10 +60,10 @@ pub(super) fn layout_changed(old: &Prefs, new: &Prefs) -> bool {
     style(old) != style(new)
 }
 
-fn split(p: &mut Placements, band: Rect, merged: bool, edge: DockEdge, layers: bool) -> Bar {
+fn split(p: &mut Placements, band: Rect, merged: bool, edge: DockEdge, step: i32) -> Bar {
     // Each Wayland surface is rasterized separately. Round out into the
-    // gap so the seams land on whole pixels at 125%, 150% and 175%.
-    let align = |n: i32| if layers { (n + 3) & !3 } else { n };
+    // gap so the seams land on whole device pixels.
+    let align = |n: i32| (n + step - 1).div_euclid(step) * step;
     let middle = edge_axes(p.middle.glass, edge);
     let lead = edge_axes(p.left.glass, edge).right;
     let trail = edge_axes(p.right.glass, edge).left;
@@ -133,7 +156,7 @@ mod tests {
         };
         let mut p = Placements { left: place(12, 274), middle: place(550, 300), right: place(1139, 249) };
         p.middle.window = Rect::new(506, 889, 894, 998);
-        split(&mut p, Rect::new(0, 942, 1400, 998), false, DockEdge::Bottom, false);
+        split(&mut p, Rect::new(0, 942, 1400, 998), false, DockEdge::Bottom, 1);
         assert_eq!(p.left.window.right, p.middle.window.left);
         assert_eq!(p.middle.window.right, p.right.window.left);
         assert_eq!(p.middle.window.top, 889);
@@ -148,7 +171,7 @@ mod tests {
                 glass: edge_axes_back(Rect::from_xywh(x, -44, w, 40), edge),
             };
             let mut p = Placements { left: place(-1270, 235, 48), middle: place(-685, 96, 93), right: place(-223, 213, 48) };
-            let Bar(strips) = split(&mut p, band, false, edge, true);
+            let Bar(strips) = split(&mut p, band, false, edge, DEFAULT_STEP);
             linux::layer_windows(&mut p, edge_axes_back(Rect::new(-1280, -800, 0, 0), edge), edge);
             for (strip, place) in strips.into_iter().zip([p.left, p.middle, p.right]) {
                 assert!(place.window.covers(&strip) && place.window.covers(&place.glass));
@@ -164,6 +187,24 @@ mod tests {
     }
 
     #[test]
+    fn the_join_tracks_each_outputs_scale_including_thirds_and_fifths() {
+        let band = Rect::new(0, 640, 1200, 700);
+        let place = |x, w| {
+            let glass = Rect::from_xywh(x, 648, w, 48);
+            Placement { window: glass, glass }
+        };
+        for units in [120, 135, 144, 150, 160, 180, 192, 200, 210, 240] {
+            let step = pixel_step(units as f32 / 120.);
+            let mut p = Placements { left: place(10, 237), middle: place(411, 382), right: place(1017, 161) };
+            let Bar([left, middle, right]) = split(&mut p, band, false, DockEdge::Bottom, step);
+            assert_eq!(left.right, middle.left);
+            assert_eq!(middle.right, right.left);
+            assert_eq!((left.right * units) % 120, 0, "{units}");
+            assert_eq!((right.left * units) % 120, 0, "{units}");
+        }
+    }
+
+    #[test]
     fn each_bar_pixel_has_one_owner_on_every_monitor_edge() {
         for edge in [DockEdge::Top, DockEdge::Bottom, DockEdge::Left, DockEdge::Right] {
             for merged in [true, false] {
@@ -174,7 +215,7 @@ mod tests {
                 };
                 let mut p = Placements { left: place(-1351, 218), middle: place(-882, 372), right: place(-236, 199) };
                 let old = p;
-                let Bar(parts) = split(&mut p, band, merged, edge, false);
+                let Bar(parts) = split(&mut p, band, merged, edge, 1);
                 let [l, m, r] = parts.map(|r| edge_axes(r, edge));
                 assert_eq!((l.left, l.right, m.right, r.right), (band.left, m.left, r.left, band.right));
                 assert_eq!(l.width() == 0, merged);

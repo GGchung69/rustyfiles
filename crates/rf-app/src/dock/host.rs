@@ -513,6 +513,8 @@ struct Dock {
     placed: Vec<Placed>,
     #[cfg(target_os = "linux")]
     edge_strip: Option<super::linux::EdgeStrip>,
+    #[cfg(target_os = "linux")]
+    bar_step: i32,
     left: Option<Entity<LeftIsland>>,
     /// The middle island, told when the dock's size changes (its icons are asked for again at the new size).
     middle: Option<Entity<MiddleIsland>>,
@@ -675,7 +677,7 @@ impl Host {
         let side_size = fitted_side_factor(&self.prefs, &mon, dock.id.is_home());
         let geo = geo_for(&mon, area, dock.widths, if self.prefs.low { dock.low_saving } else { 0.0 }, size, side_size, self.prefs.side_tall, self.prefs.apps_left, self.prefs.start_space(rf_win::dock::size::unit(mon.scale(), size), rf_win::dock::size::unit(mon.scale(), side_size)), self.prefs.position, self.prefs.unified, merged);
         #[cfg(target_os = "linux")]
-        let geo = geo.styled(&self.prefs, area, mon.rect);
+        let geo = geo.styled(&self.prefs, area, mon.rect, dock.bar_step);
         Some(geo)
     }
 
@@ -1347,6 +1349,10 @@ impl<V: Render + 'static> Render for Frame<V> {
                 frame.bg(fill)
             })
         });
+        #[cfg(target_os = "linux")]
+        if self.kind == Kind::Middle && super::linux::wayland() {
+            linux_bar::observe_scale(self.mon, _window.scale_factor(), cx);
+        }
         #[cfg(target_os = "linux")]
         let frame = frame.children(linux_bar::background(self.mon, self.kind, cx));
         #[cfg(target_os = "linux")]
@@ -2828,6 +2834,8 @@ fn open_dock(d: &monitors::Display, cx: &mut App) {
         placed: Vec::new(),
         #[cfg(target_os = "linux")]
         edge_strip: None,
+        #[cfg(target_os = "linux")]
+        bar_step: linux_bar::DEFAULT_STEP,
         left: None,
         middle: None,
         right: None,
@@ -4634,7 +4642,7 @@ fn open_island<V: Render + 'static>(
     let window_kind = super::linux::island(kind, rect, _monitor_rect, _edge, scale, _merged);
     #[cfg(not(target_os = "linux"))]
     let window_kind = WindowKind::PopUp;
-    let mut opts = WindowOptions {
+    let opts = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(Bounds::new(point(px(x), px(y)), size(px(w), px(h))))),
         // Allow compact/scaled islands (e.g. 50% side islands) to shrink below Windows' default SM_CXMINTRACK / SM_CYMINTRACK.
         window_min_size: Some(size(px(1.0), px(1.0))),
@@ -4644,6 +4652,9 @@ fn open_island<V: Render + 'static>(
         // (shown by `start_windows`, in its place: see `stands_on_screen`)
         show: false,
         kind: window_kind,
+        // Ask before mapping too, so composited X11 desktops never flash a title bar (#4875).
+        #[cfg(target_os = "linux")]
+        window_decorations: Some(gpui::WindowDecorations::Client),
         is_movable: false,
         is_resizable: false,
         is_minimizable: false,
@@ -4654,11 +4665,6 @@ fn open_island<V: Render + 'static>(
         inactive_frame_interval: None,
         ..Default::default()
     };
-    #[cfg(target_os = "linux")]
-    {
-        // Ask before mapping too, so composited X11 desktops never flash a title bar (#4875).
-        opts.window_decorations = Some(gpui::WindowDecorations::Client);
-    }
     // the view the caller asked for; for a framed island it is the frame's child, not the window's root
     let inner: Rc<RefCell<Option<Entity<V>>>> = Rc::new(RefCell::new(None));
     let slot = inner.clone();
@@ -4798,7 +4804,7 @@ pub fn run(messages: Option<UnboundedReceiver<String>>, cx: &mut App) {
     let widths = Widths { left, middle: plan::middle_width_at_rest(2, 0), right: plan::right_width(&lines) };
     let geo = geo_for(&monitor, area, widths, 0.0, size, side_size, prefs.side_tall, prefs.apps_left, prefs.start_space(rf_win::dock::size::unit(scale, size), rf_win::dock::size::unit(scale, side_size)), prefs.position, prefs.unified, prefs.merge_left);
     #[cfg(target_os = "linux")]
-    let geo = geo.styled(&prefs, area, monitor.rect);
+    let geo = geo.styled(&prefs, area, monitor.rect, linux_bar::DEFAULT_STEP);
 
     let mut home = Dock {
         id: MonId::HOME,
@@ -4807,6 +4813,8 @@ pub fn run(messages: Option<UnboundedReceiver<String>>, cx: &mut App) {
         placed: Vec::new(),
         #[cfg(target_os = "linux")]
         edge_strip: None,
+        #[cfg(target_os = "linux")]
+        bar_step: linux_bar::DEFAULT_STEP,
         left: None,
         middle: None,
         right: None,
