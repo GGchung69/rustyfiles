@@ -390,6 +390,22 @@ struct Placed {
     handle: AnyWindowHandle,
     hwnd: isize,
     glass: Rc<RefCell<IslandGlass>>,
+    #[cfg(target_os = "linux")]
+    requested: Option<Size<Pixels>>,
+}
+
+impl Placed {
+    fn new(kind: Kind, handle: AnyWindowHandle, hwnd: isize, glass: Rc<RefCell<IslandGlass>>) -> Self {
+        Self { kind, handle, hwnd, glass, #[cfg(target_os = "linux")] requested: None }
+    }
+}
+
+// Layer-shell applies sizes asynchronously. When a battery appears during
+// startup the desired width can return to the old viewport while the narrower
+// request is still in flight. Compare requests, not configure events (#4875).
+#[cfg(target_os = "linux")]
+fn request_layer_size(last: &mut Option<Size<Pixels>>, wanted: Size<Pixels>) -> bool {
+    last.replace(wanted) != Some(wanted)
 }
 
 /// Everything the host works out from the display and the islands' widths: the glass rectangles, the windows around them, and how far
@@ -1547,7 +1563,7 @@ pub fn request_layout(cx: &mut App) {
             // is in front, and the homes kept while parked follow the new layout so coming back puts each island where the layout says
             // then — after a resolution, scale or monitor change: issue 3200)
             let parked = place && !dock.parked.is_empty();
-            for p in &dock.placed {
+            for p in &mut dock.placed {
                 let pl = geo.placement(p.kind);
                 let own = p.kind != Kind::Middle;
                 if own {
@@ -1559,7 +1575,10 @@ pub fn request_layout(cx: &mut App) {
                 #[cfg(target_os = "linux")]
                 if p.hwnd < 0 && place {
                     let (_, _, w, h) = plan::logical(win, geo.scale);
-                    resizes.push((p.handle, size(px(w), px(h))));
+                    let wanted = size(px(w), px(h));
+                    if request_layer_size(&mut p.requested, wanted) {
+                        resizes.push((p.handle, wanted));
+                    }
                 }
                 jobs.push((Job { hwnd: p.hwnd, window: at, parts: own.then(|| side_parts_for(&pl, geo.side_unit, drop, edge, square_right && p.kind == Kind::Right)) }, place));
             }
@@ -1578,11 +1597,7 @@ pub fn request_layout(cx: &mut App) {
     if !resizes.is_empty() {
         cx.defer(move |cx| {
             for (handle, wanted) in resizes {
-                let _ = handle.update(cx, |_, window, _| {
-                    if window.viewport_size() != wanted {
-                        window.resize(wanted);
-                    }
-                });
+                let _ = handle.update(cx, |_, window, _| window.resize(wanted));
             }
         });
     }
@@ -2906,11 +2921,11 @@ fn make_islands(dock: &mut Dock, geo: &Geo, scale: f32, lines: &rf_win::dock::cl
     let (rg, right_lines) = (right_glass.clone(), lines.clone());
     let right = open_island(geo.placements.right.window, scale, display, mon, Kind::Right, true, monitor_rect, edge, move |_, cx| cx.new(|cx| RightIsland::new(rg, mon, right_lines, content, cx)), cx);
     if let Some((handle, hwnd, entity)) = middle {
-        dock.placed.push(Placed { kind: Kind::Middle, handle, hwnd, glass: middle_glass });
+        dock.placed.push(Placed::new(Kind::Middle, handle, hwnd, middle_glass));
         dock.middle = Some(entity);
     }
     if let Some((handle, hwnd, entity)) = right {
-        dock.placed.push(Placed { kind: Kind::Right, handle, hwnd, glass: right_glass });
+        dock.placed.push(Placed::new(Kind::Right, handle, hwnd, right_glass));
         dock.right = Some(entity);
     }
     !dock.placed.is_empty()
@@ -2919,7 +2934,7 @@ fn make_islands(dock: &mut Dock, geo: &Geo, scale: f32, lines: &rf_win::dock::cl
 #[allow(clippy::too_many_arguments)]
 fn open_left_window(mon: MonId, monitor_rect: Rect, edge: DockEdge, geo: &Geo, display: Option<DisplayId>, glass: Rc<RefCell<IslandGlass>>, view: Entity<LeftIsland>, cx: &mut App) -> Option<Placed> {
     let (handle, hwnd, _) = open_island(geo.placements.left.window, geo.scale, display, mon, Kind::Left, true, monitor_rect, edge, move |_, _| view, cx)?;
-    Some(Placed { kind: Kind::Left, handle, hwnd, glass })
+    Some(Placed::new(Kind::Left, handle, hwnd, glass))
 }
 
 fn should_quit_on_islands_closed(wayland: bool) -> bool {
@@ -5039,6 +5054,15 @@ pub fn run(messages: Option<UnboundedReceiver<String>>, cx: &mut App) {
 mod tests {
     use super::{Changes, Geo, Kind, MiddleRegion, MonId, Prefs, Settings, changes, file_changed, lowered, lowered_rect, panel_is_hit, should_quit_on_islands_closed, side_drop, slide_at, slide_delay, slide_enters_other, slide_offset, spring, stands_on_screen, switch_stops, wayland_reanchor_scope, HIDE_FOR, SHOW_FOR, STAGGER};
     use super::DockEdge;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_wayland_layer_can_undo_a_resize_before_the_compositor_answers() {
+        let mut last = None;
+        for (width, send) in [(189., true), (158., true), (158., false), (189., true), (189., false)] {
+            assert_eq!(super::request_layer_size(&mut last, gpui::size(gpui::px(width), gpui::px(47.))), send);
+        }
+    }
 
     #[cfg(target_os = "linux")]
     #[test]
