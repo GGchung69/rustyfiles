@@ -23,6 +23,9 @@ fn start_desktop_id(id: &str, args: &str) -> anyhow::Result<()> {
 fn start_desktop_file(path: &Path, args: &str, files: &[PathBuf]) -> anyhow::Result<()> {
     let id = path.file_name().and_then(|n| n.to_str()).unwrap_or("app.desktop");
     let text = std::fs::read_to_string(path).with_context(|| format!("{}: cannot read the desktop entry", path.display()))?;
+    if args.is_empty() && crate::apps::activate_file(id, path, &text, files)? {
+        return Ok(());
+    }
     let entry = crate::openwith::parse_entry(id, path, &text, &super::pins::desktop_lang())
         .ok_or_else(|| anyhow::anyhow!("{}: not a runnable desktop entry", path.display()))?;
     let dir = Some(Path::new(&entry.folder)).filter(|d| d.is_dir()).or_else(|| files.first()?.parent());

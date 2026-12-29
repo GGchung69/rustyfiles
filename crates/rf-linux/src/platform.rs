@@ -305,6 +305,7 @@ pub mod apps {
         wm_class: Option<String>,
         /// An installed launcher can identify a running window without being offered in Start (#4875).
         no_display: bool,
+        dbus: bool,
     }
 
     /// What the dock needs from an installed application to identify its windows and start it: the entry's id as the
@@ -323,6 +324,24 @@ pub mod apps {
         entry_named(id, text, &crate::openwith::language(|k| std::env::var(k).ok()))
     }
 
+    // A composite session such as ubuntu:GNOME uses its first matching desktop (#4875).
+    fn show_in(desktops: &str, only: Option<&str>, except: Option<&str>) -> bool {
+        for desktop in desktops.split(':').filter(|d| !d.is_empty()) {
+            let has = |s: &str| s.split(';').any(|item| item.trim() == desktop);
+            if only.is_some_and(has) { return true; }
+            if except.is_some_and(has) { return false; }
+        }
+        only.is_none()
+    }
+
+    fn bus_name(id: &str) -> Option<&str> {
+        let name = id.strip_suffix(".desktop")?;
+        (name.contains('.') && name.len() <= 255 && name.split('.').all(|part| {
+            !part.is_empty() && !part.as_bytes()[0].is_ascii_digit()
+                && part.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+        })).then_some(name)
+    }
+
     /// [`entry_of`] with its name in the language `lang` ("tr_TR.UTF-8") when the entry has one, as "Open with" shows it.
     fn entry_named(id: &str, text: &str, lang: &str) -> Option<Entry> {
         let name_keys = crate::openwith::name_keys(lang);
@@ -330,6 +349,7 @@ pub mod apps {
         let mut section = false;
         let (mut exec, mut icon, mut kind) = (String::new(), String::new(), String::new());
         let (mut try_exec, mut hidden, mut no_display, mut terminal) = (None, false, false, false);
+        let (mut only, mut except, mut dbus) = (None, None, false);
         let mut folder = String::new();
         let mut wm_class = None;
         for line in text.lines() {
@@ -355,6 +375,9 @@ pub mod apps {
                 "StartupWMClass" => wm_class = (!v.is_empty()).then(|| v.to_string()),
                 "Type" => kind = v.to_string(),
                 "NoDisplay" => no_display = v.eq_ignore_ascii_case("true"),
+                "OnlyShowIn" => only = Some(v),
+                "NotShowIn" => except = Some(v),
+                "DBusActivatable" => dbus = v.eq_ignore_ascii_case("true"),
                 "Hidden" => hidden = v.eq_ignore_ascii_case("true"),
                 "Terminal" => terminal = v.eq_ignore_ascii_case("true"),
                 "Path" => folder = v.to_string(),
@@ -362,7 +385,8 @@ pub mod apps {
             }
         }
         let name = names.into_iter().find(|n| !n.is_empty()).unwrap_or_default();
-        if kind != "Application" || hidden || name.is_empty() || exec.is_empty() {
+        dbus &= bus_name(id).is_some();
+        if kind != "Application" || hidden || name.is_empty() || (exec.is_empty() && !dbus) {
             return None;
         }
         if let Some(t) = try_exec.filter(|t| !t.is_empty()) {
@@ -371,7 +395,10 @@ pub mod apps {
                 return None;
             }
         }
-        Some(Entry { id: id.to_string(), name, exec, icon, wm_class, no_display, terminal, folder })
+        if only.is_some() || except.is_some() {
+            no_display |= !show_in(&std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default(), only, except);
+        }
+        Some(Entry { id: id.to_string(), name, exec, icon, wm_class, no_display, terminal, folder, dbus })
     }
 
     /// The `.desktop` files of one data folder with their ids. One in a folder of its own (Wine puts its programs in
@@ -545,10 +572,49 @@ pub mod apps {
         installed_entry_in(&data_dirs(), id).map(|(_, e)| e.name)
     }
 
+    // Use the installed file's spelling even for a pin saved with a lower-case id.
+    // A timed-out activation may still open the window. Don't also run Exec in that case.
+    fn activate(entry: &Entry, file: &Path, files: &[PathBuf]) -> anyhow::Result<bool> {
+        if !entry.dbus { return Ok(false); }
+        let Some(name) = file.file_name().and_then(|s| s.to_str()).and_then(bus_name) else { return Ok(false) };
+        let path = format!("/{}", name.replace('.', "/").replace('-', "_"));
+        let mut args = crate::dbus::Writer::new();
+        let (method, signature) = if files.is_empty() {
+            ("Activate", "a{sv}")
+        } else {
+            args.array(4, |a| {
+                for path in files { a.string(&crate::fileactions::file_uri(path)); }
+            });
+            ("Open", "asa{sv}")
+        };
+        args.array(8, |_| {});
+        let request = || {
+            let mut bus = crate::dbus::SessionBus::connect()?;
+            let serial = bus.send_call(name, &path, "org.freedesktop.Application", method, Some(signature), &args.into_bytes())?;
+            match bus.wait_reply(serial) {
+                Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => Ok(()),
+                reply => reply.map(|_| ()),
+            }
+        };
+        match request() {
+            Ok(()) => Ok(true),
+            Err(e) if entry.exec.is_empty() => Err(e.into()),
+            Err(_) => Ok(false),
+        }
+    }
+
+    pub(crate) fn activate_file(id: &str, file: &Path, text: &str, files: &[PathBuf]) -> anyhow::Result<bool> {
+        if text.contains("DBusActivatable") && let Some(entry) = entry_of(id, text) {
+            return activate(&entry, file, files);
+        }
+        Ok(false)
+    }
+
     /// Starts a specific entry, including one pinned from a running window.
     fn launch_in(dirs: &[PathBuf], id: &str) -> anyhow::Result<()> {
         let (file, entry) = installed_entry_in(dirs, id)
             .ok_or_else(|| anyhow::anyhow!("{id}: no application entry"))?;
+        if activate(&entry, &file, &[])? { return Ok(()); }
         let argv = exec_argv(&entry.exec, &entry.icon, &entry.name, &file.to_string_lossy())
             .ok_or_else(|| anyhow::anyhow!("{}: empty Exec=", entry.id))?;
         spawn(&if entry.terminal { crate::shell::in_terminal(argv)? } else { argv }, &entry.folder)
@@ -739,6 +805,40 @@ pub mod apps {
                 assert_eq!((&*app.id, &*app.name, &*app.icon), (id, "Discord", "com.discord.libdiscord"));
             }
             let _ = std::fs::remove_dir_all(d);
+        }
+
+        #[test]
+        fn desktop_visibility_follows_session_order() {
+            assert!(show_in("ubuntu:GNOME", Some("KDE;GNOME;"), None));
+            assert!(!show_in("ubuntu:GNOME", Some("GNOME;"), Some("ubuntu;")));
+            assert!(!show_in("KDE", None, Some("GNOME;KDE;")));
+            assert!(!show_in("", Some("GNOME;"), None));
+            assert!(show_in("", None, Some("KDE;")));
+            for invalid in ["a..b.desktop", "a.1b.desktop", "a/b.c.desktop", "a.b:c.desktop", "a.b"] {
+                assert!(bus_name(invalid).is_none());
+            }
+        }
+
+        #[test]
+        fn start_filters_the_menu_without_losing_an_installed_application() {
+            let d = scratch("start-desktops");
+            let apps = d.join("applications");
+            std::fs::create_dir_all(&apps).unwrap();
+            std::fs::write(apps.join("foreign.desktop"), desktop("Other", "/bin/true") + "OnlyShowIn=TestForeignSession;\n").unwrap();
+            std::fs::write(apps.join("here.desktop"), desktop("Here", "/bin/true") + "NotShowIn=TestForeignSession;\n").unwrap();
+            let dirs = std::slice::from_ref(&d);
+            assert_eq!(entries_in(dirs).iter().map(|e| &*e.id).collect::<Vec<_>>(), ["here.desktop"]);
+            assert_eq!(details_in(dirs).len(), 2);
+            launch_in(dirs, "foreign.desktop").unwrap();
+            let _ = std::fs::remove_dir_all(d);
+        }
+
+        #[test]
+        fn start_includes_applications_with_only_a_bus_launcher() {
+            let text = "[Desktop Entry]\nType=Application\nName=Books\nDBusActivatable=true\n";
+            assert!(entry_of("org.example.Books.desktop", text).is_some());
+            assert!(entry_of("invalid.desktop", text).is_none());
+            assert!(entry_of("org.example.Books.desktop", &format!("{text}Hidden=true\n")).is_none());
         }
 
         #[test]
