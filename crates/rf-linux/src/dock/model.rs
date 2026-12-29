@@ -408,10 +408,11 @@ impl HiddenPlaces {
     }
 }
 
-/// The middle island's items as the user wants them: hidden places, ignored apps, optional Task Manager and divider.
-pub fn shape(items: Vec<DockItem>, hidden_places: HiddenPlaces, ignored: &str, divider: bool, show_task_manager: bool) -> Vec<DockItem> {
+/// Match the same names and desktop IDs in the running, pinned and recent rows (#4875).
+pub fn ignored_apps(ignored: &str) -> impl Fn(&DockApp) -> bool {
     let ignored: Vec<String> = ignored.split([',', ';']).map(|s| s.trim().to_lowercase()).filter(|s| !s.is_empty()).collect();
-    let is_ignored = |a: &DockApp| {
+    move |a: &DockApp| {
+        if ignored.is_empty() { return false }
         let file = match &a.launch {
             Some(Launch::Exe { path, .. }) => path.file_name().map(|n| n.to_string_lossy().to_lowercase()),
             Some(Launch::Link(path)) => path.file_stem().map(|n| n.to_string_lossy().to_lowercase()),
@@ -419,15 +420,22 @@ pub fn shape(items: Vec<DockItem>, hidden_places: HiddenPlaces, ignored: &str, d
         };
         let name = a.name.to_lowercase();
         ignored.iter().any(|i| {
+            let matches_id = |id: &str| id == i || id.strip_suffix(".desktop") == Some(i.as_str());
             *i == name
+                || matches_id(&a.key)
                 || i.strip_suffix(".exe") == Some(name.as_str())
-                || file.as_deref().is_some_and(|f| f == i || f.strip_suffix(".exe") == Some(i.as_str()))
+                || file.as_deref().is_some_and(|f| matches_id(f) || f.strip_suffix(".exe") == Some(i.as_str()))
                 || a.key.ends_with(&format!("\\{i}"))
                 || a.key.ends_with(&format!("/{i}"))
                 || a.key.ends_with(&format!("\\{i}.exe"))
                 || a.key.ends_with(&format!("/{i}.exe"))
         })
-    };
+    }
+}
+
+/// The middle island's items as the user wants them: hidden places, ignored apps, optional Task Manager and divider.
+pub fn shape(items: Vec<DockItem>, hidden_places: HiddenPlaces, ignored: &str, divider: bool, show_task_manager: bool) -> Vec<DockItem> {
+    let is_ignored = ignored_apps(ignored);
     let mut out: Vec<DockItem> = items
         .into_iter()
         .filter(|i| match i {
@@ -559,6 +567,19 @@ mod tests {
         let items = vec![DockItem::Separator, DockItem::Place(Place::RecycleBin), DockItem::Place(Place::Downloads)];
         let hidden = HiddenPlaces { recycle_bin: true, ..HiddenPlaces::default() };
         assert_eq!(shape(items, hidden, "", false, false), vec![DockItem::Place(Place::Downloads)]);
+    }
+
+    #[test]
+    fn one_desktop_id_can_be_hidden_even_when_the_display_names_match() {
+        let pins = ["org.one.Editor.desktop", "org.two.Editor.desktop"].map(|id| {
+            super::super::pins::pin_from_desktop_entry(&crate::apps::App { name: "Editor".into(), id: id.into() })
+        });
+        let shown = |ignored| shape(merge(&pins, Vec::new(), 0), HiddenPlaces::ALL, ignored, false, false);
+        for id in ["org.one.Editor", "Other, org.one.Editor.desktop", " ; ORG.ONE.EDITOR "] {
+            assert!(matches!(&shown(id)[..], [DockItem::App(a)] if a.key == "org.two.editor.desktop"));
+        }
+        assert!(shown("editor").is_empty());
+        assert_eq!(shown("editor2").len(), 2);
     }
 
     #[test]

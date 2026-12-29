@@ -195,7 +195,7 @@ pub(crate) fn entries() -> Vec<Entry> {
             | "dock_labels" | "dock_text_color" | "dock_active_accent" | "dock_lively" | "dock_opacity"
             | "dock_start_size" | "dock_start_app_overview" | "dock_search"
             | "dock_start_icon" | "dock_start_recommended" | "dock_search_history" | "dock_search_radius"
-            | "dock_attention_bounce" | "dock_pins_left"
+            | "dock_attention_bounce" | "dock_pins_left" | "dock_recent_apps" | "dock_ignored_apps"
             | "dock_hover_previews" | "dock_preview_size" | "dock_preview_close_ms"
             | "dock_preview_open_ms" | "dock_preview_switch_ms" | "dock_preview_near" | "dock_preview_middle_close" | "dock_middle_click_close"
             | "dock_hide_recycle_bin" | "dock_hide_downloads" | "dock_running_divider"
@@ -207,6 +207,9 @@ pub(crate) fn entries() -> Vec<Entry> {
         ) || (workspaces && matches!(e.field, "dock_all_desktops" | "dock_open_on_clicked_monitor"))
             || (external && e.field == "dock_monitor_brightness"));
         for row in &mut all {
+            if row.field == "dock_ignored_apps" {
+                row.title = t!("Dock'ta gizlenecek uygulamalar (ad veya masaüstü kimliği)");
+            }
             if row.field == "dock_start_icon" {
                 row.desc = Some(t!("Başlat düğmesi için bir resim seçin. Sıfırla düğmesi rustyfiles logosuna döner."));
             }
@@ -2527,7 +2530,13 @@ fn live_control(p: &Palette, s: &Settings, e: &Entry) -> AnyElement {
         // (the window is titled with the row's own title, which holds the example: the list needs no text of its own)
         Control::Apps(get, set) => {
             // (two rows use this control: each has a clear button and an example of its own)
-            let (clear_id, example) = if e.id == "dock-fullscreen-ignored-apps" { ("dock-fullscreen-ignored-apps-clear", "FL64.exe, Lightshot.exe") } else { ("dock-ignored-apps-clear", "chrome.exe, Spotify") };
+            let (clear_id, example) = if e.id == "dock-fullscreen-ignored-apps" {
+                ("dock-fullscreen-ignored-apps-clear", "FL64.exe, Lightshot.exe")
+            } else if cfg!(target_os = "linux") {
+                ("dock-ignored-apps-clear", "org.gnome.Calculator, Spotify")
+            } else {
+                ("dock-ignored-apps-clear", "chrome.exe, Spotify")
+            };
             text_editor(e.id, p, get(s), set, clear_id, e.title, None, example.to_string(), false)
         }
         Control::Calendar(get, set) => text_editor(
@@ -3526,7 +3535,7 @@ mod tests {
             "dock_merge_left", "dock_side_tall", "dock_edge_gap", "dock_apps_left", "dock_left_centre_space", "dock_left_width",
             "dock_compact_when_thin", "dock_middle_low", "dock_labels", "dock_active_accent", "dock_text_color", "dock_lively",
             "dock_opacity", "dock_start_icon", "dock_search_radius", "dock_start_recommended", "dock_search_history",
-            "dock_attention_bounce", "dock_pins_left"]
+            "dock_attention_bounce", "dock_pins_left", "dock_recent_apps", "dock_ignored_apps"]
         {
             assert!(rows.iter().any(|e| e.field == field), "{field}");
         }

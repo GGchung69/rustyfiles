@@ -123,6 +123,21 @@ fn cached_details() -> Arc<[AppDetails]> {
     list
 }
 
+// A recent app stores its desktop ID in the same field as an executable.
+// Looking it up relative to the dock's working directory loses it on restart (#4875).
+pub fn launch_exists(path: &Path) -> bool {
+    if path.is_absolute() {
+        return path.is_file();
+    }
+    desktop_installed(path, &cached_details())
+}
+
+fn desktop_installed(path: &Path, entries: &[AppDetails]) -> bool {
+    path.to_str().is_some_and(|id| {
+        icon_name(id) && id.ends_with(".desktop") && entries.iter().any(|a| a.id == id)
+    })
+}
+
 // The window list has already read the installed names on its worker. Do not
 // read the whole applications directory again to label each running button.
 pub(super) fn installed_name(id: &str) -> Option<String> {
@@ -194,6 +209,17 @@ mod tests {
 
     fn info<'a>(wm_class: Option<&'a str>, app_id: Option<&'a str>, exe: Option<&'a str>) -> WindowIdentity<'a> {
         WindowIdentity { wm_instance: None, wm_class, app_id, exe: exe.map(Path::new) }
+    }
+
+    #[test]
+    fn recent_desktop_ids_must_still_be_installed_with_the_same_filename() {
+        let entries = [app("org.example.Editor.desktop", "editor", None)];
+        assert!(desktop_installed(Path::new("org.example.Editor.desktop"), &entries));
+        for missing in ["org.example.editor.desktop", "org.example.Editor", "Removed.desktop", "../org.example.Editor.desktop"] {
+            assert!(!desktop_installed(Path::new(missing), &entries));
+        }
+        assert!(!launch_exists(Path::new("/")));
+        assert!(launch_exists(&std::env::current_exe().unwrap()));
     }
 
     #[test]

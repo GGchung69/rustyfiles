@@ -3467,6 +3467,7 @@ pub const EN: &[(&str, &str)] = &[
     ("Örneğin bir sohbetin okunmamış ileti sayısı Dock'taki simgesinde görünür. Tepsi simgeleri gerekir; zaten çalışan bir uygulama rozetini yeniden başlatılınca gösterir.", "A chat's unread count, for example, shows on its icon on the Dock. Needs the tray icons; an app that was already running shows its badge after it is restarted."),
     ("Sabitlenmiş uygulamalarla sabitlenmemiş çalışan uygulamalar arasına bir çizgi konur.", "A line goes between the pinned apps and the running apps that are not pinned."),
     ("Dock'ta gösterilmeyecek uygulamalar (örneğin chrome.exe, Spotify)", "Apps not shown in the dock (for example chrome.exe, Spotify)"),
+    ("Dock'ta gizlenecek uygulamalar (ad veya masaüstü kimliği)", "Apps to hide from the dock (name or desktop ID)"),
     ("Daralsın da", "Narrower too"),
     ("Dock inceleşirken simgeler arasındaki boşluğu koruyarak orta adayı yatay olarak daraltır.", "Narrow the middle island as the dock becomes thin, preserving the gaps between icons."),
     // (the Turkish is the maintainer's to give; until then the key is the English)
