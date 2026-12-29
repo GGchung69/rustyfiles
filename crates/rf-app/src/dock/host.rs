@@ -52,6 +52,12 @@ use super::plan;
 use super::right::RightIsland;
 use crate::settings::Settings;
 
+#[cfg(target_os = "linux")]
+#[path = "linux_bar.rs"]
+mod linux_bar;
+#[cfg(target_os = "linux")]
+pub(super) use linux_bar::part as bar_part;
+
 /// How often the islands look at the brightness behind their glass: no faster than four times a second.
 const TONE_EVERY: Duration = Duration::from_millis(250);
 /// How often an active incoming remote-desktop session is checked while HyperGlass is enabled on the Dock.
@@ -356,16 +362,20 @@ pub struct Changes {
 }
 
 pub fn changes(old: &Prefs, new: &Prefs) -> Changes {
+    let side = old.side_tall != new.side_tall || old.radius != new.radius || old.edge_gap != new.edge_gap || old.position != new.position || old.apps_left != new.apps_left || old.left_centre != new.left_centre || old.low != new.low || old.one_bar() != new.one_bar();
+    #[cfg(target_os = "linux")]
+    let side = side || linux_bar::layout_changed(old, new);
     Changes {
         desktop_only: old.desktop_only != new.desktop_only,
-        reserve: old.reserve != new.reserve || old.keep_room != new.keep_room || old.position != new.position || old.edge_gap != new.edge_gap,
+        reserve: old.reserve != new.reserve || old.keep_room != new.keep_room || old.position != new.position || old.edge_gap != new.edge_gap
+            || (cfg!(target_os = "linux") && old.window_titles != new.window_titles),
         city: old.city != new.city || old.location != new.location,
         weather_unit: old.fahrenheit != new.fahrenheit,
         size: old.size != new.size || old.position != new.position || old.other_same != new.other_same || old.other_size != new.other_size,
         monitors: old.all_monitors != new.all_monitors,
         apps: old.apps_where != new.apps_where || old.pins_left != new.pins_left || old.pins_main_only != new.pins_main_only || old.all_desktops != new.all_desktops || old.window_titles != new.window_titles || old.icon_gap != new.icon_gap,
         // (a new corner radius: the islands' windows take new regions and their glass new corners, as when their height changes)
-        side: old.side_tall != new.side_tall || old.radius != new.radius || old.edge_gap != new.edge_gap || old.position != new.position || old.apps_left != new.apps_left || old.left_centre != new.left_centre || old.low != new.low || old.one_bar() != new.one_bar(),
+        side,
         side_size: old.side_same != new.side_same || old.side_size != new.side_size,
         status: old.status != new.status || old.position != new.position,
         search: old.search != new.search || old.start_main_only != new.start_main_only || old.position != new.position,
@@ -412,6 +422,8 @@ fn request_layer_size(last: &mut Option<Size<Pixels>>, wanted: Size<Pixels>) -> 
 /// the middle island's glass may widen. Device px. Kept (see `Dock::geo`) so the views do not ask Windows for it on every frame.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Geo {
+    #[cfg(target_os = "linux")]
+    bar: Option<linux_bar::Bar>,
     /// The monitor's DPI scale: device px per logical px of a window's own coordinates.
     pub scale: f32,
     /// Device px per dock unit (the monitor's scale times the dock's size): what the layout was worked out with. Equal to `scale` at the
@@ -661,7 +673,10 @@ impl Host {
         let (mon, area) = self.area_of(dock)?;
         let size = fitted_factor(&self.prefs, &mon, dock.id.is_home());
         let side_size = fitted_side_factor(&self.prefs, &mon, dock.id.is_home());
-        Some(geo_for(&mon, area, dock.widths, if self.prefs.low { dock.low_saving } else { 0.0 }, size, side_size, self.prefs.side_tall, self.prefs.apps_left, self.prefs.start_space(rf_win::dock::size::unit(mon.scale(), size), rf_win::dock::size::unit(mon.scale(), side_size)), self.prefs.position, self.prefs.unified, merged))
+        let geo = geo_for(&mon, area, dock.widths, if self.prefs.low { dock.low_saving } else { 0.0 }, size, side_size, self.prefs.side_tall, self.prefs.apps_left, self.prefs.start_space(rf_win::dock::size::unit(mon.scale(), size), rf_win::dock::size::unit(mon.scale(), side_size)), self.prefs.position, self.prefs.unified, merged);
+        #[cfg(target_os = "linux")]
+        let geo = geo.styled(&self.prefs, area, mon.rect);
+        Some(geo)
     }
 
     /// The scale and the size factor a dock is drawn at.
@@ -756,11 +771,9 @@ fn geo_for(mon: &MonitorInfo, area: Rect, widths: Widths, low_saving: f32, size:
         let w = &mut placements.middle.window;
         *w = Rect { left: w.left.max(mon.rect.left), right: w.right.min(mon.rect.right), ..*w };
     }
-    #[cfg(target_os = "linux")]
-    if super::linux::wayland() {
-        super::linux::layer_windows(&mut placements, mon.rect, edge);
-    }
     Geo {
+        #[cfg(target_os = "linux")]
+        bar: None,
         scale,
         unit,
         side_unit,
@@ -858,7 +871,7 @@ fn bar_offset(edge: DockEdge, (dx, dy): (i32, i32)) -> (i32, i32) {
 
 /// True when One island is active in solid/plain mode (painted natively by GPUI with square touching inner seam).
 pub fn unified_solid(cx: &App) -> bool {
-    cx.try_global::<Host>().is_some_and(|h| h.prefs.unified && (h.effective_plain() || !crate::settings::glass_available()))
+    cx.try_global::<Host>().is_some_and(|h| h.prefs.unified && (cfg!(target_os = "linux") || h.effective_plain() || !crate::settings::glass_available()))
 }
 
 /// True while an active incoming remote-desktop session is temporarily forcing the Dock onto its solid fill.
@@ -1322,6 +1335,8 @@ impl<V: Render + 'static> Render for Frame<V> {
         let font = dock_font(cx);
         let frame = div().size_full().when_some(font, |d, f| d.font_family(f)).pl(px(l)).pt(px(t)).pr(px(r)).pb(px(b));
         #[cfg(target_os = "linux")]
+        let frame = frame.children(linux_bar::background(self.mon, self.kind, cx));
+        #[cfg(target_os = "linux")]
         let frame = frame.when(super::linux::wayland(), |frame| {
             let (mon, kind) = (self.mon, self.kind);
             let rect = cx.try_global::<Host>().and_then(|h| h.dock(mon)?.geo).map(|g| g.placement(kind).window);
@@ -1333,21 +1348,25 @@ impl<V: Render + 'static> Render for Frame<V> {
         #[cfg(target_os = "linux")]
         let slide = local_slide(self.mon, self.kind, cx);
         #[cfg(target_os = "linux")]
-        if self.inset && super::linux::wayland() {
+        if self.inset {
             // Transparent padding before a centred Start button belongs to
             // the window underneath it. Translate the hit box with the slide.
             let (x, y) = slide.unwrap_or_default();
             let view = _window.viewport_size();
             let w = (f32::from(view.width) - l - r).max(1.);
             let h = (f32::from(view.height) - t - b).max(1.);
-            _window.set_input_region(Some(&[Bounds::new(point(px(l + x), px(t + y)), size(px(w), px(h)))]));
+            let control = Bounds::new(point(px(l + x), px(t + y)), size(px(w), px(h)));
+            if let Some(bar) = bar_part(self.mon, self.kind, cx) {
+                // Layer coordinates are already logical. A second division
+                // lost the outer edge and the far end on scaled displays.
+                let scale = if super::linux::wayland() { 1. } else { _window.scale_factor() };
+                _window.set_input_region(Some(&[control, linux_bar::bounds(bar, scale, (x, y))]));
+            } else {
+                _window.set_input_region(Some(&[control]));
+            }
         }
         #[cfg(target_os = "linux")]
         if let Some((x, y)) = slide {
-            if self.kind != Kind::Middle && !super::linux::wayland() {
-                let bounds = Bounds::new(point(px(x), px(y)), _window.viewport_size());
-                _window.set_input_region(Some(&[bounds]));
-            }
             return div().size_full().overflow_hidden()
                 .child(frame.absolute().left(px(x)).top(px(y)).child(self.inner.clone()));
         }
@@ -1655,7 +1674,7 @@ pub fn set_middle_frame(mon: MonId, glass: &Rc<RefCell<IslandGlass>>, shape: [f3
     let (region, pill_moved, move_right, lead_moved) = {
         let Some(host) = host_mut(cx) else { return };
         let unified = host.prefs.unified;
-        let use_glass_pill = unified && !host.effective_plain() && crate::settings::glass_available();
+        let use_glass_pill = unified && !cfg!(target_os = "linux") && !host.effective_plain() && crate::settings::glass_available();
         let edge = host.prefs.position;
         let Some(dock) = host.dock_mut(mon) else { return };
         let live = dock.geo.map(|g| {
@@ -4723,6 +4742,8 @@ pub fn run(messages: Option<UnboundedReceiver<String>>, cx: &mut App) {
     let left = plan::left_length(true, Content::HOME.search, prefs.position == DockEdge::Right, prefs.merge_left, None, None);
     let widths = Widths { left, middle: plan::middle_width_at_rest(2, 0), right: plan::right_width(&lines) };
     let geo = geo_for(&monitor, area, widths, 0.0, size, side_size, prefs.side_tall, prefs.apps_left, prefs.start_space(rf_win::dock::size::unit(scale, size), rf_win::dock::size::unit(scale, side_size)), prefs.position, prefs.unified, prefs.merge_left);
+    #[cfg(target_os = "linux")]
+    let geo = geo.styled(&prefs, area, monitor.rect);
 
     let mut home = Dock {
         id: MonId::HOME,
@@ -5890,7 +5911,7 @@ mod tests {
     fn geo(monitor: Rect, work: Rect, scale: f32) -> Geo {
         let widths = Widths { left: 330.0, middle: 600.0, right: 280.0 };
         let islands = layout::islands(work, scale, widths);
-        Geo { scale, unit: scale, side_unit: scale, islands, placements: layout::placements(&islands, monitor, scale, false), growth_px: layout::growth_room(&islands, scale), slack_px: 0, merged: false, area_width: work.width() }
+        Geo { #[cfg(target_os = "linux")] bar: None, scale, unit: scale, side_unit: scale, islands, placements: layout::placements(&islands, monitor, scale, false), growth_px: layout::growth_room(&islands, scale), slack_px: 0, merged: false, area_width: work.width() }
     }
 
     /// The Start panel (its real size, `START_SIZE`: 642 x 720) over the left island and the control centre (360 x 400) over the right one, placed from the glass.

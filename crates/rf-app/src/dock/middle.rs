@@ -2143,6 +2143,10 @@ impl Render for MiddleIsland {
         self.glass.borrow_mut().set_hidden(empty);
         // the palette follows the tone (what is behind the glass), the fill below it is the island's own while the glass is not running
         let (pal, fallback) = super::host::frame_palette(&self.glass, window);
+        #[cfg(target_os = "linux")]
+        let bar = host::bar_part(mon, Kind::Middle, cx);
+        #[cfg(target_os = "linux")]
+        let fallback = fallback && bar.is_none();
         let strength = cx.global::<Settings>().dock_hover().strength();
         // "Highlight": the icons do not grow, the one under the pointer stands on a plate as on Windows' taskbar
         let highlight = cx.global::<Settings>().dock_hover().highlights();
@@ -2429,6 +2433,12 @@ impl Render for MiddleIsland {
         let snow = (!empty && crate::seasonal::on_dock(cx) && !self.glass.borrow().merged() && !super::snow_strip::covers(mon, cx))
             .then(|| crate::seasonal::snow_cap(Some(physical_glass.map(|v| v / env.scale)), r_px / env.scale, pal.mix < 0.5));
         let parts = hit::parts(physical_glass, r_px, &boxes, (physical_w * scale).round() as i32, (physical_h * scale).round() as i32);
+        #[cfg(target_os = "linux")]
+        let parts = {
+            let mut parts = parts;
+            if let Some(strip) = bar { parts.push(hit::Part::Rect(strip)); }
+            parts
+        };
         #[cfg(target_os = "linux")]
         super::linux::input_region(window, &parts, env.scale, host::local_slide(mon, Kind::Middle, cx).unwrap_or_default());
         host::set_middle_frame(mon, &self.glass, physical_glass, parts, cx);

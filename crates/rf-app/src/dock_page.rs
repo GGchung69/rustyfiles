@@ -191,6 +191,7 @@ pub(crate) fn entries() -> Vec<Entry> {
             | "dock_autohide" | "dock_autohide_delay" | "dock_reveal_delay" | "dock_autohide_slide" | "dock_animation_speed"
             | "dock_autohide_windows" | "dock_ignore_attention" | "dock_apps_where" | "dock_sway_scratchpad"
             | "dock_thin_when_maximized" | "dock_keep_thin_on_hover" | "dock_thin_when_idle" | "dock_compact_when_thin" | "dock_middle_low"
+            | "dock_backdrop_always" | "dock_window_titles" | "dock_window_title_size" | "dock_bar_app_theme"
             | "dock_corner_radius" | "dock_panel_radius" | "dock_icon_gap" | "dock_magnify" | "dock_lock_icons" | "dock_start_grow"
             | "dock_labels" | "dock_text_color" | "dock_active_accent" | "dock_lively" | "dock_opacity"
             | "dock_start_size" | "dock_start_app_overview" | "dock_search"
@@ -207,6 +208,12 @@ pub(crate) fn entries() -> Vec<Entry> {
         ) || (workspaces && matches!(e.field, "dock_all_desktops" | "dock_open_on_clicked_monitor"))
             || (external && e.field == "dock_monitor_brightness"));
         for row in &mut all {
+            if row.field == "dock_backdrop_always" {
+                row.desc = Some(t!("Adaları ayrı ayrı, birleşik veya ekran boyunca tek çubuk olarak gösterin. Çubuk için ekranda yer ayrılır."));
+            }
+            if row.field == "dock_bar_app_theme" {
+                row.desc = Some(t!("Tek çubuk ve panelleri rustyfiles temasının renklerini kullanır."));
+            }
             if row.field == "dock_start_grow" {
                 row.desc = Some(t!("Paneller, açıldıkları adadan ekrana doğru büyür ve kapanırken geri küçülür. Animasyonlar kapalıysa hemen açılır."));
             }
@@ -3306,12 +3313,8 @@ mod tests {
         // and that one field gives one line, the style's
         let s = Settings { dock_maximized_backdrop: crate::settings::DockMaximizedBackdrop::Blur, ..Default::default() };
         let rows = super::changed_rows(&s);
-        if cfg!(target_os = "linux") {
-            assert!(rows.is_empty(), "a Windows-only backdrop change has no Linux control");
-        } else {
-            assert_eq!(rows.len(), 1, "{:?}", rows.iter().map(|r| r.0).collect::<Vec<_>>());
-            assert_eq!(rows[0].3, ["dock_backdrop_always", IN_TWO_ROWS, "dock_unified"]);
-        }
+        assert_eq!(rows.len(), 1, "{:?}", rows.iter().map(|r| r.0).collect::<Vec<_>>());
+        assert_eq!(rows[0].3, ["dock_backdrop_always", IN_TWO_ROWS, "dock_unified"]);
     }
 
     /// The menu of a row: its default in words where a word says it, no reset for the Dock switch the shell holds on, and the path
@@ -3541,7 +3544,8 @@ mod tests {
             "dock_merge_left", "dock_side_tall", "dock_edge_gap", "dock_apps_left", "dock_left_centre_space", "dock_left_width",
             "dock_compact_when_thin", "dock_middle_low", "dock_labels", "dock_active_accent", "dock_text_color", "dock_lively",
             "dock_opacity", "dock_start_icon", "dock_search_radius", "dock_start_recommended", "dock_search_history",
-            "dock_attention_bounce", "dock_pins_left", "dock_recent_apps", "dock_ignored_apps", "dock_panel_radius", "dock_start_grow"]
+            "dock_attention_bounce", "dock_pins_left", "dock_recent_apps", "dock_ignored_apps", "dock_panel_radius", "dock_start_grow",
+            "dock_backdrop_always", "dock_window_titles", "dock_window_title_size", "dock_bar_app_theme"]
         {
             assert!(rows.iter().any(|e| e.field == field), "{field}");
         }

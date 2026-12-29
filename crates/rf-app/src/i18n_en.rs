@@ -3470,6 +3470,8 @@ pub const EN: &[(&str, &str)] = &[
     ("Sabitlenmiş uygulamalarla sabitlenmemiş çalışan uygulamalar arasına bir çizgi konur.", "A line goes between the pinned apps and the running apps that are not pinned."),
     ("Dock'ta gösterilmeyecek uygulamalar (örneğin chrome.exe, Spotify)", "Apps not shown in the dock (for example chrome.exe, Spotify)"),
     ("Dock'ta gizlenecek uygulamalar (ad veya masaüstü kimliği)", "Apps to hide from the dock (name or desktop ID)"),
+    ("Adaları ayrı ayrı, birleşik veya ekran boyunca tek çubuk olarak gösterin. Çubuk için ekranda yer ayrılır.", "Show separate islands, one joined island or a bar across the screen. A bar reserves space along the screen edge."),
+    ("Tek çubuk ve panelleri rustyfiles temasının renklerini kullanır.", "The bar and its panels use the colours of the rustyfiles theme."),
     ("Paneller, açıldıkları adadan ekrana doğru büyür ve kapanırken geri küçülür. Animasyonlar kapalıysa hemen açılır.", "Panels expand from the island that opens them and shrink back when closed. With animations off, they open immediately."),
     ("Başlat, denetim merkezi, takvim ve gizli simgeler panelinin köşeleri.", "Corners of Start, control centre, calendar and hidden icon panels."),
     ("Daralsın da", "Narrower too"),
