@@ -76,6 +76,26 @@ pub fn start(launch: &Launch) -> anyhow::Result<()> {
     }
 }
 
+/// Activate often just focuses an existing window. For middle click,
+/// Shift+click and New window, use the launcher's own action when it
+/// has one. An explicit command line always keeps its arguments (#4875).
+pub fn start_another(launch: &Launch) -> anyhow::Result<()> {
+    let file = match launch {
+        Launch::Packaged(id) => crate::apps::entry_path(id),
+        Launch::Link(path) if is_desktop_file(path) => Some(path.clone()),
+        Launch::Exe { path, args } if args.is_empty() && is_desktop_file(path) => {
+            if path.components().count() > 1 && path.is_file() {
+                Some(path.clone())
+            } else {
+                path.file_name().and_then(|s| s.to_str()).and_then(crate::apps::entry_path)
+            }
+        }
+        _ => None,
+    };
+    if let Some(file) = file && crate::apps::launch_new_window(&file)? { return Ok(()); }
+    start(launch)
+}
+
 /// Starts an executable and asks for its task window to come forward. Stage 1 has no window activation, so this is [`start`].
 pub fn start_and_activate(launch: &Launch, _front: isize) -> anyhow::Result<()> {
     start(launch)
@@ -231,6 +251,34 @@ mod tests {
 #[cfg(test)]
 mod linux_launch_tests {
     use super::*;
+
+    #[test]
+    fn a_regular_click_and_a_new_window_use_different_commands() {
+        let dir = std::env::temp_dir().join(format!("rf-launch-window-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("writer.desktop");
+        std::fs::write(&file, format!(
+            "[Desktop Entry]\nType=Application\nName=Writer\nNoDisplay=true\nPath={}\nExec=/usr/bin/touch normal\nActions=new-window;\n\
+             [Desktop Action new-window]\nName=New window\nExec=/usr/bin/touch another\n", dir.display()
+        )).unwrap();
+        let pin = Launch::Link(file.clone());
+        let wait = |name: &str| {
+            for _ in 0..100 {
+                if dir.join(name).exists() { return; }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            panic!("missing {name}");
+        };
+        start_another(&pin).unwrap();
+        wait("another");
+        assert!(!dir.join("normal").exists());
+        start(&pin).unwrap();
+        wait("normal");
+        start_another(&Launch::Exe { path: file, args: "explicit".into() }).unwrap();
+        wait("explicit");
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     #[test]
     fn a_desktop_file_starts_its_exec_line() {

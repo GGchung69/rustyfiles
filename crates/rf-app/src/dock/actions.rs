@@ -306,6 +306,11 @@ fn perform(action: ClickAction, launch: Option<Launch>, here: Option<super::open
 fn perform_in_app(action: ClickAction, launch: Option<&Launch>, cursor: (i32, i32), allow_tray_restore: bool) -> anyhow::Result<()> {
     if action == ClickAction::Start {
         let Some(l) = launch else { return Ok(()) };
+        #[cfg(target_os = "linux")]
+        if !allow_tray_restore {
+            // The user explicitly asked for another instance (#4875).
+            return rf_win::dock::launch::start_another(l);
+        }
         if allow_tray_restore
             && let Some(exe) = rf_win::dock::launch::resolve_tray_chat_program(l)
             && restore_tray_chat_program(&exe, cursor)

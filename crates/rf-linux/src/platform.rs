@@ -667,17 +667,42 @@ pub mod apps {
         }).collect()
     }
 
-    fn action_entry(id: &str) -> Option<(PathBuf, Entry, Vec<Action>)> {
-        let file = entry_path(id)?;
-        let text = std::fs::read_to_string(&file).ok()?;
+    fn file_actions(id: &str, file: &Path) -> Option<(Entry, Vec<Action>)> {
+        let text = std::fs::read_to_string(file).ok()?;
         let lang = crate::openwith::language(|k| std::env::var(k).ok());
         let entry = entry_named(id, &text, &lang)?;
         let actions = actions_in(&text, &lang, entry.dbus);
+        Some((entry, actions))
+    }
+
+    fn action_entry(id: &str) -> Option<(PathBuf, Entry, Vec<Action>)> {
+        let file = entry_path(id)?;
+        let (entry, actions) = file_actions(id, &file)?;
         Some((file, entry, actions))
     }
 
+    // A generic "new" action can compose mail or create a document. Only
+    // use a window action the launcher lists explicitly, never its label.
+    fn new_window_action(actions: &[Action]) -> Option<usize> {
+        ["new-window", "NewWindow", "new_window", "new-empty-window"].iter()
+            .find_map(|id| actions.iter().position(|a| a.id.eq_ignore_ascii_case(id)))
+    }
+
+    pub(crate) fn launch_new_window(file: &Path) -> anyhow::Result<bool> {
+        let Some(id) = file.file_name().and_then(|s| s.to_str()) else { return Ok(false) };
+        let Some((mut entry, mut actions)) = file_actions(id, file) else { return Ok(false) };
+        let Some(i) = new_window_action(&actions) else { return Ok(false) };
+        let action = actions.remove(i);
+        entry.exec = action.exec;
+        launch_entry(file, &entry, Some(&action.id))?;
+        Ok(true)
+    }
+
     pub(crate) fn actions(id: &str) -> Vec<Action> {
-        action_entry(id).map(|(_, _, actions)| actions).unwrap_or_default()
+        let mut actions = action_entry(id).map(|(_, _, actions)| actions).unwrap_or_default();
+        // The dock already has a New window row for this action.
+        if let Some(i) = new_window_action(&actions) { actions.remove(i); }
+        actions
     }
 
     pub(crate) fn launch_action(id: &str, key: &str) -> anyhow::Result<()> {
@@ -763,6 +788,20 @@ pub mod apps {
             let _ = std::fs::remove_dir_all(&d);
             std::fs::create_dir_all(&d).unwrap();
             d
+        }
+
+        #[test]
+        fn another_window_uses_the_desktop_action_id_even_with_a_localized_name() {
+            let text = "[Desktop Entry]\nActions=new;new-private-window;NewWindow;new-window;\n\
+                [Desktop Action new]\nName=New Window\nExec=app --compose\n\
+                [Desktop Action new-private-window]\nName=Private\nExec=app --private\n\
+                [Desktop Action NewWindow]\nName=Fenêtre\nExec=app --other\n\
+                [Desktop Action new-window]\nName=Yeni pencere\n";
+            let actions = actions_in(text, "tr", true);
+            assert_eq!(new_window_action(&actions), Some(3));
+            assert_eq!(new_window_action(&actions[..2]), None);
+            assert_eq!(new_window_action(&actions_in(text, "tr", false)), Some(2));
+            assert_eq!(new_window_action(&actions_in(&text.replace("NewWindow;new-window;", ""), "tr", true)), None);
         }
 
         #[test]
