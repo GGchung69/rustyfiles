@@ -10,6 +10,7 @@ use std::time::Duration;
 use crossbeam_channel::{RecvTimeoutError, Sender};
 
 mod wayland;
+pub use wayland::set_sway_scratchpad;
 pub(crate) use wayland::{has_date_menu, toggle_date_menu};
 mod x11;
 
@@ -153,6 +154,14 @@ pub fn dock_needs_xwayland() -> bool {
 
 pub fn wayland_session() -> bool {
     !XWAYLAND_DOCK.get().copied().unwrap_or(false) && wayland::uses_wayland(std::env::var_os("WAYLAND_DISPLAY").as_deref())
+}
+
+/// Sway does not set XDG_CURRENT_DESKTOP in every session. A nested
+/// compositor can inherit SWAYSOCK, so respect a different desktop (#4875).
+pub fn sway_session() -> bool {
+    let desktop = std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default();
+    wayland_session() && std::env::var_os("SWAYSOCK").is_some_and(|p| std::path::Path::new(&p).is_absolute())
+        && (desktop.is_empty() || desktop.split(':').any(|d| d.eq_ignore_ascii_case("sway")))
 }
 
 // X11 reserves the high three bits of a resource id. Keep GNOME's native

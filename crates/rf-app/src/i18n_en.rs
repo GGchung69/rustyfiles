@@ -3542,6 +3542,8 @@ pub const EN: &[(&str, &str)] = &[
     ("Ana ekranda hepsi, diğerlerinde pencereninki", "All on the main screen, each window's on the others"),
     ("Sabit uygulamalar yalnızca ana ekranda", "Pinned apps on the main screen only"),
     ("Tüm masaüstlerindeki pencereleri göster", "Show windows from all desktops"),
+    ("Sway'de pencereleri scratchpad'e küçült", "Minimize windows to the Sway scratchpad"),
+    ("Etkin pencereyi gizlemek için simgesine tıklayın. Yeniden tıklayınca pencere geri gelir. Karmaşık döşeme düzenlerinde pencerenin yeri değişebilir.", "Click the active window's icon to hide it. Click again to bring it back. Its position in a complex tiling layout may change."),
     ("Dock, diğer sanal masaüstlerinde açık olan uygulamaları da gösterir; birine tıklayınca Windows onun masaüstüne geçer. Kapalıyken yalnızca bulunduğunuz masaüstündekiler görünür.", "The Dock also shows the apps open on your other virtual desktops; clicking one takes you to its desktop. Off: only those on the desktop you are on."),
     ("Her ekranda bir Dock varken sabitlenmiş ama o ekranda çalışmayan uygulamalar yalnızca ana ekranın Dock'unda durur; diğer ekranlardaki Dock'lar yalnızca çalışan uygulamaları gösterir.", "With a Dock on every monitor, pinned apps that aren't running there stay on the main screen's Dock; other monitors' Docks show only running apps."),
     ("Geri Dönüşüm Kutusu ve İndirilenler yalnızca ana ekranda", "Show the Recycle Bin and Downloads only on the main monitor's Dock"),

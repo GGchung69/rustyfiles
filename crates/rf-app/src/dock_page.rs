@@ -170,20 +170,25 @@ pub(crate) fn entries() -> Vec<Entry> {
     // The same table drives navigation, search and reset. Only offer controls that the
     // Linux islands implement. The desktop, global shortcuts and Alt+Tab belong to the compositor.
     let mut all = catalog();
+    #[cfg(target_os = "linux")]
+    let sway = rf_win::tasklist::sway_session();
+    #[cfg(not(target_os = "linux"))]
+    let sway = false;
+    if !sway { all.retain(|e| e.field != "dock_sway_scratchpad"); }
     if cfg!(target_os = "linux") {
         #[cfg(target_os = "linux")]
         let external = rf_win::sysstatus::brightness::supports_external();
         #[cfg(not(target_os = "linux"))]
         let external = false;
         // wlr-foreign-toplevel does not report workspaces (#4875).
-        let workspaces = std::env::var_os("WAYLAND_DISPLAY").is_none_or(|v| v.is_empty())
+        let workspaces = sway || std::env::var_os("WAYLAND_DISPLAY").is_none_or(|v| v.is_empty())
             || std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default().split(':')
                 .any(|d| d.eq_ignore_ascii_case("KDE") || d.eq_ignore_ascii_case("GNOME"));
         all.retain(|e| matches!(e.field,
             "dock_enabled" | "dock_size" | "dock_position" | "dock_all_monitors" | "dock_reserve"
             | "dock_pins_main_only" | "dock_places_main_only" | "dock_start_main_only" | "dock_autohide_keep_room"
             | "dock_autohide" | "dock_autohide_delay" | "dock_reveal_delay"
-            | "dock_autohide_windows" | "dock_ignore_attention" | "dock_apps_where"
+            | "dock_autohide_windows" | "dock_ignore_attention" | "dock_apps_where" | "dock_sway_scratchpad"
             | "dock_thin_when_maximized" | "dock_keep_thin_on_hover" | "dock_thin_when_idle"
             | "dock_corner_radius" | "dock_icon_gap" | "dock_magnify" | "dock_lock_icons"
             | "dock_start_size" | "dock_start_app_overview" | "dock_search"
@@ -212,7 +217,7 @@ pub(crate) fn entries() -> Vec<Entry> {
 }
 
 /// All controls, including the shell and taskbar controls available only on Windows.
-fn catalog() -> Vec<Entry> {
+pub(crate) fn catalog() -> Vec<Entry> {
     let mut all = dock_rows();
     all.extend(look_rows());
     all.extend(start_rows());
@@ -1166,6 +1171,16 @@ fn apps_rows() -> Vec<Entry> {
             t!("Tüm masaüstlerindeki pencereleri göster"),
             Some(t!("Dock, diğer sanal masaüstlerinde açık olan uygulamaları da gösterir; birine tıklayınca Windows onun masaüstüne geçer. Kapalıyken yalnızca bulunduğunuz masaüstündekiler görünür.")),
             Control::Switch(|s| s.dock_all_desktops, |s, v| s.dock_all_desktops = v),
+        ),
+        e(
+            "dock-sway-scratchpad",
+            "dock_sway_scratchpad",
+            Apps,
+            dock,
+            L::Layers,
+            t!("Sway'de pencereleri scratchpad'e küçült"),
+            Some(t!("Etkin pencereyi gizlemek için simgesine tıklayın. Yeniden tıklayınca pencere geri gelir. Karmaşık döşeme düzenlerinde pencerenin yeri değişebilir.")),
+            Control::Switch(|s| s.dock_sway_scratchpad, |s, v| s.dock_sway_scratchpad = v),
         ),
         e(
             "dock-recent-apps",
@@ -2946,7 +2961,7 @@ mod tests {
         assert_eq!(ids(Section::Look), ["dock_backdrop_always", "dock_maximized_backdrop", "dock_bar_app_theme", "dock_window_titles", "dock_window_title_size", "dock_backdrop_hide_maximized", "dock_corner_radius", "dock_panel_radius", "dock_search_radius", "dock_icon_gap", "dock_labels", "dock_text_color", "dock_windows_font", "dock_active_accent", "dock_magnify", "dock_lively", "dock_animation_speed", "dock_start_grow", "dock_lock_icons", "dock_thin_when_maximized", "dock_keep_thin_on_hover", "dock_thin_when_idle", "dock_compact_when_thin", "dock_middle_low"]);
         assert_eq!(ids(Section::Glass), ["dock_opaque", "dock_opacity", "dock_adaptive_tone", "dock_icon_shadow", "dock_performance"]);
         assert_eq!(ids(Section::Start), ["dock_apps_left", "dock_left_centre_space", "dock_left_width", "dock_own_start", "dock_start_icon", "dock_start_logo_round", "dock_start_app_overview", "dock_start_recommended", "dock_start_size", "dock_power_skip_confirmation", "shell_win_key", "dock_win_search", "dock_leave_digits", "dock_search", "dock_search_hypersearch", "dock_search_history", "dock_weather_city", "dock_weather_colors"]);
-        assert_eq!(ids(Section::Apps), ["dock_hyperisland", "dock_hyperisland_lock_keys", "dock_hyperisland_hide_music_fullscreen", "dock_hover_previews", "dock_preview_size", "dock_preview_open_ms", "dock_preview_switch_ms", "dock_preview_close_ms", "dock_preview_near", "dock_preview_controls", "dock_preview_middle_close", "dock_middle_click_end_task", "dock_app_menu", "dock_middle_click_close", "dock_attention_bounce", "dock_ignore_attention", "dock_app_badges", "dock_pins_left", "dock_running_divider", "dock_all_desktops", "dock_recent_apps", "dock_hide_recycle_bin", "dock_hide_downloads", "dock_show_task_manager", "dock_task_manager_program", "dock_ignored_apps", "dock_scroll_volume", "dock_scroll_volume_step"]);
+        assert_eq!(ids(Section::Apps), ["dock_hyperisland", "dock_hyperisland_lock_keys", "dock_hyperisland_hide_music_fullscreen", "dock_hover_previews", "dock_preview_size", "dock_preview_open_ms", "dock_preview_switch_ms", "dock_preview_close_ms", "dock_preview_near", "dock_preview_controls", "dock_preview_middle_close", "dock_middle_click_end_task", "dock_app_menu", "dock_middle_click_close", "dock_attention_bounce", "dock_ignore_attention", "dock_app_badges", "dock_pins_left", "dock_running_divider", "dock_all_desktops", "dock_sway_scratchpad", "dock_recent_apps", "dock_hide_recycle_bin", "dock_hide_downloads", "dock_show_task_manager", "dock_task_manager_program", "dock_ignored_apps", "dock_scroll_volume", "dock_scroll_volume_step"]);
         assert_eq!(ids(Section::AltTab), ["shell_own_switcher", "dock_switcher_hover_selects", "dock_switcher_glass", "dock_switcher_leave_grave"]);
         assert_eq!(ids(Section::Keys), ["dock_leave_win_shift_s", "dock_leave_win_v"]);
         assert_eq!(ids(Section::HyperTask), ["dock_hypertask"]);
@@ -3448,6 +3463,19 @@ mod tests {
         let off = Settings { dock_enabled: false, ..Default::default() };
         let off_extras = if cfg!(windows) { 2 + crate::dock::weather_card::cards(&p, &off).len() + 3 + 1 } else { 0 };
         assert_eq!(page(&p, &off, None, None, None).len(), 1 + sections + all.len() + off_extras);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn sway_minimizing_is_opt_in_and_only_offered_in_sway() {
+        let e = entries().into_iter().find(|e| e.field == "dock_sway_scratchpad").unwrap();
+        let Control::Switch(get, set) = e.control else { panic!("a switch") };
+        let mut s = Settings::default();
+        assert!(!get(&s));
+        set(&mut s, true);
+        assert!(s.dock_sway_scratchpad);
+        assert_eq!(super::entries().iter().any(|row| row.field == e.field), rf_win::tasklist::sway_session());
+        assert_eq!(crate::settings_view::row_of_id(e.field).unwrap().1.as_deref(), Some(e.title));
     }
 
     #[cfg(target_os = "linux")]

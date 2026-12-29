@@ -913,7 +913,10 @@ pub(crate) fn row_of_id(id: &str) -> Option<(Sub, Option<String>)> {
     if id == "action:speed_test" {
         return Some((Sub::Diagnostics, None));
     }
-    if let Some(e) = crate::dock_page::entries().into_iter().find(|e| e.field == id) {
+    // The same settings file can be used in different sessions. Its persisted
+    // rows (including Sway's scratchpad) keep their titles for a page reset
+    // even when this session does not offer the switch (#4875).
+    if let Some(e) = crate::dock_page::catalog().into_iter().find(|e| e.field == id) {
         return Some((e.section.sub(), Some(e.title.to_string())));
     }
     if let Some(e) = crate::desktop_page::entries().into_iter().find(|e| e.field == id) {

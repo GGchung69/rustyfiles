@@ -185,7 +185,7 @@ fn serve(bus: &mut SessionBus, owner: &str, shared: &Windows, commands: &Receive
                         if let Some(json) = Reader::new(&m.body, m.le).string()
                             && let Ok(layout) = outputs(json)
                         {
-                            crate::dock::system::set_kwin_layout(layout);
+                            crate::dock::system::set_wayland_layout(layout);
                         }
                         if m.flags & FLAG_NO_REPLY_EXPECTED == 0 {
                             bus.send_reply(m.serial, Some(owner), None, &[])?;

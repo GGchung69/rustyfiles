@@ -487,6 +487,7 @@ pub(crate) const PLACEMENT: &[Place] = {
     p("dock_scroll_volume_step", Some(DockApps), Top),
     p("dock_ignore_attention", Some(DockApps), Top),
     p("dock_all_desktops", Some(DockApps), Top),
+    p("dock_sway_scratchpad", Some(DockApps), Top),
     p("dock_cc_windows_button", Some(DockTray), Top),
     p("dock_calendar_weeks", Some(DockTray), Child),
     p("dock_scroll_volume", Some(DockApps), Top),

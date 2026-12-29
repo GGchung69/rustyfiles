@@ -3935,6 +3935,8 @@ fn apply_reloaded(fresh: Option<Settings>, stamp: Option<SystemTime>, cx: &mut A
     }
     fresh.apply_side_effects();
     let new = Prefs::of(&fresh);
+    #[cfg(target_os = "linux")]
+    rf_win::tasklist::set_sway_scratchpad(fresh.dock_sway_scratchpad);
     rf_win::dock::attention::set_ignored(fresh.dock_ignore_attention);
     cx.set_global(fresh);
     // The desktop follows the file manager's font, even while a dock panel has its own input theme.
@@ -4386,7 +4388,7 @@ fn publish_linux_displays(cx: &App) -> bool {
         .map(|d| {
             let id = d.id();
             let name = super::linux::display_name(d.as_ref());
-            let logical = rf_win::dock::system::kwin_bounds(&name);
+            let logical = rf_win::dock::system::wayland_bounds(&name);
             (name, logical.unwrap_or_else(|| rect_of(d.bounds())), logical.unwrap_or_else(|| rect_of(d.visible_bounds())), primary.is_some_and(|p| p == id))
         })
         .collect();
@@ -4413,6 +4415,7 @@ pub fn run(messages: Option<UnboundedReceiver<String>>, cx: &mut App) {
     #[cfg(target_os = "linux")]
     {
         publish_linux_displays(cx);
+        rf_win::tasklist::set_sway_scratchpad(cx.global::<Settings>().dock_sway_scratchpad);
         cx.background_spawn(async { rf_win::dock::power::prepare() }).detach();
         cx.on_app_quit(|cx| cx.background_spawn(async { rf_win::tasklist::stop_dock() })).detach();
         cx.observe_displays(|_, cx| {

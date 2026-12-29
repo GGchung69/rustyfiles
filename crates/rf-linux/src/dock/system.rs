@@ -25,20 +25,20 @@ impl MonitorInfo {
 }
 
 static DISPLAYS: Mutex<Vec<super::monitors::Display>> = Mutex::new(Vec::new());
-static KWIN_LAYOUT: Mutex<Vec<(String, Rect)>> = Mutex::new(Vec::new());
+static WAYLAND_LAYOUT: Mutex<Vec<(String, Rect)>> = Mutex::new(Vec::new());
 
-// The same coordinate space as KWin's frameGeometry, including outputs
+// The same coordinate space as KWin's frameGeometry or Sway's tree, including outputs
 // with a different scale from their neighbour (#4875).
-pub(crate) fn set_kwin_layout(layout: Vec<(String, Rect)>) {
-    let mut last = KWIN_LAYOUT.lock().unwrap_or_else(|p| p.into_inner());
+pub(crate) fn set_wayland_layout(layout: Vec<(String, Rect)>) {
+    let mut last = WAYLAND_LAYOUT.lock().unwrap_or_else(|p| p.into_inner());
     if *last == layout { return; }
     *last = layout;
     drop(last);
     notify(SystemEvent::LayoutChanged);
 }
 
-pub fn kwin_bounds(name: &str) -> Option<Rect> {
-    KWIN_LAYOUT.lock().unwrap_or_else(|p| p.into_inner()).iter().find(|(n, _)| n == name).map(|(_, r)| *r)
+pub fn wayland_bounds(name: &str) -> Option<Rect> {
+    WAYLAND_LAYOUT.lock().unwrap_or_else(|p| p.into_inner()).iter().find(|(n, _)| n == name).map(|(_, r)| *r)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

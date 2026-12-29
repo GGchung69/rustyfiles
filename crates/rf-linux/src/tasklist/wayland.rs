@@ -6,6 +6,8 @@
 //! fails, the list stays empty. Plasma uses KWin scripting. On GNOME, an optional extension supplements XWayland.
 
 mod bridge;
+mod sway;
+pub use sway::set_sway_scratchpad;
 pub(super) use bridge::stop as stop_script;
 
 use std::collections::HashMap;
@@ -57,6 +59,9 @@ pub(crate) struct WaylandWindow {
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Deserialize)]
 #[serde(default)]
 pub(crate) struct Placement {
+    pid: u32,
+    #[serde(skip)]
+    obscured: bool,
     frame: Option<[i32; 4]>,
     #[serde(skip)]
     origin: Option<(i32, i32)>,
@@ -123,7 +128,7 @@ pub(crate) fn toplevel_task(w: &WaylandWindow) -> Task {
     Task {
         hwnd: w.id,
         title: w.title.clone(),
-        pid: 0,
+        pid: w.placement.pid,
         exe: None,
         app_id: w.app_id.clone(),
         minimized: w.minimized,
@@ -189,7 +194,7 @@ pub(super) fn snapshot(all_desktops: bool) -> (Vec<Task>, isize) {
             rect: w.placement.rect(output),
             output,
             active: w.activated,
-            visible: !w.minimized && !w.placement.elsewhere,
+            visible: !w.minimized && !w.placement.elsewhere && !w.placement.obscured,
             elsewhere: w.placement.elsewhere,
             maximized: w.placement.maximized,
             fullscreen: w.placement.fullscreen,
@@ -458,6 +463,18 @@ fn run(
 ) -> anyhow::Result<()> {
     if super::gnome_dock() {
         return bridge::run(shared, commands, true);
+    }
+    if super::sway_session() && std::env::args_os().nth(1).as_deref() == Some(OsStr::new("--dock"))
+        && let Some(path) = std::env::var_os("SWAYSOCK")
+    {
+        match sway::run(&shared, &commands, std::path::Path::new(&path)) {
+            Ok(()) => return Ok(()),
+            Err(e) => log::debug!("tasklist: falling back from Sway IPC to wlr-foreign-toplevel: {e:#}"),
+        }
+        shared.lock().unwrap_or_else(|p| p.into_inner()).clear();
+        crate::dock::system::set_wayland_layout(Vec::new());
+        // A Sway container number can also be an unrelated wlr handle.
+        while commands.try_recv().is_ok() {}
     }
     let conn = Connection::connect_to_env().map_err(|e| anyhow::anyhow!("Wayland connect: {e}"))?;
     let (globals, mut event_queue) = registry_queue_init::<State>(&conn).map_err(|e| anyhow::anyhow!("Wayland registry: {e}"))?;
