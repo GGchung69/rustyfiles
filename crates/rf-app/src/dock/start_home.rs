@@ -175,13 +175,9 @@ impl StartView {
                 self.power = PowerMenu::Closed;
                 self.app_hi = 0;
                 self.app_menu = Some(AppMenu {
-                    app: AppEntry { id: String::new(), name: pick.name },
-                    at,
-                    location: None,
                     can_pin_dock: false,
-                    pinned_dock: false,
-                    in_folder: false,
                     file: Some(path),
+                    ..AppMenu::new(AppEntry { id: String::new(), name: pick.name }, at)
                 });
                 cx.notify();
             }
@@ -318,7 +314,13 @@ impl StartView {
                     this.drag_press(drag::Picked::Pin { app: a3.clone(), slot: i }, ev.position, origin, cx)
                 }),
             )
-            .on_mouse_down(MouseButton::Right, cx.listener(move |this, ev: &MouseDownEvent, _, cx| this.open_menu(a2.clone(), ev.position, cx)))
+            .on_mouse_down(MouseButton::Right, cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                if this.live() {
+                    this.spot = Some(Spot::Pin(i));
+                    this.cursor = None;
+                    this.open_menu(a2.clone(), ev.position, cx);
+                }
+            }))
     }
 
     /// Tile `i` of the pinned grid: an app's or a folder's.
@@ -411,10 +413,10 @@ impl StartView {
         let count = if s.dock_search_history { s.start_search_history.len() } else { 0 };
         let history = history_height(room, count, self.overview);
         let room = room - history;
-        // (an app started while the panel is open widens the middle island: the panel is placed again with the width that is left, and its
-        // tiles go by the same one)
-        self.dims = super::dims(cx);
         let layout = if self.overview { page::overview_layout_in(self.dims, room, pins) } else { page::home_layout_in(self.dims, room, pins, for_layout) };
+        if self.layout.per_page != layout.per_page && let Some(Spot::Pin(i)) = self.spot {
+            self.grid_page = page::page_of(i, layout.per_page);
+        }
         self.layout = layout;
         self.grid_page = page::clamp_page(self.grid_page, layout.pages);
         if let Some(Spot::Rec(j)) = self.spot
@@ -550,7 +552,12 @@ impl StartView {
                                     this.activate_rec(j, if ev.modifiers().control { How::ShowInFolder } else { How::Open }, cx)
                                 }
                             }))
-                            .on_mouse_down(MouseButton::Right, cx.listener(move |this, ev: &MouseDownEvent, _, cx| this.open_rec_menu(j, ev.position, cx)))
+                            .on_mouse_down(MouseButton::Right, cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                                if this.live() {
+                                    this.spot = Some(Spot::Rec(j));
+                                    this.open_rec_menu(j, ev.position, cx);
+                                }
+                            }))
                             // a press that moves is a real file drag (a file only: an app among the recommended has nothing to drop)
                             .on_mouse_down(
                                 MouseButton::Left,
@@ -649,7 +656,13 @@ impl StartView {
                                 }))
                                 // a press that moves picks the app up (to the dock, or out of the panel as a shortcut)
                                 .on_mouse_down(MouseButton::Left, cx.listener(move |this, ev: &MouseDownEvent, _, cx| this.drag_press(drag::Picked::Listed { app: a3.clone() }, ev.position, None, cx)))
-                                .on_mouse_down(MouseButton::Right, cx.listener(move |this, ev: &MouseDownEvent, _, cx| this.open_menu(a2.clone(), ev.position, cx)))
+                                .on_mouse_down(MouseButton::Right, cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                                    if this.live() {
+                                        this.cursor = Some(Cursor::App(ai));
+                                        this.spot = None;
+                                        this.open_menu(a2.clone(), ev.position, cx);
+                                    }
+                                }))
                                 .into_any_element()
                         }
                     })
