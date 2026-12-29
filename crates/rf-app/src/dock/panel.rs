@@ -942,7 +942,7 @@ fn refit(id: PanelId, size: Option<(f32, f32)>, cx: &mut App) {
         // The glass and region move in the same task as their window.
         let resend = grown.and_then(|_| grow_host::after_move(cx));
         cx.spawn(async move |cx| {
-            if overflow {
+            if overflow && hwnd >= 0 {
                 geo::reposition(hwnd, rect);
             } else {
                 super::popup_win::show_at(hwnd, rect, cx);
