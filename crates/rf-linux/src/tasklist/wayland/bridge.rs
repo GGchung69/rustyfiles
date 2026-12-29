@@ -207,8 +207,9 @@ fn serve(bus: &mut SessionBus, owner: &str, shared: &Windows, commands: &Receive
                         if gnome { DATE_MENU.store(true, Ordering::Relaxed) }
                         seen = Some(Instant::now());
                     }
-                    Some("PointerLeft") if gnome => {
-                        crate::dock::system::notify(crate::dock::SystemEvent::PointerLeft);
+                    Some(event @ ("PointerLeft" | "DesktopPressed")) if gnome => {
+                        use crate::dock::SystemEvent;
+                        crate::dock::system::notify(if event == "PointerLeft" { SystemEvent::PointerLeft } else { SystemEvent::DesktopPressed });
                         if m.flags & FLAG_NO_REPLY_EXPECTED == 0 {
                             bus.send_reply(m.serial, Some(owner), None, &[])?;
                         }

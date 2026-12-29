@@ -1,5 +1,6 @@
 // GNOME Shell owns the list of native windows. XWayland's list only covers X11.
 // This optional extension has no panel, key bindings or public D-Bus methods.
+import Clutter from 'gi://Clutter';
 import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
 import Meta from 'gi://Meta';
@@ -52,6 +53,22 @@ export default class Dock extends Extension {
             global.display.connect('notify::focus-window', () => this._changed()),
         ];
         this._workspace = global.workspace_manager.connect('active-workspace-changed', () => this._changed());
+        // Wallpaper clicks don't change XWayland focus. Only listen on the
+        // desktop, and leave the click itself to Shell (#4875).
+        this._background = global.window_group.get_children().find(a => a instanceof Meta.BackgroundGroup);
+        this._presses = new Map();
+        const watch = actor => {
+            const press = actor.connect('captured-event', (_actor, event) => {
+                if (event.type() === Clutter.EventType.BUTTON_PRESS)
+                    this._send('DesktopPressed', null);
+                return Clutter.EVENT_PROPAGATE;
+            });
+            const gone = actor.connect('destroy', () => this._presses.delete(actor));
+            this._presses.set(actor, [press, gone]);
+        };
+        for (const actor of this._background?.get_children() ?? [])
+            watch(actor);
+        this._added = this._background?.connect('child-added', (_group, actor) => watch(actor));
         for (const actor of global.get_window_actors())
             this._add(actor.meta_window);
         this._watchIslands();
@@ -71,6 +88,10 @@ export default class Dock extends Extension {
         for (const id of this._signals)
             global.display.disconnect(id);
         global.workspace_manager.disconnect(this._workspace);
+        if (this._added)
+            this._background.disconnect(this._added);
+        this._background = null;
+        this._added = 0;
         this._signals = [];
         if (this._scan)
             GLib.Source.remove(this._scan);
@@ -78,11 +99,12 @@ export default class Dock extends Extension {
         if (this._leave)
             GLib.Source.remove(this._leave);
         this._leave = 0;
-        for (const [surface, ids] of this._islands) {
+        for (const [surface, ids] of [...this._islands, ...this._presses]) {
             for (const id of ids)
                 surface.disconnect(id);
         }
         this._islands = null;
+        this._presses = null;
         for (const id of this._windows.keys())
             this._remove(id);
         this._windows = null;

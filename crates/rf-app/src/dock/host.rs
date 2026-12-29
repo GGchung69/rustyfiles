@@ -1350,14 +1350,18 @@ impl<V: Render + 'static> Render for Frame<V> {
         #[cfg(target_os = "linux")]
         let frame = frame.children(linux_bar::background(self.mon, self.kind, cx));
         #[cfg(target_os = "linux")]
-        let frame = frame.when(super::linux::wayland(), |frame| {
+        let frame = {
             let (mon, kind) = (self.mon, self.kind);
-            let rect = cx.try_global::<Host>().and_then(|h| h.dock(mon)?.geo).map(|g| g.placement(kind).window);
-            frame.child(canvas(|_, _, _| (), move |_, _, w, _| {
-                if let Some(rect) = rect { super::linux::follow_pointer(rect, w); }
-            }).absolute().size_0())
+            // XWayland may not report a change of focus until after the
+            // click. Release the previous monitor before placing a menu.
+            frame.when(super::linux::wayland(), |frame| {
+                let rect = cx.try_global::<Host>().and_then(|h| h.dock(mon)?.geo).map(|g| g.placement(kind).window);
+                frame.child(canvas(|_, _, _| (), move |_, _, w, _| {
+                    if let Some(rect) = rect { super::linux::follow_pointer(rect, w); }
+                }).absolute().size_0())
+            })
             .capture_any_mouse_down(move |ev, _, cx| super::linux::island_press(mon, kind, ev.button, cx))
-        });
+        };
         #[cfg(target_os = "linux")]
         let slide = local_slide(self.mon, self.kind, cx);
         #[cfg(target_os = "linux")]
@@ -2606,6 +2610,14 @@ fn on_system_event(ev: SystemEvent, cx: &mut App) {
         }
         SystemEvent::FullscreenHint => {
             look_for_fullscreen(cx);
+        }
+        #[cfg(target_os = "linux")]
+        SystemEvent::DesktopPressed => {
+            use rf_win::dock::panel::CloseCause::ClickOutside;
+            super::app_menu::close(ClickOutside, cx);
+            super::sys_menu::close(ClickOutside, cx);
+            super::island_menu::close(ClickOutside, cx);
+            super::panel::close(ClickOutside, cx);
         }
         #[cfg(target_os = "linux")]
         SystemEvent::PointerLeft => {

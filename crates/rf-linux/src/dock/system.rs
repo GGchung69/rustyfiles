@@ -201,6 +201,8 @@ pub fn primary_monitor() -> Option<MonitorInfo> {
 pub enum SystemEvent {
     /// XWayland can miss the last leave when the pointer moves to a native surface.
     PointerLeft,
+    /// GNOME's background doesn't own a window that can take X11 focus.
+    DesktopPressed,
     LayoutChanged,
     ThemeChanged,
     Fullscreen(bool),
