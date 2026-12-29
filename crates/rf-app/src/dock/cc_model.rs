@@ -549,7 +549,11 @@ pub fn bottom_buttons(count: usize, room: f32) -> (f32, f32) {
     if fits(BOTTOM_H, 6.0) {
         return (BOTTOM_H, 6.0);
     }
-    let compact_gap = if room >= count as f32 * 16.0 + count.saturating_sub(1) as f32 * 4.0 {
+    // Linux can also have three desktop shortcuts. Give another two
+    // pixels to each target before shrinking a crowded row (#4875).
+    let compact_gap = if cfg!(target_os = "linux") && !fits(24.0, 4.0) && fits(20.0, 2.0) {
+        2.0
+    } else if room >= count as f32 * 16.0 + count.saturating_sub(1) as f32 * 4.0 {
         4.0
     } else {
         0.0
@@ -1674,6 +1678,11 @@ mod tests {
         let (size, gap) = bottom_buttons(11, room);
         assert!(size < BOTTOM_H && size >= 24.0, "{size}");
         assert!(11.0 * size + 10.0 * gap <= room);
+        #[cfg(target_os = "linux")]
+        {
+            let (all, spacing) = bottom_buttons(14, 336.0);
+            assert!(all >= 22.0 && spacing >= 2.0 && 14.0 * all + 13.0 * spacing <= 336.0);
+        }
         let (compact_size, compact_gap) = bottom_buttons(11, 176.0);
         assert_eq!((compact_size, compact_gap), (16.0, 0.0));
         assert!(11.0 * compact_size + 10.0 * compact_gap <= 176.0);

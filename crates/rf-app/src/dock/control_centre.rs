@@ -189,6 +189,15 @@ fn read_buttons() -> Buttons {
     { Buttons { dark: toggles::is_dark(), power: toggles::power_mode() } }
 }
 
+#[cfg(target_os = "linux")]
+fn desktop_page(q: Quick) -> Option<&'static str> {
+    match q {
+        Quick::Project => Some("ms-settings:display"),
+        Quick::Cast => Some("ms-settings:cast"),
+        _ => q.page(),
+    }
+}
+
 /// What the live sources tell the view.
 enum Ev {
     Media(MediaSnapshot),
@@ -456,19 +465,32 @@ impl CcView {
         self.wired.iter().find(|a| a.enabled).or_else(|| self.wired.first())
     }
 
+    fn network_detail(&self, cx: &App) -> Option<network::NetworkSnapshot> {
+        #[cfg(target_os = "linux")]
+        if let Some(card) = self.wired_card() { return Some(card.network.clone()); }
+        sysstate::network(cx)
+    }
+
     /// Reads the wired cards off the interface's thread; the panel is laid out again when they changed.
     fn read_wired(&mut self, cx: &mut Context<Self>) {
-        cx.spawn(async move |this, cx| {
+        // NetworkManager can change the active connection while the panel
+        // is open (#4875). Keep one reader and drop it with the panel.
+        self._tasks.push(cx.spawn(async move |this, cx| loop {
             let cards = cx.background_spawn(async { rf_win::ethernet::adapters() }).await;
-            let _ = this.update(cx, |cc, cx| {
+            if this.update(cx, |cc, cx| {
+                #[cfg(target_os = "linux")]
+                if cc.wired_ask.is_some() { return; }
                 if cc.wired != cards {
                     cc.wired = cards;
+                    #[cfg(target_os = "linux")]
+                    cc.drop_orphan_detail(cx);
                     cc.refit(cx);
                     cx.notify();
                 }
-            });
-        })
-        .detach();
+            }).is_err() { break; }
+            if !cfg!(target_os = "linux") { break; }
+            cx.background_executor().timer(IN_USE_POLL).await;
+        }));
     }
 
     /// The Ethernet tile's button: the card is turned the other way. Windows asks the user first (UAC); the tile shows what was asked
@@ -482,8 +504,11 @@ impl CcView {
         self.wired_ask = Some(want);
         cx.notify();
         cx.spawn(async move |this, cx| {
-            let name = card.name.clone();
-            let outcome = cx.background_spawn(async move { rf_win::ethernet::set_enabled(&name, want) }).await;
+            #[cfg(target_os = "linux")]
+            let target = card.clone();
+            #[cfg(not(target_os = "linux"))]
+            let target = card.name.clone();
+            let outcome = cx.background_spawn(async move { rf_win::ethernet::set_enabled(&target, want) }).await;
             if outcome == rf_win::ethernet::Outcome::Failed {
                 log::warn!("ethernet: turning {:?} {} failed", card.name, if want { "on" } else { "off" });
             }
@@ -491,6 +516,12 @@ impl CcView {
             let _ = this.update(cx, |cc, cx| {
                 cc.wired_ask = None;
                 cc.wired = cards;
+                #[cfg(target_os = "linux")]
+                {
+                    cc.drop_orphan_detail(cx);
+                    network::refresh();
+                    sysstate::refresh(cx);
+                }
                 cc.refit(cx);
                 cx.notify();
             });
@@ -527,13 +558,13 @@ impl CcView {
             Quick::Dark => self.buttons.dark.is_some(),
             Quick::Awake => self.buttons.awake.is_some(),
             Quick::Power => true,
-            _ => false,
+            _ => desktop_page(*q).is_some_and(rf_win::dock::desktop::has_page),
         }).collect();
         buttons
     }
 
     fn shown_now(&self, cx: &App) -> Shown {
-        let net = sysstate::network(cx);
+        let net = self.network_detail(cx);
         let audio = sysstate::audio(cx);
         let tiles = self.tiles_now(cx).len();
         let (wifi, bt) = (self.wifi_now(), self.bt_now());
@@ -636,7 +667,6 @@ impl CcView {
         self._unfold = None;
         self.wifi_ask = None;
         self.bt_ask = None;
-        self.read_wired(cx);
         self.joining = None;
         self.wifi_asking = None;
         self.wifi_bad = false;
@@ -650,6 +680,9 @@ impl CcView {
         self.mic_mute_ask = None;
         self.reported = self.height(cx);
         self.start_live(cx);
+        if !cfg!(target_os = "linux") || !hidden("network", cx) {
+            self.read_wired(cx);
+        }
         cx.notify();
     }
 
@@ -1186,6 +1219,10 @@ impl CcView {
         if !self.shown || self.closing || self.changing_button || !self.quick_now(cx).contains(&q) {
             return;
         }
+        if let Some(page) = desktop_page(q) {
+            self.open_settings(page, cx);
+            return;
+        }
         let awake = self.quick_state().awake;
         self.changing_button = true;
         cx.spawn(async move |this, cx| {
@@ -1331,6 +1368,16 @@ impl CcView {
         self.closing = true;
         cx.defer(|cx| {
             super::panel::close(CloseCause::Chosen, cx);
+            #[cfg(target_os = "linux")]
+            cx.spawn(async move |cx| {
+                cx.background_executor().timer(Duration::from_millis(350)).await;
+                cx.background_executor().spawn(async {
+                    if let Err(e) = rf_win::dock::desktop::snip() {
+                        log::warn!("control centre: cannot open the screen snip: {e:#}");
+                    }
+                }).await;
+            }).detach();
+            #[cfg(not(target_os = "linux"))]
             crate::snip::start_after(Duration::from_millis(350), cx);
         });
     }
@@ -1505,6 +1552,11 @@ impl CcView {
     fn round_button(&self, id: impl Into<ElementId>, icon: L, size: f32, lit: bool, look: &Look, (focus, tip): (Option<&FocusHandle>, Option<&'static str>)) -> Stateful<Div> {
         let (hover, pressed) = (look.pal.hover_fill().hsla(), look.pal.pressed_fill().hsla());
         let glyph = if lit { look.on_accent } else { look.pal.text().hsla() };
+        let glyph_size = size * 0.45;
+        // The full Linux footer has up to fourteen buttons. Keep the
+        // small symbols legible inside the focus ring (#4875).
+        #[cfg(target_os = "linux")]
+        let glyph_size = glyph_size.max(14.0_f32.min(size - 6.0));
         let ring = if lit { look.on_accent } else { look.accent };
         div()
             .id(id)
@@ -1521,7 +1573,7 @@ impl CcView {
             .when_some(tip, |d, tip| d.tooltip(move |_, cx| rf_ui::tooltip::label(tip, cx)))
             .when(lit, |d| d.bg(look.accent))
             .when(!lit, |d| d.bg(look.pal.field_fill().hsla()).hover(move |s| s.bg(hover)).active(move |s| s.bg(pressed)))
-            .child(Icon::new(icon).size(px(size * 0.45)).text_color(glyph))
+            .child(Icon::new(icon).size(px(glyph_size)).text_color(glyph))
     }
 
     fn card(&self, look: &Look) -> Div {
@@ -1618,7 +1670,7 @@ impl CcView {
                     // a wired card: the Ethernet tile, whose button turns it on and off
                     Some(card) => {
                         let on = self.wired_ask.unwrap_or(card.enabled);
-                        let text = cc_model::wired_text(on, net.as_ref(), words);
+                        let text = cc_model::wired_text(on, self.network_detail(cx).as_ref(), words);
                         self.tile("cc-network", L::EthernetPort, compact, text, None, look, act, Some(Switch::Wired), cx)
                     }
                     None => {
@@ -2358,7 +2410,7 @@ impl CcView {
 
     /// The connection that is not Wi-Fi (the cable): its state and the machine's address on it, Windows' network page.
     fn detail_network(&self, look: &Look, words: Words, cx: &mut Context<Self>) -> (AnyElement, Vec<AnyElement>) {
-        let n = sysstate::network(cx).unwrap_or_default();
+        let n = self.network_detail(cx).unwrap_or_default();
         let mut rows = Vec::new();
         for (i, r) in cc_model::network_rows(&n, words).into_iter().enumerate() {
             // (the modem's row is a way to its own pages: a click opens them in the browser)
@@ -2517,12 +2569,13 @@ impl CcView {
             (L::Network, t!("Ağ ayarları"), "ms-settings:network"),
             (L::Volume2, t!("Ses ayarları"), "ms-settings:sound"),
             (L::Languages, t!("Dil ve klavye ayarları"), "ms-settings:regionlanguage"),
-            (L::Bell, t!("Bildirimler"), "ms-settings:notifications"),
-            (L::Settings, t!("Ayarlar"), "ms-settings:"),
         ];
         let pages: Vec<_> = pages.into_iter().filter(|(_, _, uri)| rf_win::dock::desktop::has_page(uri)).collect();
         let (state, quick) = (self.quick_state(), self.quick_now(cx));
-        let (size, gap) = cc_model::bottom_buttons(quick.len() + pages.len() + 1, (panel_width - 2.0 * cc_model::PAD).max(0.0));
+        let snip = rf_win::dock::desktop::has_snip();
+        let gear = rf_win::dock::desktop::has_page("ms-settings:");
+        let count = quick.len() + pages.len() + 1 + usize::from(gear) + usize::from(snip);
+        let (size, gap) = cc_model::bottom_buttons(count, (panel_width - 2.0 * cc_model::PAD).max(0.0));
         let mut left = h_flex().items_center().gap(px(gap));
         for q in quick {
             let stop = self.stop("cc-quick", q as usize, cx);
@@ -2535,9 +2588,20 @@ impl CcView {
                 .on_click(cx.listener(move |this, _, _, cx| this.open_settings(uri, cx))));
         }
         let focus = self.stop("cc-edit", 0, cx);
-        let edit = self.round_button("cc-edit", L::SlidersHorizontal, size, false, look, (Some(&focus), Some(t!("Dock ayarları"))))
+        let edit = self.round_button("cc-edit", L::SlidersHorizontal, size, false, look, (Some(&focus), Some(t!("Paneli düzenle"))))
             .on_click(cx.listener(|this, _, _, cx| this.open_edit(cx)));
-        h_flex().h(px(cc_model::BOTTOM_H)).flex_shrink_0().items_center().justify_between().child(left).child(edit).into_any_element()
+        let mut right = h_flex().gap(px(gap)).items_center().child(edit);
+        if snip {
+            let focus = self.stop("cc-snip", 0, cx);
+            right = right.child(self.round_button("cc-snip", L::Scissors, size, false, look, (Some(&focus), Some(t!("Ekran alıntısı"))))
+                .on_click(cx.listener(|this, _, _, cx| this.start_snip(cx))));
+        }
+        if gear {
+            let focus = self.stop("cc-gear", 0, cx);
+            right = right.child(self.round_button("cc-gear", L::Settings, size, false, look, (Some(&focus), Some(t!("Ayarlar"))))
+                .on_click(cx.listener(|this, _, _, cx| this.open_settings("ms-settings:", cx))));
+        }
+        h_flex().h(px(cc_model::BOTTOM_H)).flex_shrink_0().items_center().justify_between().child(left).child(right).into_any_element()
     }
 
     #[cfg(not(target_os = "linux"))]

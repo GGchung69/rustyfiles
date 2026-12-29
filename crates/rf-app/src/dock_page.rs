@@ -201,6 +201,7 @@ pub(crate) fn entries() -> Vec<Entry> {
             | "dock_preview_open_ms" | "dock_preview_switch_ms" | "dock_preview_near" | "dock_preview_middle_close" | "dock_middle_click_close"
             | "dock_hide_recycle_bin" | "dock_hide_downloads" | "dock_running_divider"
             | "dock_own_control_centre" | "dock_scroll_volume" | "dock_scroll_volume_step" | "dock_volume_mixer" | "dock_volume_right_click_menu"
+            | "dock_volume_preview_sound"
             | "dock_clock_seconds" | "dock_clock_hide_date" | "dock_calendar_weeks"
             | "dock_battery_level" | "dock_battery_block" | "dock_network_speed"
             | "shell_tray_host" | "dock_tray_all_icons" | "dock_tray_compact"
@@ -232,7 +233,7 @@ pub(crate) fn entries() -> Vec<Entry> {
             if row.field == "dock_own_control_centre" {
                 row.desc = Some(t!("Ağ, ses ve pil simgeleri rustyfiles panelini açar. Kapalıyken varsa masaüstünün ilgili ayarlar sayfası açılır."));
             }
-            if matches!(row.field, "shell_tray_host" | "dock_tray_all_icons" | "dock_tray_two_rows"
+            if matches!(row.field, "shell_tray_host" | "dock_tray_all_icons" | "dock_tray_two_rows" | "dock_volume_preview_sound"
                 | "dock_all_desktops" | "dock_preview_middle_close" | "dock_middle_click_close" | "dock_ignore_attention") {
                 // These descriptions refer to the Windows shell or controls absent on Linux (#4875).
                 row.desc = None;
@@ -3552,7 +3553,7 @@ mod tests {
         assert_eq!(rows.iter().any(|e| e.field == "dock_monitor_brightness"), rf_win::sysstatus::brightness::supports_external());
         assert!(rows.iter().any(|e| e.field == "shell_tray_host"));
         assert!(rows.iter().any(|e| e.field == "dock_tray_all_icons"));
-        for key in ["dock_own_control_centre", "dock_volume_mixer", "dock_volume_right_click_menu", "dock_scroll_volume", "dock_scroll_volume_step"] {
+        for key in ["dock_own_control_centre", "dock_volume_mixer", "dock_volume_right_click_menu", "dock_scroll_volume", "dock_scroll_volume_step", "dock_volume_preview_sound"] {
             assert!(rows.iter().any(|e| e.field == key));
         }
         assert!(rows.iter().all(|e| !matches!(e.field, "dock_windows_font" | "dock_win_search")));

@@ -43,20 +43,21 @@ pub(super) fn enable(on: bool) {
     }
 }
 
-fn uuid(s: &str) -> bool {
+pub(super) fn uuid(s: &str) -> bool {
     s.len() == 36 && s.bytes().enumerate().all(|(i, b)| if matches!(i, 8|13|18|23) { b == b'-' } else { b.is_ascii_hexdigit() })
 }
 
 fn profiles(text: &str) -> Vec<(String, String)> {
+    // Unlike the columns of "device wifi list", a multiline field has
+    // just one delimiter. Colons and backslashes belong to the SSID (#4875).
     text.split("\n\n").filter_map(|block| {
         let mut id = None;
         let mut name = None;
         for line in block.lines() {
-            let row = fields(line);
-            match row.as_slice() {
-                [key, value] if key == "connection.uuid" && uuid(value) => id = Some(value.clone()),
-                [key, value] if key == "802-11-wireless.ssid" => name = Some(value.clone()),
-                _ => {}
+            match line.split_once(':')? {
+                ("connection.uuid", value) if id.is_none() && uuid(value) => id = Some(value.to_owned()),
+                ("802-11-wireless.ssid", value) if name.is_none() => name = Some(value.to_owned()),
+                _ => return None,
             }
         }
         Some((name?, id?))
@@ -67,7 +68,7 @@ fn saved() -> Vec<(String, String)> {
     // A connection name can be edited independently of its SSID. Read
     // both fields for all Wi-Fi profiles in one process, without secrets.
     let list = output_of(&["nmcli", "-w", "2", "-t", "-f", "UUID,TYPE", "connection", "show"]).unwrap_or_default();
-    let mut args = vec!["nmcli", "-w", "3", "-t", "-e", "yes", "-f", "802-11-wireless.ssid,connection.uuid", "connection", "show"];
+    let mut args = vec!["nmcli", "-w", "3", "-t", "-e", "no", "-m", "multiline", "-f", "802-11-wireless.ssid,connection.uuid", "connection", "show"];
     let empty = args.len();
     for id in list.lines().filter_map(|s| s.strip_suffix(":802-11-wireless")).filter(|s| uuid(s)).take(512) {
         args.extend(["uuid", id]);
@@ -203,7 +204,7 @@ mod tests {
 
     #[test]
     fn a_renamed_profile_can_rejoin_a_network_with_escaped_punctuation() {
-        let saved = profiles(&format!("802-11-wireless.ssid:Café\\:Гость\\\\1\nconnection.uuid:{ID}\n\nconnection.uuid:bad\n802-11-wireless.ssid:other"));
+        let saved = profiles(&format!("802-11-wireless.ssid:Café:Гость\\1\nconnection.uuid:{ID}\n\nconnection.uuid:bad\n802-11-wireless.ssid:other"));
         let ap = parse_ap(&format!("*:Café\\:Гость\\\\1:77:WPA2 WPA3:{AP}:wifi1"), &saved).unwrap();
         assert_eq!(ap.net.ssid, "Café:Гость\\1");
         assert!(ap.net.connected && ap.net.secured);
@@ -212,6 +213,14 @@ mod tests {
         assert_eq!(state("disabled:disabled\n"), Some(Power::Disabled));
         assert_eq!(state("enabled:disabled"), Some(Power::Off));
         assert_eq!(state("unknown"), None);
+    }
+
+    #[test]
+    fn multiline_profile_values_keep_literal_punctuation_and_do_not_mix_profiles() {
+        let other = "2143bdb1-6777-4b94-936b-839b8427db83";
+        let text = format!("802-11-wireless.ssid:Library\nconnection.uuid:{ID}\n\n802-11-wireless.ssid:Work: room\\west\nconnection.uuid:{other}\n");
+        assert_eq!(profiles(&text), [("Library".into(), ID.into()), ("Work: room\\west".into(), other.into())]);
+        assert!(profiles(&text.replace("\n\n", "\n")).is_empty());
     }
 
     #[test]

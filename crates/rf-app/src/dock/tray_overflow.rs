@@ -168,7 +168,7 @@ impl OverflowView {
             return;
         }
         #[cfg(target_os = "linux")]
-        if super::linux_tray::menu_key(&ev.keystroke.key, cx) {
+        if super::linux_tray::menu_key(&ev.keystroke, cx) {
             cx.stop_propagation();
             cx.notify();
             return;

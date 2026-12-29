@@ -10,7 +10,11 @@ struct Tools {
     sound: Option<PathBuf>,
     mixer: bool,
     network: Option<PathBuf>,
+    bluetooth: Option<PathBuf>,
     swaync: Option<PathBuf>,
+    display: Option<PathBuf>,
+    cast: Option<PathBuf>,
+    snip: Option<PathBuf>,
 }
 
 static TOOLS: OnceLock<Tools> = OnceLock::new();
@@ -21,15 +25,24 @@ fn first(paths: &[PathBuf], programs: &[&str]) -> Option<PathBuf> {
         .find(|path| path.metadata().is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0))
 }
 
+// An installed gnome-control-center exits immediately outside these
+// desktops. Do not offer its panels on Sway, for example (#4875).
+fn gnome_settings(desktop: &str) -> bool {
+    desktop.split(':').any(|d| d.eq_ignore_ascii_case("gnome") || d.eq_ignore_ascii_case("unity"))
+}
+
 pub fn prepare() {
     crate::accent::prepare_dock();
     TOOLS.get_or_init(|| {
         let paths: Vec<_> = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()).filter(|p| p.is_absolute()).collect();
         let kde = crate::kio::on_kde();
+        let gnome = gnome_settings(&std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default());
         let settings = if kde {
             first(&paths, &["systemsettings", "systemsettings6", "systemsettings5"])
+        } else if gnome {
+            first(&paths, &["gnome-control-center", "unity-control-center"])
         } else {
-            first(&paths, &["gnome-control-center", "xfce4-settings-manager", "mate-control-center", "lxqt-config"])
+            first(&paths, &["xfce4-settings-manager", "mate-control-center", "lxqt-config"])
         };
         let monitor = if kde {
             first(&paths, &["plasma-systemmonitor", "ksysguard", "gnome-system-monitor", "xfce4-taskmanager"])
@@ -41,12 +54,55 @@ pub fn prepare() {
         } else { None };
         let mixer = first(&paths, &["pactl"]).is_some()
             || first(&paths, &["wpctl"]).is_some() && first(&paths, &["pw-dump"]).is_some();
-        Tools { settings, monitor, mixer, sound: first(&paths, &["pavucontrol"]), network: first(&paths, &["nm-connection-editor"]), swaync }
+        let display = if kde || gnome {
+            None
+        } else if crate::tasklist::wayland_session() {
+            first(&paths, &["wdisplays"])
+        } else {
+            first(&paths, &["xfce4-display-settings", "mate-display-properties", "arandr"])
+        };
+        let snip = if kde {
+            first(&paths, &["spectacle", "flameshot"])
+        } else if crate::tasklist::sway_session() {
+            first(&paths, &["grimshot", "flameshot"])
+        } else if !gnome && crate::tasklist::wayland_session() {
+            first(&paths, &["flameshot"])
+        } else {
+            first(&paths, &["gnome-screenshot", "flameshot", "xfce4-screenshooter"])
+        };
+        Tools {
+            settings, monitor, mixer, sound: first(&paths, &["pavucontrol"]), network: first(&paths, &["nm-connection-editor"]),
+            bluetooth: first(&paths, &["blueman-manager"]), swaync, display, cast: first(&paths, &["gnome-network-displays"]), snip,
+        }
     });
 }
 
 pub fn has_mixer() -> bool {
     TOOLS.get().is_some_and(|tools| tools.mixer)
+}
+
+pub fn has_snip() -> bool {
+    TOOLS.get().is_some_and(|tools| tools.snip.is_some())
+}
+
+// Open a region picker after the panel has closed. Never silently capture
+// the entire display when the desktop lacks a selection tool (#4875).
+fn snip_args(program: &str) -> Option<&'static [&'static str]> {
+    match program {
+        "spectacle" => Some(&["-r"]),
+        "flameshot" => Some(&["gui"]),
+        "grimshot" => Some(&["copy", "area"]),
+        "gnome-screenshot" => Some(&["-a", "-c"]),
+        "xfce4-screenshooter" => Some(&["-r", "-c"]),
+        _ => None,
+    }
+}
+
+pub fn snip() -> anyhow::Result<()> {
+    let path = TOOLS.get().and_then(|t| t.snip.as_ref()).ok_or_else(|| anyhow::anyhow!("no region picker"))?;
+    let args = path.file_name().and_then(|n| n.to_str()).and_then(snip_args)
+        .ok_or_else(|| anyhow::anyhow!("unknown region picker"))?;
+    crate::shell::spawn_detached(path, args, None)
 }
 
 pub fn has_notifications() -> bool {
@@ -84,7 +140,8 @@ fn page(tool: &str, uri: &str) -> Option<&'static str> {
         "ms-settings:sound" | "ms-settings:apps-volume" => ("sound", "kcm_pulseaudio"),
         "ms-settings:network" => ("network", "kcm_networkmanagement"),
         "ms-settings:network-wifi" | "ms-settings:network-airplanemode" => ("wifi", "kcm_networkmanagement"),
-        "ms-settings:nightlight" => ("display", "kcm_nightlight"),
+        "ms-settings:nightlight" => ("display night-light", "kcm_nightlight"),
+        "ms-settings:display" => ("display", "kcm_kscreen"),
         _ => return None,
     };
     match tool {
@@ -95,6 +152,12 @@ fn page(tool: &str, uri: &str) -> Option<&'static str> {
 }
 
 fn command(tools: &Tools, uri: &str) -> Option<(PathBuf, &'static str)> {
+    if uri == "ms-settings:cast" {
+        return Some((tools.cast.clone()?, ""));
+    }
+    if uri == "ms-settings:display" && let Some(display) = &tools.display {
+        return Some((display.clone(), ""));
+    }
     if uri == "ms-settings:apps-volume" && let Some(sound) = &tools.sound {
         return Some((sound.clone(), ""));
     }
@@ -106,6 +169,7 @@ fn command(tools: &Tools, uri: &str) -> Option<(PathBuf, &'static str)> {
     let fallback = match uri {
         "ms-settings:sound" => tools.sound.as_ref()?,
         "ms-settings:network" | "ms-settings:network-wifi" => tools.network.as_ref()?,
+        "ms-settings:bluetooth" => tools.bluetooth.as_ref()?,
         _ => return None,
     };
     Some((fallback.clone(), ""))
@@ -118,12 +182,35 @@ pub fn has_page(uri: &str) -> bool {
 pub fn open_page(uri: &str) -> anyhow::Result<()> {
     let (path, arg) = TOOLS.get().and_then(|tools| command(tools, uri))
         .ok_or_else(|| anyhow::anyhow!("no system settings for {uri}"))?;
-    crate::shell::spawn_detached(&path, (!arg.is_empty()).then_some(arg), None)
+    crate::shell::spawn_detached(&path, arg.split_ascii_whitespace(), None)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn display_cast_and_snip_use_only_installed_interactive_tools() {
+        assert!(gnome_settings("ubuntu:GNOME"));
+        assert!(!gnome_settings("sway"));
+        assert!(!gnome_settings(""));
+        assert_eq!(command(&Tools::default(), "ms-settings:cast"), None);
+        assert_eq!(command(&Tools::default(), "ms-settings:display"), None);
+        let tools = Tools {
+            display: Some("/bin/wdisplays".into()), cast: Some("/bin/gnome-network-displays".into()), ..Default::default()
+        };
+        assert_eq!(command(&tools, "ms-settings:cast"), Some(("/bin/gnome-network-displays".into(), "")));
+        assert_eq!(command(&tools, "ms-settings:display"), Some(("/bin/wdisplays".into(), "")));
+        assert_eq!(page("systemsettings", "ms-settings:display"), Some("kcm_kscreen"));
+        assert_eq!(page("gnome-control-center", "ms-settings:display"), Some("display"));
+        assert_eq!(page("gnome-control-center", "ms-settings:nightlight"), Some("display night-light"));
+        assert_eq!(snip_args("spectacle"), Some(["-r"].as_slice()));
+        assert_eq!(snip_args("gnome-screenshot"), Some(["-a", "-c"].as_slice()));
+        assert_eq!(snip_args("grimshot"), Some(["copy", "area"].as_slice()));
+        let tools = Tools { bluetooth: Some("/bin/blueman-manager".into()), ..Default::default() };
+        assert_eq!(command(&tools, "ms-settings:bluetooth"), Some(("/bin/blueman-manager".into(), "")));
+        assert_eq!(snip_args("unknown"), None);
+    }
 
     #[test]
     fn settings_pages_are_fixed_arguments_of_the_installed_desktop() {
