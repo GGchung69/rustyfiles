@@ -9,6 +9,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 mod menu;
+mod watcher;
 pub use menu::Entry;
 
 const WATCHER: &str = "org.kde.StatusNotifierWatcher";
@@ -228,7 +229,7 @@ fn listen() -> io::Result<SessionBus> {
 }
 
 fn watcher(bus: &mut SessionBus) -> Option<(&'static str, String)> {
-    [WATCHER, "org.freedesktop.StatusNotifierWatcher"].into_iter()
+    [WATCHER, watcher::FDO].into_iter()
         .find_map(|name| bus.name_owner(name).map(|owner| (name, owner)))
 }
 
@@ -239,12 +240,19 @@ fn run(mut wake: UnixStream, commands: crossbeam_channel::Receiver<Click>, mut p
     bus.stream.set_read_timeout(Some(Duration::from_millis(600)))?;
     let host = format!("org.kde.StatusNotifierHost-{}", std::process::id());
     let claimed = bus.request_name(&host, 4)? == 1;
+    let mut _local = None;
     let mut current = None;
     let mut latest = Vec::new();
     let mut due = Instant::now();
     loop {
         if Instant::now() >= due {
-            let owner = watcher(&mut bus);
+            let mut owner = watcher(&mut bus);
+            if owner.is_none() && claimed {
+                // Sway and GNOME may have no panel offering a watcher. Keep
+                // it only for this tray's lifetime and never replace theirs.
+                _local = watcher::start().ok().flatten();
+                owner = watcher(&mut bus);
+            }
             if owner != current && claimed && let Some((iface, name)) = &owner {
                 let mut w = Writer::new();
                 w.string(&host);
