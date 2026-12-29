@@ -102,6 +102,12 @@ pub fn match_desktop<'a>(details: &'a [AppDetails], info: &WindowIdentity<'_>) -
 type DetailsCache = Mutex<Option<(Instant, Arc<[AppDetails]>)>>;
 static DETAILS: OnceLock<DetailsCache> = OnceLock::new();
 
+pub(super) fn applications_changed() {
+    if let Some(cache) = DETAILS.get() {
+        *cache.lock().unwrap_or_else(|p| p.into_inner()) = None;
+    }
+}
+
 /// The installed desktop entries, held for a minute so one refresh of the task list does not read every `.desktop` file.
 fn cached_details() -> Arc<[AppDetails]> {
     let cell = DETAILS.get_or_init(|| Mutex::new(None));

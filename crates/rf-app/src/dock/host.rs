@@ -4405,6 +4405,8 @@ fn publish_linux_displays(cx: &App) -> bool {
 
 /// The dock process's start (called once, with the settings loaded, after the application is running).
 pub fn run(messages: Option<UnboundedReceiver<String>>, cx: &mut App) {
+    #[cfg(target_os = "linux")]
+    super::linux::watch_icons(cx);
     // (this process is started with NUL standard handles, and every program it starts would inherit them: issue 5824)
     #[cfg(windows)]
     rf_win::stdhandles::drop_null_std_handles();

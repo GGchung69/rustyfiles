@@ -683,6 +683,13 @@ impl MiddleIsland {
         (host::env_on(self.mon, cx).unit() - self.icon_scale).abs() > 0.001 && !super::host::size_drag_active(cx)
     }
 
+    #[cfg(target_os = "linux")]
+    pub(super) fn theme_changed(&mut self, cx: &mut Context<Self>) {
+        // Reuse the scale-change path, including its rejection of late bitmaps (#4875).
+        self.icon_scale = 0.;
+        self.load_icons(cx);
+    }
+
     /// The dock's size was changed in the settings: the icons are asked for again at the size the new unit draws them (the old pictures
     /// stay on show until they arrive, so nothing goes back to a letter), and the next frame is drawn at the new size.
     pub fn size_changed(&mut self, cx: &mut Context<Self>) {

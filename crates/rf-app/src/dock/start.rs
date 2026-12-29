@@ -1919,6 +1919,12 @@ impl StartView {
 
     // ------------------------------------------------------------------ icons
 
+    #[cfg(target_os = "linux")]
+    pub(super) fn theme_changed(&mut self, cx: &mut Context<Self>) {
+        self.icon_scale = 0.;
+        cx.notify();
+    }
+
     fn icon_px(&self, logical: f32) -> u32 {
         (logical * self.icon_scale.max(1.0)).ceil() as u32
     }

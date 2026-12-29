@@ -11,6 +11,31 @@ pub(super) fn wayland() -> bool {
     rf_win::tasklist::wayland_session()
 }
 
+pub(super) fn watch_icons(cx: &mut App) {
+    use futures::StreamExt;
+    let (tx, mut rx) = futures::channel::mpsc::unbounded();
+    let watches = cx.background_executor().spawn(async move {
+        rf_win::dock::iconload::watch_icons(move || { let _ = tx.unbounded_send(()); })
+    });
+    cx.spawn(async move |cx| {
+        let _watches = watches.await;
+        while rx.next().await.is_some() {
+            while rx.try_recv().is_ok() {}
+            super::icons::forget_theme();
+            cx.update(|cx| {
+                for (_, middle) in super::host::middle_islands(cx) {
+                    middle.update(cx, |me, cx| me.theme_changed(cx));
+                }
+                if let Some(start) = super::panel::view(cx) {
+                    start.update(cx, |me, cx| me.theme_changed(cx));
+                }
+                // A newly installed desktop file can identify an already open window.
+                super::task_feed::window_changed_monitor();
+            });
+        }
+    }).detach();
+}
+
 // XWayland keeps returning its last pointer position when the pointer moves
 // to a native window. Both Wayland backends need enter/leave events instead.
 pub(super) fn local_pointer() -> bool {

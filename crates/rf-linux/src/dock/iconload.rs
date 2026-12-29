@@ -58,6 +58,7 @@ fn visible(raw: &Bgra) -> bool {
 /// and the folder holding the desktop's GTK/KDE settings. Tests pass their own instead of changing the environment.
 #[derive(Clone, Debug)]
 pub(crate) struct IconEnv {
+    native_theme: Option<String>,
     data_home: Option<PathBuf>,
     data_dirs: Vec<PathBuf>,
     home_icons: Option<PathBuf>,
@@ -86,7 +87,7 @@ impl IconEnv {
                 config_dirs.push(path);
             }
         }
-        Self { data_home, data_dirs, home_icons, config_dirs }
+        Self { native_theme: session_theme(), data_home, data_dirs, home_icons, config_dirs }
     }
 
     fn icon_roots(&self) -> Vec<PathBuf> {
@@ -106,6 +107,63 @@ impl IconEnv {
 
 const MAX_ICON_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_ICON_SIDE: u32 = 8192;
+
+// One desktop query for a whole set of icons. Never hold this lock on the
+// interface thread. A saved theme change invalidates the answer (#4875).
+static SESSION_THEME: std::sync::Mutex<Option<Option<String>>> = std::sync::Mutex::new(None);
+
+fn session_theme() -> Option<String> {
+    let mut saved = SESSION_THEME.lock().unwrap_or_else(|p| p.into_inner());
+    saved.get_or_insert_with(|| {
+        if crate::kio::on_kde() {
+            let text = std::fs::read_to_string(dirs::config_dir()?.join("kdeglobals")).ok()?;
+            return ini_value(&text, Some("Icons"), "Theme");
+        }
+        if std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default().split(':').any(|d| d.eq_ignore_ascii_case("GNOME")) {
+            let out = std::process::Command::new("gsettings").args(["get", "org.gnome.desktop.interface", "icon-theme"]).output().ok()?;
+            return out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_string());
+        }
+        None
+    }).clone()
+}
+
+/// Follow the user's installed icons and theme without polling or listening to every
+/// icon directory in the distribution. Keep the returned handles for the dock's lifetime.
+pub fn watch_icons(changed: impl Fn() + Send + Sync + Clone + 'static) -> Vec<crate::watch::DirWatch> {
+    use crate::watch::{watch_dir_changes, watch_dir_tree};
+    let mut watches = Vec::new();
+    let delay = std::time::Duration::from_millis(320);
+    if let Some(config) = dirs::config_dir() {
+        for (dir, file) in [("", "kdeglobals"), ("gtk-3.0", "settings.ini"), ("gtk-4.0", "settings.ini"),
+                            ("dconf", "user"), ("glib-2.0/settings", "keyfile")] {
+            let notify = changed.clone();
+            if let Ok(watch) = watch_dir_changes(&config.join(dir), delay, move |batch| {
+                if batch.rescan || batch.names.iter().any(|name| name == file) {
+                    *SESSION_THEME.lock().unwrap_or_else(|p| p.into_inner()) = None;
+                    notify();
+                }
+            }) {
+                watches.push(watch);
+            }
+        }
+    }
+    for dir in [dirs::data_dir().map(|d| d.join("icons")), dirs::home_dir().map(|d| d.join(".icons")),
+                dirs::data_dir().map(|d| d.join("pixmaps"))].into_iter().flatten() {
+        if let Ok(watch) = watch_dir_tree(&dir, delay, changed.clone()) {
+            watches.push(watch);
+        }
+    }
+    for dir in crate::apps::application_dirs() {
+        let notify = changed.clone();
+        if let Ok(watch) = watch_dir_tree(&dir, delay, move || {
+            super::identity::applications_changed();
+            notify();
+        }) {
+            watches.push(watch);
+        }
+    }
+    watches
+}
 
 fn desktop_lang() -> String {
     std::env::var("LC_ALL").or_else(|_| std::env::var("LC_MESSAGES")).or_else(|_| std::env::var("LANG")).unwrap_or_default()
@@ -191,8 +249,11 @@ fn desktop_icon_name(id: &str, env: &IconEnv) -> Option<String> {
 fn current_icon_theme(env: &IconEnv) -> Option<String> {
     let clean = |name: String| {
         let name = name.trim().trim_matches(|c| c == '"' || c == '\'').trim().to_string();
-        (!name.is_empty()).then_some(name)
+        super::identity::icon_name(&name).then_some(name)
     };
+    if let Some(name) = env.native_theme.clone().and_then(clean) {
+        return Some(name);
+    }
     // A user's kdeglobals takes precedence over the distribution's GTK defaults (#4875).
     for dir in &env.config_dirs {
         for rel in ["gtk-3.0/settings.ini", "gtk-4.0/settings.ini"] {
@@ -665,6 +726,7 @@ mod tests {
 
     fn env_in(root: &Path) -> IconEnv {
         IconEnv {
+            native_theme: None,
             data_home: Some(root.to_path_buf()),
             data_dirs: Vec::new(),
             home_icons: None,
@@ -885,6 +947,7 @@ mod tests {
         solid_png(&system.join("icons/hicolor/48x48/places/user-trash.png"), 48, [40, 40, 220, 255]);
         solid_png(&user.join("icons/hicolor/48x48/apps/rf-dock-png.png"), 48, [220, 40, 40, 255]);
         let env = IconEnv {
+            native_theme: None,
             data_home: Some(user),
             data_dirs: vec![system],
             home_icons: None,
@@ -937,6 +1000,19 @@ mod tests {
         solid_png(&root.join("icons/Mine/apps/48/calc.png"), 48, [0, 0, 0, 0]);
         solid_png(&root.join("icons/Base/48x48/apps/calc.png"), 48, [10, 20, 30, 255]);
         assert_eq!(center(&icon_by_name("calc", 48, &env).unwrap()), [30, 20, 10, 255]);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_native_session_theme_wins_over_stale_gtk_settings_in_the_same_profile() {
+        let root = scratch("session-theme");
+        let mut env = env_in(&root);
+        env.config_dirs.push(root.join("config"));
+        write(&root.join("config/gtk-3.0/settings.ini"), "[Settings]\ngtk-icon-theme-name=Old\n");
+        env.native_theme = Some("'Adwaita'".to_owned());
+        assert_eq!(current_icon_theme(&env).as_deref(), Some("Adwaita"));
+        env.native_theme = Some("../outside".to_owned());
+        assert_eq!(current_icon_theme(&env).as_deref(), Some("Old"));
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -1021,6 +1097,7 @@ mod tests {
         );
         write(&root.join("config/gtk-3.0/settings.ini"), "[Settings]\ngtk-icon-theme-name=Adwaita\n");
         let env = IconEnv {
+            native_theme: None,
             data_home: Some(root.clone()),
             data_dirs: Vec::new(),
             home_icons: None,
