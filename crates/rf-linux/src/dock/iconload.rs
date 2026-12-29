@@ -94,11 +94,11 @@ impl IconEnv {
         if let Some(home) = &self.data_home {
             roots.push(home.join("icons"));
         }
-        for dir in &self.data_dirs {
-            roots.push(dir.join("icons"));
-        }
         if let Some(home) = &self.home_icons {
             roots.push(home.clone());
+        }
+        for dir in &self.data_dirs {
+            roots.push(dir.join("icons"));
         }
         roots
     }
@@ -113,10 +113,10 @@ fn desktop_lang() -> String {
 
 /// The last `key=value` of an INI section's key (sections are compared by name when one is named).
 fn ini_value(text: &str, section: Option<&str>, key: &str) -> Option<String> {
-    let mut current = String::new();
+    let mut current = "";
     for line in text.lines().map(str::trim) {
         if line.starts_with('[') && line.ends_with(']') {
-            current = line[1..line.len() - 1].trim().to_string();
+            current = line[1..line.len() - 1].trim();
             continue;
         }
         if line.starts_with('#') || line.starts_with(';') {
@@ -224,7 +224,7 @@ fn theme_names(env: &IconEnv) -> Vec<String> {
     if let Some(current) = &current {
         let mut queue: Vec<String> = vec![current.clone()];
         while let Some(name) = queue.pop() {
-            if name.is_empty() || names.iter().any(|n| n == &name) {
+            if !super::identity::icon_name(&name) || names.iter().any(|n| n == &name) {
                 continue;
             }
             names.push(name.clone());
@@ -257,19 +257,15 @@ fn theme_names(env: &IconEnv) -> Vec<String> {
 const CONTEXTS: [&str; 9] = ["apps", "places", "status", "devices", "actions", "mimetypes", "categories", "emblems", "panel"];
 
 /// The directories inside an icon theme that hold pictures, from its `index.theme` or the usual freedesktop layout.
-fn theme_dirs(theme_dir: &Path) -> Vec<String> {
-    if let Ok(text) = std::fs::read_to_string(theme_dir.join("index.theme"))
-        && let Some(dirs) = ini_value(&text, Some("Icon Theme"), "Directories")
-    {
-        let list: Vec<String> = dirs
-            .split(|c: char| c == ',' || c.is_whitespace())
-            .map(str::trim)
-            .filter(|d| !d.is_empty())
-            .map(str::to_string)
-            .collect();
-        if !list.is_empty() {
-            return list;
+fn theme_dirs(theme_dir: &Path, index: &str) -> Vec<String> {
+    let mut list = Vec::new();
+    for key in ["Directories", "ScaledDirectories"] {
+        if let Some(dirs) = ini_value(index, Some("Icon Theme"), key) {
+            list.extend(dirs.split(|c: char| c == ',' || c.is_whitespace()).filter(|d| !d.is_empty()).map(str::to_string));
         }
+    }
+    if !list.is_empty() {
+        return list;
     }
     const SIZES: [&str; 13] = ["16x16", "22x22", "24x24", "32x32", "36x36", "48x48", "64x64", "72x72", "96x96", "128x128", "256x256", "512x512", "scalable"];
     let mut out = Vec::new();
@@ -294,6 +290,7 @@ fn theme_dirs(theme_dir: &Path) -> Vec<String> {
 enum CandidateKind {
     Png(Option<u32>),
     Svg(Option<u32>),
+    Xpm,
 }
 
 #[derive(Clone, Debug)]
@@ -302,7 +299,7 @@ struct Candidate {
     kind: CandidateKind,
 }
 
-fn push_candidates(dir: &Path, name: &str, size_dir: &str, out: &mut Vec<Candidate>) {
+fn push_candidates(dir: &Path, name: &str, size: impl FnOnce() -> Option<u32>, out: &mut Vec<Candidate>) {
     let png = dir.join(format!("{name}.png"));
     if png.is_file() {
         let size = image::image_dimensions(&png).ok().map(|(w, h)| w.max(h));
@@ -311,20 +308,36 @@ fn push_candidates(dir: &Path, name: &str, size_dir: &str, out: &mut Vec<Candida
     let svg = dir.join(format!("{name}.svg"));
     if svg.is_file() {
         // The same name can have a monochrome drawing at 16 and a full-colour one at 48 (#4875).
-        let size = size_dir.split(['x', '@']).next().and_then(|s| s.parse().ok()).filter(|&s| s > 0);
-        out.push(Candidate { path: svg, kind: CandidateKind::Svg(size) });
+        out.push(Candidate { path: svg, kind: CandidateKind::Svg(size()) });
+    }
+    let xpm = dir.join(format!("{name}.xpm"));
+    if xpm.is_file() {
+        out.push(Candidate { path: xpm, kind: CandidateKind::Xpm });
     }
 }
 
-fn theme_candidates(name: &str, env: &IconEnv) -> Vec<Candidate> {
-    let mut out = Vec::new();
-    for theme in theme_names(env) {
+fn svg_size(index: &str, rel: &str, folder: &str) -> Option<u32> {
+    if folder == "scalable" || ini_value(index, Some(rel), "Type").as_deref() == Some("Scalable") {
+        return None;
+    }
+    let number = |key| ini_value(index, Some(rel), key)?.parse::<u32>().ok().filter(|&s| s > 0);
+    let size = number("Size").or_else(|| folder.split(['x', '@']).next()?.parse().ok())?;
+    let scale = number("Scale").or_else(|| folder.split_once('@')?.1.parse().ok()).unwrap_or(1);
+    size.checked_mul(scale).filter(|&s| s > 0)
+}
+
+// Try a whole theme before its parent, but keep going if an installed
+// picture is broken. A successful lookup never scans the remaining themes.
+fn theme_candidates<'a>(name: &'a str, env: &'a IconEnv) -> impl Iterator<Item = Vec<Candidate>> + 'a {
+    let themed = theme_names(env).into_iter().map(move |theme| {
+        let mut out = Vec::new();
         for root in env.icon_roots() {
             let theme_dir = root.join(&theme);
             if !theme_dir.is_dir() {
                 continue;
             }
-            for rel in theme_dirs(&theme_dir) {
+            let index = std::fs::read_to_string(theme_dir.join("index.theme")).unwrap_or_default();
+            for rel in theme_dirs(&theme_dir, &index) {
                 if rel.starts_with('/') || rel.split(['/', '\\']).any(|c| c == "..") {
                     continue;
                 }
@@ -337,17 +350,21 @@ fn theme_candidates(name: &str, env: &IconEnv) -> Vec<Candidate> {
                 } else {
                     continue;
                 };
-                push_candidates(&theme_dir.join(&rel), name, size_dir, &mut out);
+                push_candidates(&theme_dir.join(&rel), name, || svg_size(&index, &rel, size_dir), &mut out);
             }
         }
-        // A theme that has the icon (even one size) decides; icons it does not have fell through to its parents.
-        if !out.is_empty() {
-            break;
-        }
-    }
-    let mut seen = HashSet::new();
-    out.retain(|c| seen.insert(c.path.clone()));
-    out
+        let mut seen = HashSet::new();
+        out.retain(|c| seen.insert(c.path.clone()));
+        out
+    });
+    let loose = env.icon_roots().into_iter()
+        .chain(env.data_home.iter().chain(&env.data_dirs).map(|d| d.join("pixmaps")))
+        .map(move |dir| {
+            let mut out = Vec::new();
+            push_candidates(&dir, name, || None, &mut out);
+            out
+        });
+    themed.chain(loose)
 }
 
 fn candidate_order(c: &Candidate, need: u32) -> (u8, u32) {
@@ -358,6 +375,7 @@ fn candidate_order(c: &Candidate, need: u32) -> (u8, u32) {
         CandidateKind::Svg(Some(size)) => (3, u32::MAX - size),
         CandidateKind::Png(Some(size)) => (4, u32::MAX - size),
         CandidateKind::Png(None) => (5, 0),
+        CandidateKind::Xpm => (6, 0),
     }
 }
 
@@ -417,6 +435,9 @@ fn decode_file(path: &Path, need: u32) -> anyhow::Result<Bgra> {
     let meta = std::fs::metadata(path).with_context(|| format!("{}: cannot read the icon", path.display()))?;
     anyhow::ensure!(meta.is_file(), "{}: not an icon file", path.display());
     anyhow::ensure!(meta.len() <= MAX_ICON_BYTES, "{}: icon file too large", path.display());
+    if path.extension().is_some_and(|s| s.eq_ignore_ascii_case("xpm")) {
+        return crate::thumbnails::thumbnail(path, need).context("no XPM thumbnailer");
+    }
     let bytes = std::fs::read(path).with_context(|| format!("{}: cannot read the icon", path.display()))?;
     let is_svg = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("svg")) || looks_like_svg(&bytes);
     if is_svg {
@@ -437,16 +458,19 @@ fn icon_by_name(name: &str, need: u32, env: &IconEnv) -> anyhow::Result<Bgra> {
         anyhow::ensure!(path.is_absolute(), "{name}: not an absolute icon path or a theme name");
         return decode_file(path, need);
     }
-    let mut cands = theme_candidates(name, env);
-    anyhow::ensure!(!cands.is_empty(), "icon {name} not found in the icon theme");
-    cands.sort_by_key(|c| candidate_order(c, need));
+    let stem = [".png", ".svg", ".xpm"].iter().find_map(|ext| name.strip_suffix(ext)).unwrap_or(name);
+    anyhow::ensure!(super::identity::icon_name(stem), "invalid theme icon name");
     let mut first_error = None;
-    for c in cands {
-        match decode_file(&c.path, need) {
-            Ok(b) => return Ok(b),
-            Err(e) => {
-                log::debug!("dock icon: {} failed: {e:#}", c.path.display());
-                first_error.get_or_insert(e);
+    for mut cands in theme_candidates(stem, env) {
+        cands.sort_by_key(|c| candidate_order(c, need));
+        for c in cands {
+            match decode_file(&c.path, need) {
+                Ok(b) if visible(&b) => return Ok(b),
+                Ok(_) => continue,
+                Err(e) => {
+                    log::debug!("dock icon: {} failed: {e:#}", c.path.display());
+                    first_error.get_or_insert(e);
+                }
             }
         }
     }
@@ -876,6 +900,47 @@ mod tests {
     }
 
     #[test]
+    fn scaled_directories_and_an_explicit_png_suffix_work_on_a_hidpi_display() {
+        let root = scratch("scaled");
+        let theme = root.join("icons/hicolor");
+        write(&theme.join("index.theme"), "[Icon Theme]\nDirectories=24x24/apps\nScaledDirectories=24x24@2/apps\n\
+            [24x24@2/apps]\nSize=24\nScale=2\n");
+        solid_png(&theme.join("24x24/apps/reader.png"), 24, [255, 0, 0, 255]);
+        solid_png(&theme.join("24x24@2/apps/reader.png"), 48, [0, 255, 0, 255]);
+        for name in ["reader", "reader.png"] {
+            assert_eq!(center(&icon_by_name(name, 48, &env_in(&root)).unwrap()), [0, 255, 0, 255]);
+        }
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn loose_user_icons_and_pixmaps_follow_the_installed_theme() {
+        let root = scratch("loose");
+        let env = env_in(&root);
+        solid_png(&root.join("pixmaps/viewer.png"), 48, [0, 0, 255, 255]);
+        assert_eq!(center(&icon_by_name("viewer", 48, &env).unwrap()), [255, 0, 0, 255]);
+        solid_png(&root.join("icons/viewer.png"), 48, [0, 255, 0, 255]);
+        assert_eq!(center(&icon_by_name("viewer", 48, &env).unwrap()), [0, 255, 0, 255]);
+        solid_png(&root.join("icons/hicolor/48x48/apps/viewer.png"), 48, [255, 0, 0, 255]);
+        assert_eq!(center(&icon_by_name("viewer", 48, &env).unwrap()), [0, 0, 255, 255]);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn broken_or_transparent_theme_files_leave_the_parent_icon_visible() {
+        let root = scratch("parent");
+        let mut env = env_in(&root);
+        env.config_dirs.push(root.join("config"));
+        write(&root.join("config/kdeglobals"), "[Icons]\nTheme=Mine\n");
+        write(&root.join("icons/Mine/index.theme"), "[Icon Theme]\nInherits=Base\nDirectories=apps/48\n");
+        write(&root.join("icons/Mine/apps/48/calc.svg"), "bad svg");
+        solid_png(&root.join("icons/Mine/apps/48/calc.png"), 48, [0, 0, 0, 0]);
+        solid_png(&root.join("icons/Base/48x48/apps/calc.png"), 48, [10, 20, 30, 255]);
+        assert_eq!(center(&icon_by_name("calc", 48, &env).unwrap()), [30, 20, 10, 255]);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn a_users_kde_theme_precedes_the_system_gtk_default() {
         let root = scratch("kde-theme");
         let mut env = env_in(&root);
@@ -934,8 +999,16 @@ mod tests {
         for dir in ["emotes/48", "../apps/48"] {
             solid_png(&theme.join(dir).join("other.png"), 48, [1, 2, 3, 255]);
         }
-        assert!(theme_candidates("other", &env).is_empty());
+        assert!(theme_candidates("other", &env).flatten().next().is_none());
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn theme_metadata_sizes_vector_art_in_physical_pixels() {
+        let index = "[apps/medium]\nSize=24\nScale=2\n[apps/16]\nSize=16\nType=Scalable\n";
+        assert_eq!(svg_size(index, "apps/medium", "medium"), Some(48));
+        assert_eq!(svg_size(index, "apps/16", "16"), None);
+        assert_eq!(svg_size("", "24x24@2/apps", "24x24@2"), Some(48));
     }
 
     #[test]
