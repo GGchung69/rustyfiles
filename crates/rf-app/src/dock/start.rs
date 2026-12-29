@@ -408,13 +408,24 @@ pub fn dock_pin_state(app: &rf_win::dock::DockApp, cx: &App) -> Option<bool> {
         let i = startpins::app_for_dock(app, &s.apps)?;
         return Some(s.pins.is_pinned(&s.apps[i].id));
     }
-    let Some(apps) = quick_search::apps_if_read() else {
-        std::thread::spawn(|| {
-            let _ = quick_search::apps();
-        });
-        return None;
-    };
-    let i = startpins::app_for_dock(app, &apps)?;
+    // The Linux menu asks for the saved pins with its desktop actions,
+    // so even the first click gets the row without reading on the UI thread.
+    #[cfg(target_os = "linux")]
+    { None }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let Some(apps) = quick_search::apps_if_read() else {
+            std::thread::spawn(|| {
+                let _ = quick_search::apps();
+            });
+            return None;
+        };
+        saved_pin_state(app, &apps)
+    }
+}
+
+pub(super) fn saved_pin_state(app: &rf_win::dock::DockApp, apps: &[AppEntry]) -> Option<bool> {
+    let i = startpins::app_for_dock(app, apps)?;
     let pinned = match pins_path().map(|p| startpins::load_checked(&p)) {
         Some(Loaded::Found(f)) => f.is_pinned(&apps[i].id),
         _ => false,

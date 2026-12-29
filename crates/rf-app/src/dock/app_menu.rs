@@ -192,6 +192,8 @@ fn open_now(req: MenuRequest, started: Instant, cx: &mut App) {
     // the previews step aside while a menu is open
     super::hover_preview::block(true, cx);
     let jump = JumpApp::of(&req.app);
+    let pending_pin = (cfg!(target_os = "linux") && cx.global::<crate::settings::Settings>().dock_own_start)
+        .then(|| req.app.clone());
     let size = handle
         .update(cx, |v, window, cx| {
             v.on_open(req.app, req.icon, jump.clone(), serial, window, cx);
@@ -220,8 +222,11 @@ fn open_now(req: MenuRequest, started: Instant, cx: &mut App) {
     // the jump lists, off the UI thread; the menu is open already
     let named = jump.clone();
     cx.spawn(async move |cx| {
-        let sections = cx.background_executor().spawn(async move { jump_source::sections(&jump) }).await;
-        cx.update(|cx| sections_arrived(serial, sections, cx));
+        let (sections, pin) = cx.background_executor().spawn(async move {
+            let pin = pending_pin.and_then(|app| super::start::saved_pin_state(&app, &crate::quick_search::apps()));
+            (jump_source::sections(&jump), pin)
+        }).await;
+        cx.update(|cx| sections_arrived(serial, sections, pin, cx));
     })
     .detach();
     // the app's name as the Start panel shows it, asked apart from the lists (the shell thread answers one at a time, and neither waits
@@ -248,7 +253,7 @@ fn open_now(req: MenuRequest, started: Instant, cx: &mut App) {
 }
 
 /// The sections arrived: the menu gets them and, being anchored by its bottom edge, grows upwards.
-fn sections_arrived(serial: u64, sections: Vec<Section>, cx: &mut App) {
+fn sections_arrived(serial: u64, sections: Vec<Section>, pin: Option<bool>, cx: &mut App) {
     let Some(h) = cx.try_global::<MenuHost>() else { return };
     let (Some(made), true) = (h.made.as_ref(), h.open && h.serial == serial) else { return };
     let (handle, hwnd) = (made.handle, made.hwnd);
@@ -262,6 +267,16 @@ fn sections_arrived(serial: u64, sections: Vec<Section>, cx: &mut App) {
         _ => basis.work.height() as f32 / basis.scale,
     };
     let Ok(height) = handle.update(cx, |v, _, cx| {
+        // Keep a live Start view's state if the user just changed it.
+        // Fit the task list only after the final fixed rows are known (#4875).
+        if let Some(a) = v.active.as_mut() && pin.is_some()
+            && !a.menu.fixed().iter().any(|r| matches!(r, Fixed::PinStart | Fixed::UnpinStart))
+        {
+            let fixed = model::with_start_row(a.menu.fixed().to_vec(), pin);
+            let mut menu = Menu::new(model::without_hidden(fixed, &cx.global::<crate::settings::Settings>().dock_app_menu_hidden));
+            menu.hover(a.menu.highlighted());
+            a.menu = menu;
+        }
         v.set_sections(sections, room, cx);
         v.height()
     }) else {
