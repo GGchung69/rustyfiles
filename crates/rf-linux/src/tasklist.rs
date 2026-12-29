@@ -297,6 +297,9 @@ pub fn watch(on_change: impl Fn(Changes) + Send + 'static) -> anyhow::Result<Tas
             }
             // (all desktops, so another workspace's change wakes the docks too; the setting filters the listing itself)
             let (tasks, classes, foreground) = snapshot_on(true);
+            // Wayland lists containers by ID, X11 can put a minimized
+            // window at the bottom. Remember focus before waking the docks (#4875).
+            if prev_foreground != foreground { crate::switcher::mru::used(foreground); }
             publish(&tasks, &classes, foreground);
             let changes = changes_between(&prev, &tasks, prev_foreground, foreground);
             prev = tasks;

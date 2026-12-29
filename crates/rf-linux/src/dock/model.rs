@@ -323,6 +323,8 @@ fn running_app_with(group: &str, tasks: &[Task], foreground: isize) -> DockApp {
     let first = &tasks[0];
     let active = foreground != 0 && tasks.iter().any(|t| t.hwnd == foreground && !t.minimized);
     let windows: Vec<isize> = tasks.iter().map(|t| t.hwnd).collect();
+    // The icon's menu and middle-click take the first window, too (#4875).
+    let windows = crate::switcher::mru::last_used_first(&windows);
     // A client can name its theme icon. Never interpret its app id as a path or invent a launch command (#4875).
     let app_id = first.app_id.as_deref().filter(|id| super::identity::icon_name(id));
     let desktop_id = app_id.filter(|id| id.to_lowercase().ends_with(".desktop"));
@@ -537,6 +539,19 @@ mod tests {
         assert_eq!(click_action(&[10], 10, false), ClickAction::Minimize(10));
         assert_eq!(click_action(&[10], 10, true), ClickAction::Raise(10));
         assert_eq!(click_action(&[10], 0, false), ClickAction::Raise(10));
+    }
+
+    #[test]
+    fn a_group_keeps_its_last_window_first_after_it_is_minimized() {
+        let task = |hwnd, minimized| Task {
+            hwnd, title: String::new(), pid: 5, exe: None, app_id: Some("editor".into()),
+            minimized, relaunch: None,
+        };
+        crate::switcher::mru::used(310002);
+        crate::switcher::mru::used(310003);
+        let app = running_app_with("editor", &[task(310001, false), task(310002, true)], 310003);
+        assert_eq!(app.windows, [310002, 310001]);
+        assert_eq!(click_action(&app.windows, 310003, false), ClickAction::Raise(310002));
     }
 
     #[test]
