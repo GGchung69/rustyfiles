@@ -596,14 +596,81 @@ pub mod apps {
         installed_entry_in(&data_dirs(), id).map(|(_, e)| e.name)
     }
 
+    #[derive(Debug)]
+    pub(crate) struct Action {
+        pub id: String,
+        pub name: String,
+        pub icon: String,
+        exec: String,
+    }
+
+    // Desktop Actions belong to the installed launcher. Only its Actions=
+    // list decides which sections are offered and in which order (#4875).
+    fn actions_in(text: &str, lang: &str, dbus: bool) -> Vec<Action> {
+        use std::collections::HashMap;
+        let mut groups: HashMap<&str, HashMap<&str, &str>> = HashMap::new();
+        let mut section = "";
+        let mut order = "";
+        for line in text.lines().map(str::trim) {
+            if line.starts_with('[') {
+                section = line;
+                continue;
+            }
+            if line.starts_with('#') { continue; }
+            let Some((key, value)) = line.split_once('=') else { continue };
+            if section == "[Desktop Entry]" && key.trim() == "Actions" {
+                order = value.trim();
+            } else if let Some(id) = section.strip_prefix("[Desktop Action ").and_then(|s| s.strip_suffix(']')) {
+                groups.entry(id).or_default().insert(key.trim(), value.trim());
+            }
+        }
+        let names = crate::openwith::name_keys(lang);
+        order.split(';').map(str::trim).filter(|id| !id.is_empty() && !id.contains(char::is_control)).filter_map(|id| {
+            let group = groups.remove(id)?;
+            let name = names.iter().find_map(|key| group.get(key.as_str()).filter(|s| !s.is_empty()))?;
+            let exec = group.get("Exec").copied().unwrap_or_default();
+            if !dbus && exec.is_empty() { return None; }
+            Some(Action {
+                id: id.into(), name: (*name).into(), exec: exec.into(),
+                icon: group.get("Icon").copied().unwrap_or_default().into(),
+            })
+        }).collect()
+    }
+
+    fn action_entry(id: &str) -> Option<(PathBuf, Entry, Vec<Action>)> {
+        let file = entry_path(id)?;
+        let text = std::fs::read_to_string(&file).ok()?;
+        let lang = crate::openwith::language(|k| std::env::var(k).ok());
+        let entry = entry_named(id, &text, &lang)?;
+        let actions = actions_in(&text, &lang, entry.dbus);
+        Some((file, entry, actions))
+    }
+
+    pub(crate) fn actions(id: &str) -> Vec<Action> {
+        action_entry(id).map(|(_, _, actions)| actions).unwrap_or_default()
+    }
+
+    pub(crate) fn launch_action(id: &str, key: &str) -> anyhow::Result<()> {
+        // Recheck the installed list at click time. The id passed back by
+        // the menu is never interpreted as an executable or argument string.
+        let (file, mut entry, actions) = action_entry(id).ok_or_else(|| anyhow::anyhow!("no application entry"))?;
+        let action = actions.into_iter().find(|a| a.id == key).ok_or_else(|| anyhow::anyhow!("unknown desktop action"))?;
+        entry.exec = action.exec;
+        launch_entry(&file, &entry, Some(key))
+    }
+
     // Use the installed file's spelling even for a pin saved with a lower-case id.
     // A timed-out activation may still open the window. Don't also run Exec in that case.
-    fn activate(entry: &Entry, file: &Path, files: &[PathBuf]) -> anyhow::Result<bool> {
+    fn activate(entry: &Entry, file: &Path, files: &[PathBuf], action: Option<&str>) -> anyhow::Result<bool> {
         if !entry.dbus { return Ok(false); }
         let Some(name) = file.file_name().and_then(|s| s.to_str()).and_then(bus_name) else { return Ok(false) };
         let path = format!("/{}", name.replace('.', "/").replace('-', "_"));
         let mut args = crate::dbus::Writer::new();
-        let (method, signature) = if files.is_empty() {
+        let (method, signature) = if let Some(action) = action {
+            args.string(action);
+            args.array(1, |_| {});
+            ("ActivateAction", "sava{sv}")
+        } else if files.is_empty() {
             ("Activate", "a{sv}")
         } else {
             args.array(4, |a| {
@@ -629,7 +696,7 @@ pub mod apps {
 
     pub(crate) fn activate_file(id: &str, file: &Path, text: &str, files: &[PathBuf]) -> anyhow::Result<bool> {
         if text.contains("DBusActivatable") && let Some(entry) = entry_of(id, text) {
-            return activate(&entry, file, files);
+            return activate(&entry, file, files, None);
         }
         Ok(false)
     }
@@ -638,7 +705,11 @@ pub mod apps {
     fn launch_in(dirs: &[PathBuf], id: &str) -> anyhow::Result<()> {
         let (file, entry) = installed_entry_in(dirs, id)
             .ok_or_else(|| anyhow::anyhow!("{id}: no application entry"))?;
-        if activate(&entry, &file, &[])? { return Ok(()); }
+        launch_entry(&file, &entry, None)
+    }
+
+    fn launch_entry(file: &Path, entry: &Entry, action: Option<&str>) -> anyhow::Result<()> {
+        if activate(entry, file, &[], action)? { return Ok(()); }
         let argv = exec_argv(&entry.exec, &entry.icon, &entry.name, &file.to_string_lossy())
             .ok_or_else(|| anyhow::anyhow!("{}: empty Exec=", entry.id))?;
         spawn(&if entry.terminal { crate::shell::in_terminal(argv)? } else { argv }, &entry.folder)
@@ -662,6 +733,22 @@ pub mod apps {
             let _ = std::fs::remove_dir_all(&d);
             std::fs::create_dir_all(&d).unwrap();
             d
+        }
+
+        #[test]
+        fn the_dock_offers_only_listed_actions_in_order_with_local_names() {
+            let text = "[Desktop Entry]\nActions=private;new;missing;private;unnamed;bus;\n\
+                [Desktop Action new]\nName=New window\nExec=app --new\n\
+                [Desktop Action hidden]\nName=Other\nExec=other\n\
+                [Desktop Action private]\nName=Private\nName[tr]=Gizli\nIcon=private\nExec=app --private %U\n\
+                [Desktop Action unnamed]\nExec=none\n[Desktop Action bus]\nName=Settings\n";
+            let actions = actions_in(text, "tr_TR.UTF-8", false);
+            assert_eq!(actions.iter().map(|a| a.name.as_str()).collect::<Vec<_>>(), ["Gizli", "New window"]);
+            assert_eq!(actions[0].icon, "private");
+            assert_eq!(actions[0].exec, "app --private %U");
+            let actions = actions_in(text, "C", true);
+            assert_eq!(actions.iter().map(|a| a.id.as_str()).collect::<Vec<_>>(), ["private", "new", "bus"]);
+            assert_eq!(actions[0].name, "Private");
         }
 
         fn desktop(name: &str, exec: &str) -> String {

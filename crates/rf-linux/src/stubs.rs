@@ -1281,14 +1281,25 @@ pub mod jumplists {
         }
     }
 
-    /// Reads an app's jump list. None on Linux in stage 1: no jump-list files yet.
-    pub fn read(_app: &AppKey, _limit: usize) -> JumpList {
-        JumpList::default()
+    /// The Linux equivalent of the task section is the launcher's desktop actions (#4875).
+    pub fn read(app: &AppKey, limit: usize) -> JumpList {
+        use crate::dock::model::IconSource;
+        let Some(id) = app.exe.as_deref().and_then(|p| p.to_str()).or(app.aumid.as_deref()) else { return JumpList::default() };
+        let tasks = crate::apps::actions(id).into_iter().take(limit).map(|action| JumpItem {
+            title: action.name,
+            icon: (!action.icon.is_empty()).then(|| IconSource::Shell(action.icon)),
+            target: JumpTarget::Link { program: id.into(), arguments: action.id, working_dir: None, aumid: None },
+        }).collect();
+        JumpList { tasks, ..Default::default() }
     }
 
-    /// Opens a jump-list entry. Not supported on Linux yet.
-    pub fn open(_item: &JumpItem) -> anyhow::Result<()> {
-        anyhow::bail!("not supported on Linux yet")
+    pub fn open(item: &JumpItem) -> anyhow::Result<()> {
+        if let JumpTarget::Link { program, arguments, .. } = &item.target
+            && let Some(id) = program.to_str()
+        {
+            return crate::apps::launch_action(id, arguments);
+        }
+        anyhow::bail!("not a desktop action")
     }
 }
 pub mod keys {
