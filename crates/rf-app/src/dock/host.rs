@@ -2293,16 +2293,23 @@ pub(super) fn apply_reserve(cx: &mut App) {
 }
 
 #[cfg(target_os = "linux")]
+fn layer_zone(prefs: &Prefs, monitor: &MonitorInfo, name: Option<&str>, thin: bool) -> f32 {
+    if !prefs.reserves_on(name) { return -1.; }
+    let scale = monitor.scale();
+    let unit = rf_win::dock::size::unit(scale, fitted_factor(prefs, monitor, name.is_none()));
+    let side = rf_win::dock::size::unit(scale, fitted_side_factor(prefs, monitor, name.is_none()));
+    band_thickness_for(unit, side, prefs.position.is_vertical(), thin) as f32 / scale
+}
+
+#[cfg(target_os = "linux")]
 fn apply_layer_zones(cx: &mut App) {
     let Some(host) = cx.try_global::<Host>() else { return };
     let bands: Vec<_> = host.docks.iter().filter_map(|d| {
         let p = d.placed_of(Kind::Middle)?;
-        let g = d.geo?;
-        let height = if host.prefs.reserves() {
-            band_thickness_for(g.unit, g.side_unit, host.prefs.position.is_vertical(), super::thin::band_is_thin_on(d.id, cx)) as f32 / g.scale
-        } else {
-            -1.
-        };
+        // A display change reaches the band before the next island layout.
+        // At fractional scale the old geometry can leave a window under the dock (#4875).
+        let (monitor, _) = host.area_of(d)?;
+        let height = layer_zone(&host.prefs, &monitor, d.name.as_deref(), super::thin::band_is_thin_on(d.id, cx));
         Some((p.handle, px(height)))
     }).collect();
     cx.defer(move |cx| {
@@ -2428,6 +2435,11 @@ fn on_system_event(ev: SystemEvent, cx: &mut App) {
                 let now = rf_win::dock::primary_monitor();
                 std::mem::replace(&mut h.last_primary, now) != now
             });
+            #[cfg(target_os = "linux")]
+            if home_moved && !home_changed && !scale_changed && super::linux::wayland() {
+                // The logical size can change without a new output or a new integer scale.
+                apply_layer_zones(cx);
+            }
             if panel_is_hit(active(cx), home_moved, &moved) {
                 super::panel::close(rf_win::dock::panel::CloseCause::LayoutChanged, cx);
             }
@@ -5121,6 +5133,25 @@ mod tests {
 
     fn monitor(rect: Rect, work: Rect) -> rf_win::dock::MonitorInfo {
         rf_win::dock::MonitorInfo { handle: 0, rect, work, dpi: 96 }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_wayland_dock_keeps_room_for_the_current_logical_screen_size() {
+        let mut p = prefs(true, "");
+        p.position = DockEdge::Right;
+        let zone = |p: &Prefs, name, width, height| {
+            let r = Rect::new(1200, 0, 1200 + width, height);
+            super::layer_zone(p, &monitor(r, r), name, false)
+        };
+        // A 1200 × 800 output initially reported at 2×, then at its actual 125% scale.
+        let first = zone(&p, Some("second"), 600, 400);
+        let actual = zone(&p, Some("second"), 960, 640);
+        assert!(actual > first && first > 0.);
+        p.autohide = true;
+        p.shown_on.push("second".into());
+        assert_eq!(zone(&p, None, 1200, 800), -1.);
+        assert_eq!(zone(&p, Some("second"), 960, 640), actual);
     }
 
     /// The band a secondary dock keeps is put back into its area whether or not our hide of Explorer's taskbar is in force: a shown
