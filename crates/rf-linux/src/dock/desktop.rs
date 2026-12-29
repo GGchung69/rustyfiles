@@ -8,6 +8,7 @@ struct Tools {
     settings: Option<PathBuf>,
     monitor: Option<PathBuf>,
     sound: Option<PathBuf>,
+    mixer: bool,
     network: Option<PathBuf>,
     swaync: Option<PathBuf>,
 }
@@ -37,8 +38,14 @@ pub fn prepare() {
         let swaync = if !kde && crate::tasklist::wayland_session() {
             first(&paths, &["swaync-client"])
         } else { None };
-        Tools { settings, monitor, sound: first(&paths, &["pavucontrol"]), network: first(&paths, &["nm-connection-editor"]), swaync }
+        let mixer = first(&paths, &["pactl"]).is_some()
+            || first(&paths, &["wpctl"]).is_some() && first(&paths, &["pw-dump"]).is_some();
+        Tools { settings, monitor, mixer, sound: first(&paths, &["pavucontrol"]), network: first(&paths, &["nm-connection-editor"]), swaync }
     });
+}
+
+pub fn has_mixer() -> bool {
+    TOOLS.get().is_some_and(|tools| tools.mixer)
 }
 
 pub fn has_notifications() -> bool {

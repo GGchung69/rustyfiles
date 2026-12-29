@@ -543,7 +543,9 @@ fn open_now(req: MenuRequest, cx: &mut App) {
         }
     }
     #[cfg(target_os = "linux")]
-    let items = linux_items(items, rf_win::dock::desktop::system_monitor().is_some(), rf_win::dock::desktop::has_page);
+    let items = linux_items(items, rf_win::dock::desktop::system_monitor().is_some(), |uri| {
+        uri == Page::VolumeMixer.uri() && rf_win::dock::desktop::has_mixer() || rf_win::dock::desktop::has_page(uri)
+    });
     let (w, h) = (width(&items), height(&items));
     let ime = req.ime.clone();
     let _ = handle.update(cx, |v, _, cx| v.on_open(items, ime, req.glass.clone(), cx));
@@ -812,6 +814,19 @@ impl MenuView {
             Row::DockSettings => {
                 rf_win::look::win::allow_any_foreground();
                 super::actions::run_rustyfiles(vec!["--settings=dock/dock".to_string()]);
+            }
+            #[cfg(target_os = "linux")]
+            Row::Page(Page::VolumeMixer) if rf_win::dock::desktop::has_mixer() => {
+                // Let the menu release its popup grab before the mixer
+                // takes the keyboard on Wayland (#4875).
+                cx.spawn(async move |_, cx| {
+                    cx.background_executor().timer(Duration::from_millis(u64::from(geo::ANIM_MS) + 60)).await;
+                    cx.update(|cx| {
+                        if !is_open(cx) && !super::panel::is_open(cx) {
+                            super::panel::toggle_mixer_on(host::MonId::HOME, cx);
+                        }
+                    });
+                }).detach();
             }
             Row::Page(p) => super::panel_parts::open_uri(p.uri()),
             Row::MoreKeyboard => super::panel_parts::open_uri(Page::Language.uri()),

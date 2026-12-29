@@ -1817,7 +1817,9 @@ impl CcView {
         // The row: each side is its round button, and the one that has the slider has it after the button. The two change places
         // by their widths (`cc_model::Swap`); what does not fit in an item's width is cut off, so a slider is seen coming and going.
         // (the row ends with the chevron of the devices, and before it the mixer's button where there is a speaker)
-        let has_mixer = !cfg!(target_os = "linux") && sides.contains(&0);
+        let has_mixer = sides.contains(&0);
+        #[cfg(target_os = "linux")]
+        let has_mixer = has_mixer && rf_win::dock::desktop::has_mixer();
         let ends = if has_mixer { 2.0 } else { 1.0 } * (cc_model::HEAD + cc_model::ROW_GAP);
         let inner_width = cc_model::card_inner_width(panel_width);
         let open_w = cc_model::open_width(sides.len(), inner_width - ends);
@@ -2050,7 +2052,9 @@ impl CcView {
                 slot += 1;
             }
         }
-        rows.push(self.detail_link("cc-mixer-settings", t!("Ses ayarları"), "ms-settings:apps-volume", look, cx));
+        if detail_link_available(Detail::Mixer) {
+            rows.push(self.detail_link("cc-mixer-settings", t!("Ses ayarları"), "ms-settings:apps-volume", look, cx));
+        }
         (self.detail_head(t!("Uygulama sesleri").to_string(), None, look, cx), rows)
     }
 
@@ -2542,7 +2546,7 @@ fn detail_link_available(detail: Detail) -> bool {
         Detail::Network => rf_win::dock::desktop::has_page("ms-settings:network"),
         Detail::Wifi => rf_win::dock::desktop::has_page("ms-settings:network-wifi"),
         Detail::Bluetooth => rf_win::dock::desktop::has_page("ms-settings:bluetooth"),
-        _ => true,
+        Detail::Mixer => rf_win::dock::desktop::has_page("ms-settings:apps-volume"),
     }
     #[cfg(not(target_os = "linux"))]
     { let _ = detail; true }

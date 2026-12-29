@@ -17,7 +17,7 @@ pub(super) const FILE_MANAGER: &str = "com.rustyfiles.linux";
 
 // An app id or WM_CLASS comes from another client. Only installed entries
 // can supply an absolute path to an icon (#4875).
-pub(super) fn icon_name(id: &str) -> bool {
+pub(crate) fn icon_name(id: &str) -> bool {
     !id.trim().is_empty() && !id.contains(['/', '\\', '\0']) && !matches!(id.trim(), "." | "..")
 }
 

@@ -149,17 +149,7 @@ pub mod appvolume {
         devices
     }
 
-    /// Every output device in use. None on Linux in stage 1.
-    pub fn mixer() -> Vec<MixerDevice> {
-        Vec::new()
-    }
-
-    pub fn nudge(_app_windows: &[isize], _all_windows: &[isize], _notches: i32, _step: i32) -> Option<Level> {
-        None
-    }
-
-    pub fn set_mixer_level(_device: &str, _name: &str, _volume: f32) {}
-    pub fn set_device_level(_device: &str, _volume: f32) {}
+    pub use crate::sysstatus::mixer::{mixer, nudge, set_device_level, set_mixer_level};
 }
 
 pub mod bench {

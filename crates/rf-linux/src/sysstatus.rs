@@ -112,6 +112,7 @@ fn run_silent(args: &[&str]) -> bool {
 
 mod wireless;
 mod bluez;
+pub(crate) mod mixer;
 
 pub mod radio {
     /// A radio the machine can switch.
