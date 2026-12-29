@@ -250,9 +250,8 @@ pub fn pinned_from_shortcut(path: &Path, name: &str) -> Option<PinnedApp> {
         if !id.ends_with(".desktop") {
             return None;
         }
-        let apps = crate::apps::list().ok()?;
-        let app = apps.into_iter().find(|a| a.id == id)?;
-        let shown = if name.trim().is_empty() { app.name } else { name.to_string() };
+        let installed = crate::apps::installed_name(&id)?;
+        let shown = if name.trim().is_empty() { installed } else { name.to_string() };
         (id, shown)
     };
     Some(PinnedApp {
@@ -266,7 +265,7 @@ pub fn pinned_from_shortcut(path: &Path, name: &str) -> Option<PinnedApp> {
 
 /// The desktop entry's shown name for an id, when the app is installed.
 pub fn packaged_name(id: &str) -> Option<String> {
-    crate::apps::list().ok()?.into_iter().find(|a| a.id.eq_ignore_ascii_case(id)).map(|a| a.name)
+    crate::apps::installed_name(id)
 }
 
 #[cfg(test)]

@@ -14,6 +14,10 @@ the switch in Settings to stop future starts.
 - Right-click an app to pin or unpin it. Click a running app to switch to its
   window or minimize it. Middle-click to start another window where the app
   supports one. Hover to choose or close a window by title.
+- Apps marked `NoDisplay=true` stay out of Start. The dock still uses their
+  desktop entries for running windows, icons, pins and launching another
+  window. Without a matching entry it looks for an icon named after the
+  Wayland app ID or X11 window class. An icon alone cannot launch an app.
 - Drop files on an app to open them with it. The dock uses its desktop entry.
 - Click the clock for the calendar. Click the sound, network or battery
   indicator for the control centre. The available controls depend on your

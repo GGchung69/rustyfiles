@@ -303,6 +303,8 @@ pub mod apps {
         folder: String,
         /// `StartupWMClass=`, when the entry names the window class its windows use.
         wm_class: Option<String>,
+        /// An installed launcher can identify a running window without being offered in Start (#4875).
+        no_display: bool,
     }
 
     /// What the dock needs from an installed application to identify its windows and start it: the entry's id as the
@@ -316,8 +318,7 @@ pub mod apps {
         pub wm_class: Option<String>,
     }
 
-    /// The entry a `.desktop` file's text holds, when it is one to show: a program with a name and a command, neither hidden
-    /// nor `NoDisplay`, and its `TryExec=` (when it has one) really installed.
+    /// An installed application. Hidden entries mask an installation, NoDisplay only affects menu listings (#4875).
     fn entry_of(id: &str, text: &str) -> Option<Entry> {
         entry_named(id, text, &crate::openwith::language(|k| std::env::var(k).ok()))
     }
@@ -361,7 +362,7 @@ pub mod apps {
             }
         }
         let name = names.into_iter().find(|n| !n.is_empty()).unwrap_or_default();
-        if kind != "Application" || hidden || no_display || name.is_empty() || exec.is_empty() {
+        if kind != "Application" || hidden || name.is_empty() || exec.is_empty() {
             return None;
         }
         if let Some(t) = try_exec.filter(|t| !t.is_empty()) {
@@ -370,7 +371,7 @@ pub mod apps {
                 return None;
             }
         }
-        Some(Entry { id: id.to_string(), name, exec, icon, wm_class, terminal, folder })
+        Some(Entry { id: id.to_string(), name, exec, icon, wm_class, no_display, terminal, folder })
     }
 
     /// The `.desktop` files of one data folder with their ids. One in a folder of its own (Wine puts its programs in
@@ -394,8 +395,8 @@ pub mod apps {
     }
 
     /// The applications of these data folders, each `.desktop` id once (the first folder keeps one it shares with a later
-    /// folder, as the XDG spec says), sorted by name.
-    fn entries_in(dirs: &[PathBuf]) -> Vec<Entry> {
+    /// folder, as the XDG spec says). Prefer visible entries when several launchers share a class or command.
+    fn installed_in(dirs: &[PathBuf]) -> Vec<Entry> {
         // (one that is not to be shown keeps its id too: that is how a user hides an application of the system)
         let mut by_id: std::collections::BTreeMap<String, Option<Entry>> = std::collections::BTreeMap::new();
         for d in dirs {
@@ -409,8 +410,13 @@ pub mod apps {
             }
         }
         let mut v: Vec<Entry> = by_id.into_values().flatten().collect();
-        v.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()).then_with(|| a.id.cmp(&b.id)));
+        v.sort_by(|a, b| a.no_display.cmp(&b.no_display)
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())).then_with(|| a.id.cmp(&b.id)));
         v
+    }
+
+    fn entries_in(dirs: &[PathBuf]) -> Vec<Entry> {
+        installed_in(dirs).into_iter().filter(|e| !e.no_display).collect()
     }
 
     /// The installed applications of the desktop: what "All apps" lists and what the default-app chooser offers.
@@ -420,7 +426,7 @@ pub mod apps {
 
     /// The application entries of these data folders with the details the dock needs to identify their windows.
     fn details_in(dirs: &[PathBuf]) -> Vec<AppDetails> {
-        entries_in(dirs)
+        installed_in(dirs)
             .into_iter()
             .map(|e| AppDetails { id: e.id, name: e.name, exec: e.exec, icon: e.icon, wm_class: e.wm_class })
             .collect()
@@ -498,11 +504,15 @@ pub mod apps {
 
     /// The `.desktop` file of an application id in these data folders, the user's folder winning over the system ones.
     /// The name is compared without case; an id with a path separator or no `.desktop` suffix cannot name an entry.
-    fn entry_path_in(dirs: &[PathBuf], id: &str) -> Option<PathBuf> {
+    pub(crate) fn entry_path_in(dirs: &[PathBuf], id: &str) -> Option<PathBuf> {
         if id.is_empty() || id.contains(['/', '\\']) || !id.to_ascii_lowercase().ends_with(".desktop") {
             return None;
         }
         for d in dirs {
+            let direct = d.join("applications").join(id);
+            if direct.is_file() {
+                return Some(direct);
+            }
             let files = files_in(d);
             if let Some((_, file)) = files.iter().find(|(name, _)| name == id)
                 .or_else(|| files.iter().find(|(name, _)| name.eq_ignore_ascii_case(id)))
@@ -524,13 +534,21 @@ pub mod apps {
         entry_path_in(&data_dirs(), id)
     }
 
-    /// Starts one application from these data folders.
-    fn launch_in(dirs: &[PathBuf], app: &App) -> anyhow::Result<()> {
-        let entries = entries_in(dirs);
-        let entry = entries.iter().find(|e| e.id == app.id)
-            .or_else(|| entries.iter().find(|e| e.id.eq_ignore_ascii_case(&app.id)))
-            .ok_or_else(|| anyhow::anyhow!("{}: no application entry", app.id))?;
-        let file = dirs.iter().flat_map(|d| files_in(d)).find(|(id, _)| *id == entry.id).map(|(_, p)| p).unwrap_or_default();
+    // Resolve the first file before parsing it. A Hidden override must never fall through to a system copy (#4875).
+    fn installed_entry_in(dirs: &[PathBuf], id: &str) -> Option<(PathBuf, Entry)> {
+        let path = entry_path_in(dirs, id)?;
+        let entry = entry_of(id, &std::fs::read_to_string(&path).ok()?)?;
+        Some((path, entry))
+    }
+
+    pub(crate) fn installed_name(id: &str) -> Option<String> {
+        installed_entry_in(&data_dirs(), id).map(|(_, e)| e.name)
+    }
+
+    /// Starts a specific entry, including one pinned from a running window.
+    fn launch_in(dirs: &[PathBuf], id: &str) -> anyhow::Result<()> {
+        let (file, entry) = installed_entry_in(dirs, id)
+            .ok_or_else(|| anyhow::anyhow!("{id}: no application entry"))?;
         let argv = exec_argv(&entry.exec, &entry.icon, &entry.name, &file.to_string_lossy())
             .ok_or_else(|| anyhow::anyhow!("{}: empty Exec=", entry.id))?;
         spawn(&if entry.terminal { crate::shell::in_terminal(argv)? } else { argv }, &entry.folder)
@@ -538,7 +556,11 @@ pub mod apps {
 
     /// Starts one application of the list.
     pub fn launch(app: &App) -> anyhow::Result<()> {
-        launch_in(&data_dirs(), app)
+        launch_id(&app.id)
+    }
+
+    pub(crate) fn launch_id(id: &str) -> anyhow::Result<()> {
+        launch_in(&data_dirs(), id)
     }
 
     #[cfg(test)]
@@ -693,6 +715,47 @@ pub mod apps {
         }
 
         #[test]
+        fn no_display_entries_identify_windows_without_appearing_in_start() {
+            use crate::dock::identity::{WindowIdentity, match_desktop};
+            let d = scratch("no-display");
+            let dirs = [d.join("user"), d.join("system")];
+            let [user, system] = dirs.each_ref().map(|dir| dir.join("applications"));
+            std::fs::create_dir_all(&user).unwrap();
+            std::fs::create_dir_all(&system).unwrap();
+            let id = "com.discord.libdiscord.desktop";
+            std::fs::write(user.join(id), desktop("Discord", "sunbird discord-phoenix")
+                + "Icon=com.discord.libdiscord\nStartupWMClass=com.discord.libdiscord\nNoDisplay=true\n").unwrap();
+            std::fs::write(system.join(id), desktop("Other", "other")).unwrap();
+            std::fs::write(user.join("removed.desktop"), "[Desktop Entry]\nHidden=true\n").unwrap();
+            std::fs::write(system.join("removed.desktop"), desktop("Removed", "other")).unwrap();
+            std::fs::write(user.join("missing.desktop"), desktop("Missing", "missing")
+                + "NoDisplay=true\nTryExec=/nonexistent/rf-missing\n").unwrap();
+            assert!(entries_in(&dirs).is_empty());
+            let apps = details_in(&dirs);
+            assert_eq!(apps.len(), 1);
+            for (app_id, wm_class) in [(Some("com.discord.libdiscord"), None), (None, Some("com.discord.libdiscord"))] {
+                let info = WindowIdentity { wm_instance: None, wm_class, app_id, exe: None };
+                let app = match_desktop(&apps, &info).unwrap();
+                assert_eq!((&*app.id, &*app.name, &*app.icon), (id, "Discord", "com.discord.libdiscord"));
+            }
+            let _ = std::fs::remove_dir_all(d);
+        }
+
+        #[test]
+        fn no_display_allows_an_explicit_relaunch_but_hidden_does_not() {
+            let d = scratch("no-display-launch");
+            let apps = d.join("applications");
+            std::fs::create_dir_all(&apps).unwrap();
+            let app = App { name: "Probe".into(), id: "probe.desktop".into() };
+            let entry = desktop("Probe", "/bin/true") + "NoDisplay=true\n";
+            std::fs::write(apps.join(&app.id), &entry).unwrap();
+            launch_in(std::slice::from_ref(&d), &app.id).unwrap();
+            std::fs::write(apps.join(&app.id), entry + "Hidden=true\n").unwrap();
+            assert!(launch_in(std::slice::from_ref(&d), &app.id).is_err());
+            let _ = std::fs::remove_dir_all(d);
+        }
+
+        #[test]
         fn app_details_carry_the_exec_icon_and_window_class() {
             let d = scratch("details");
             let apps = d.join("applications");
@@ -734,7 +797,7 @@ pub mod apps {
             std::fs::create_dir_all(&apps).unwrap();
             let mark = d.join("started");
             std::fs::write(apps.join("probe.desktop"), desktop("Probe", &format!("/bin/sh -c \"echo hi > {}\" %U", mark.display()))).unwrap();
-            launch_in(&[d.clone()], &App { name: "Probe".into(), id: "PROBE.desktop".into() }).unwrap();
+            launch_in(&[d.clone()], "PROBE.desktop").unwrap();
             for _ in 0..100 {
                 if std::fs::read_to_string(&mark).is_ok_and(|s| s == "hi\n") {
                     break;
@@ -742,7 +805,7 @@ pub mod apps {
                 std::thread::sleep(std::time::Duration::from_millis(20));
             }
             assert_eq!(std::fs::read_to_string(&mark).unwrap(), "hi\n");
-            assert!(launch_in(&[d.clone()], &App { name: "No".into(), id: "no.desktop".into() }).is_err());
+            assert!(launch_in(&[d.clone()], "no.desktop").is_err());
             let _ = std::fs::remove_dir_all(&d);
         }
 

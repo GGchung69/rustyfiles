@@ -325,21 +325,22 @@ fn running_app_with(group: &str, tasks: &[Task], foreground: isize) -> DockApp {
     let first = &tasks[0];
     let active = foreground != 0 && tasks.iter().any(|t| t.hwnd == foreground && !t.minimized);
     let windows: Vec<isize> = tasks.iter().map(|t| t.hwnd).collect();
-    let desktop_id = first.app_id.as_deref().filter(|id| !id.contains('/') && id.to_lowercase().ends_with(".desktop")).map(str::to_string);
-    let by_id = first.app_id.as_deref().filter(|id| looks_packaged(id) || is_web_app(&id.to_lowercase()));
+    // A client can name its theme icon. Never interpret its app id as a path or invent a launch command (#4875).
+    let app_id = first.app_id.as_deref().filter(|id| super::identity::icon_name(id));
+    let desktop_id = app_id.filter(|id| id.to_lowercase().ends_with(".desktop"));
+    let by_id = app_id.filter(|id| looks_packaged(id) || is_web_app(&id.to_lowercase()));
     let again = first.relaunch.as_ref();
-    let launch = match (&desktop_id, by_id, again, &first.exe) {
+    let launch = match (desktop_id, by_id, again, &first.exe) {
         (Some(id), _, _, _) => Some(Launch::Exe { path: PathBuf::from(id), args: String::new() }),
         (None, Some(id), _, _) => Some(Launch::Packaged(id.to_string())),
         (None, None, Some(r), _) => Some(Launch::Exe { path: r.program.clone(), args: r.args.clone() }),
         (None, None, None, Some(exe)) => Some(Launch::Exe { path: exe.clone(), args: String::new() }),
         (None, None, None, None) => None,
     };
-    let icon = match (&desktop_id, by_id) {
-        (Some(id), _) => IconSource::Packaged(id.clone()),
-        (None, Some(id)) => IconSource::Packaged(id.to_string()),
-        (None, None) if group == super::identity::FILE_MANAGER => IconSource::Packaged(crate::default_fm::DESKTOP_ID.into()),
-        (None, None) => running_icon(again, first.exe.as_ref(), first.hwnd),
+    let icon = match app_id {
+        Some(_) if group == super::identity::FILE_MANAGER => IconSource::Packaged(crate::default_fm::DESKTOP_ID.into()),
+        Some(id) if desktop_id.is_some() || by_id.is_some() || (again.is_none() && first.exe.is_none()) => IconSource::Packaged(id.to_string()),
+        _ => running_icon(again, first.exe.as_ref(), first.hwnd),
     };
     DockApp { key: group.to_string(), name: fallback_name(tasks), pinned: false, launch, icon, active, windows }
 }
@@ -593,10 +594,13 @@ mod tests {
     }
 
     #[test]
-    fn a_window_cannot_turn_an_arbitrary_path_into_a_launcher() {
-        let id = "/tmp/other.desktop";
-        let task = Task { hwnd: 5, title: "Other".into(), pid: 0, exe: None, app_id: Some(id.into()), minimized: false, relaunch: None };
-        assert!(running_app_with(id, &[task], 5).launch.is_none());
+    fn a_window_cannot_turn_an_arbitrary_path_into_a_launcher_or_icon() {
+        for id in ["/tmp/other.desktop", "/tmp/icon.png", "../other", r"..\other.desktop", ".", "..", " ", "bad\0id"] {
+            let task = Task { hwnd: 5, title: "Other".into(), pid: 0, exe: None, app_id: Some(id.into()), minimized: false, relaunch: None };
+            let app = running_app_with(id, &[task], 5);
+            assert!(app.launch.is_none(), "{id:?}");
+            assert_eq!(app.icon, IconSource::Window(5), "{id:?}");
+        }
     }
 
     #[test]

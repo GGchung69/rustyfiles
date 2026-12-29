@@ -13,15 +13,10 @@ fn is_desktop_file(path: &Path) -> bool {
 
 /// Starts the `.desktop` entry `id` found in the desktop's data folders, using the same command parsing as the app list.
 fn start_desktop_id(id: &str, args: &str) -> anyhow::Result<()> {
-    let apps = crate::apps::list()?;
-    let app = apps
-        .into_iter()
-        .find(|a| a.id == id || a.id.eq_ignore_ascii_case(id))
-        .ok_or_else(|| anyhow::anyhow!("{id}: no application entry"))?;
     if !args.trim().is_empty() {
-        log::debug!("launch: desktop entry {} starts without extra arguments on Linux", app.id);
+        log::debug!("launch: desktop entry {id} starts without extra arguments on Linux");
     }
-    crate::apps::launch(&app)
+    crate::apps::launch_id(id)
 }
 
 /// Starts the `.desktop` file at `path` directly (a link or a pin from outside the data folders).
@@ -114,9 +109,9 @@ pub fn open_files(launch: &Launch, files: &[PathBuf]) -> anyhow::Result<()> {
     }
 }
 
-/// The program behind a running window. None on Linux until window tracking arrives.
-pub fn program_of_window(_hwnd: isize) -> Option<PathBuf> {
-    None
+/// The task-list worker has already checked the executable. A Wayland app id is never a path.
+pub fn program_of_window(hwnd: isize) -> Option<PathBuf> {
+    crate::tasklist::cached_window(hwnd)?.exe
 }
 
 /// Starts a packaged app by its AppUserModelID (on Linux, its `.desktop` id).

@@ -102,17 +102,6 @@ impl IconEnv {
         }
         roots
     }
-
-    fn application_dirs(&self) -> Vec<PathBuf> {
-        let mut dirs = Vec::new();
-        if let Some(home) = &self.data_home {
-            dirs.push(home.join("applications"));
-        }
-        for dir in &self.data_dirs {
-            dirs.push(dir.join("applications"));
-        }
-        dirs
-    }
 }
 
 const MAX_ICON_BYTES: u64 = 32 * 1024 * 1024;
@@ -182,13 +171,20 @@ fn icon_from_desktop_text(text: &str) -> Option<String> {
 }
 
 fn desktop_icon_name(id: &str, env: &IconEnv) -> Option<String> {
+    if !id.to_ascii_lowercase().ends_with(".desktop") {
+        return None;
+    }
     let path = if id.contains('/') || id.contains('\\') {
         let p = PathBuf::from(id);
         p.is_file().then_some(p)?
     } else {
-        env.application_dirs().into_iter().map(|d| d.join(id)).find(|p| p.is_file())?
+        let roots: Vec<_> = env.data_home.iter().chain(&env.data_dirs).cloned().collect();
+        crate::apps::entry_path_in(&roots, id)?
     };
     let text = std::fs::read_to_string(path).ok()?;
+    if ini_value(&text, Some("Desktop Entry"), "Hidden").is_some_and(|v| v.eq_ignore_ascii_case("true")) {
+        return None;
+    }
     icon_from_desktop_text(&text)
 }
 
@@ -356,7 +352,7 @@ fn looks_like_svg(bytes: &[u8]) -> bool {
     trimmed.starts_with("<svg") || (trimmed.starts_with("<?xml") && text.contains("<svg"))
 }
 
-fn rgba_to_bgra(img: image::RgbaImage) -> Bgra {
+pub(super) fn rgba_to_bgra(img: image::RgbaImage) -> Bgra {
     let (width, height) = img.dimensions();
     let mut data = img.into_raw();
     for px in data.chunks_exact_mut(4) {
@@ -463,7 +459,79 @@ fn icon_from_file(path: &Path, need: u32, env: &IconEnv) -> anyhow::Result<Bgra>
         anyhow::ensure!(!stem.is_empty(), "{}: desktop entry has no Icon=", path.display());
         return icon_by_name(stem, need, env);
     }
+    // A running X11 app can give us its executable as the first source.
+    // Don't read a whole ELF binary as an image before trying the window.
+    use std::os::unix::fs::PermissionsExt;
+    if path.metadata()?.permissions().mode() & 0o111 != 0 {
+        use std::io::Read;
+        let mut magic = [0u8; 4];
+        if std::fs::File::open(path)?.read_exact(&mut magic).is_ok() && &magic == b"\x7fELF" {
+            anyhow::bail!("{}: executable without an icon", path.display());
+        }
+    }
     decode_file(path, need)
+}
+
+// Minimal Wayland sessions may have no icon theme. Use the same two
+// symbols as the file manager instead of the initials of the places.
+fn shell_icon(name: &str, need: u32, env: &IconEnv) -> anyhow::Result<Bgra> {
+    icon_by_name(name, need, env).or_else(|err| {
+        let (svg, colour) = match name {
+            "user-trash" => (include_str!("../../../rf-ui/assets/icons/trash.svg"), "#e47171"),
+            "folder-download" => (include_str!("../../../rf-ui/assets/icons/folder-down.svg"), "#418fe4"),
+            _ => return Err(err),
+        };
+        decode_svg(svg.replace("currentColor", colour).as_bytes(), need)
+    })
+}
+
+// _NET_WM_ICON is a sequence of width, height and that many ARGB words.
+// Only allocate for the chosen frame. A truncated tail can follow a good one.
+fn wm_icon(mut words: &[u32], need: u32) -> Option<Bgra> {
+    let mut best = None;
+    let mut best_rank = (true, u32::MAX);
+    while let [w, h, rest @ ..] = words {
+        let (width, height) = (*w, *h);
+        if width == 0 || height == 0 || width.max(height) > MAX_ICON_SIDE { break; }
+        let Some((pixels, tail)) = rest.split_at_checked((width * height) as usize) else { break };
+        words = tail;
+        let side = width.max(height);
+        let rank = (side < need, side.abs_diff(need));
+        if rank < best_rank && pixels.iter().any(|p| p >> 24 != 0) {
+            best = Some((width, height, pixels));
+            best_rank = rank;
+        }
+    }
+    let (width, height, pixels) = best?;
+    let data = pixels.iter().flat_map(|p| p.to_le_bytes()).collect();
+    Some(Bgra { width, height, data })
+}
+
+fn window_icon(hwnd: isize, need: u32, env: &IconEnv) -> anyhow::Result<(Bgra, Used)> {
+    use x11rb::protocol::xproto::{self, AtomEnum};
+    let window = crate::tasklist::cached_window(hwnd).context("the window has gone")?;
+    let class = window.wm_class.as_ref();
+    let names = [window.app_id.as_deref(), class.map(|(_, c)| c.as_str()), class.map(|(i, _)| i.as_str())];
+    for name in names.into_iter().flatten().filter(|n| super::identity::icon_name(n)) {
+        if let Ok(b) = icon_by_name(name, need, env) && visible(&b) {
+            return Ok((b, Used::Shell));
+        }
+    }
+    // Never send a compositor handle or GNOME's private id to the X server.
+    // Bound a client's property to 4 MiB, including all frame headers (#4875).
+    if !crate::tasklist::wayland_session() && (1..(1 << 30)).contains(&hwnd) {
+        let atom = super::x11::atom("_NET_WM_ICON")?;
+        let reply = xproto::get_property(super::x11::conn()?, false, hwnd as u32, atom, AtomEnum::CARDINAL, 0, 1 << 20)?.reply()?;
+        if let Some(words) = reply.value32()
+            && let Some(icon) = wm_icon(&words.collect::<Vec<_>>(), need)
+        {
+            return Ok((icon, Used::WindowIcon));
+        }
+    }
+    if let Some(name) = window.exe.as_deref().and_then(Path::file_name).and_then(|s| s.to_str()) {
+        return icon_by_name(name, need, env).map(|b| (b, Used::Shell));
+    }
+    anyhow::bail!("no icon for window {hwnd}")
 }
 
 fn fetch_in_env(src: &IconSource, need: u32, env: &IconEnv) -> anyhow::Result<(Bgra, Used)> {
@@ -478,7 +546,7 @@ fn fetch_in_env(src: &IconSource, need: u32, env: &IconEnv) -> anyhow::Result<(B
             }
             // A desktop id whose entry is not installed (or has no Icon=) often still names its theme icon.
             let stem = id.strip_suffix(".desktop").unwrap_or(id);
-            if !stem.is_empty() && !stem.contains(['/', '\\'])
+            if super::identity::icon_name(stem)
                 && let Ok(b) = icon_by_name(stem, need, env)
             {
                 return Ok((b, Used::Shell));
@@ -489,10 +557,10 @@ fn fetch_in_env(src: &IconSource, need: u32, env: &IconEnv) -> anyhow::Result<(B
             }
             Err(first_error.unwrap_or_else(|| anyhow::anyhow!("{id}: no desktop entry icon")))
         }
-        IconSource::Shell(name) => icon_by_name(name, need, env).map(|b| (b, Used::Shell)),
+        IconSource::Shell(name) => shell_icon(name, need, env).map(|b| (b, Used::Shell)),
         IconSource::File(path) => icon_from_file(path, need, env).map(|b| (b, Used::IconFile)),
         IconSource::Resource { .. } => anyhow::bail!("an icon resource is not readable on Linux"),
-        IconSource::Window(_) => anyhow::bail!("a window's icon is not readable on Linux"),
+        IconSource::Window(hwnd) => window_icon(*hwnd, need, env),
     }
 }
 
@@ -581,11 +649,72 @@ mod tests {
     }
 
     #[test]
+    fn a_session_without_an_icon_theme_still_has_trash_and_downloads() {
+        let root = scratch("places");
+        let env = env_in(&root);
+        for name in ["user-trash", "folder-download"] {
+            assert!(visible(&load_one_in(&[IconSource::Shell(name.into())], 32, &env).unwrap()));
+        }
+        assert!(shell_icon("unknown", 32, &env).is_err());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn x11_window_icons_choose_a_visible_frame_and_keep_the_alpha_and_colours() {
+        let words = [1, 1, 0xff010203, 2, 2, 0x80123456, 0, 0, 0, 3, 1, 0, 0, 0, 4, 4, 0xff332211];
+        assert_eq!(wm_icon(&words, 1).unwrap().data, [3, 2, 1, 255]);
+        let raw = wm_icon(&words, 2).unwrap();
+        assert_eq!((raw.width, raw.height), (2, 2));
+        assert_eq!(&raw.data[..4], &[0x56, 0x34, 0x12, 0x80]);
+        assert_eq!(wm_icon(&words, 32).unwrap().width, 2);
+        assert!(wm_icon(&[0, 1, 0], 8).is_none());
+        assert!(wm_icon(&[u32::MAX, u32::MAX], 16).is_none());
+        assert!(wm_icon(&[2, 2, 1], 16).is_none());
+        assert!(wm_icon(&[1, 1, 0x00123456], 16).is_none());
+    }
+
+    #[test]
+    fn a_nested_entry_uses_the_same_id_for_the_dock_and_its_icon() {
+        let root = scratch("nested");
+        let env = env_in(&root);
+        let file = root.join("applications/wine/Tools/Check.desktop");
+        let text = "[Desktop Entry]\nType=Application\nName=Check\nExec=wine check\nNoDisplay=true\nIcon=check-icon\n";
+        write(&file, text);
+        let src = IconSource::Packaged("wine-Tools-Check.desktop".into());
+        solid_png(&root.join("icons/hicolor/32x32/apps/check-icon.png"), 32, [15, 20, 25, 255]);
+        assert_eq!(center(&load_one_in(std::slice::from_ref(&src), 32, &env).unwrap()), [25, 20, 15, 255]);
+        write(&file, &format!("{text}Hidden=true\n"));
+        assert!(load_one_in(&[src], 32, &env).is_err());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn the_file_manager_keeps_its_icon_when_run_without_a_package() {
         let root = scratch("standalone");
         let env = env_in(&root);
         let icon = load_one_in(&[IconSource::Packaged(crate::default_fm::DESKTOP_ID.into())], 48, &env).unwrap();
         assert!(icon.data.chunks_exact(4).any(|pixel| pixel[3] > 0));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_raw_wayland_app_id_uses_its_theme_icon_without_becoming_a_launch_command() {
+        use crate::dock::model::{DockItem, merge};
+        use crate::tasklist::Task;
+        let root = scratch("wayland-id");
+        let env = env_in(&root);
+        let id = "com.example.MixedCase";
+        solid_png(&root.join(format!("icons/hicolor/48x48/apps/{id}.png")), 48, [30, 200, 40, 255]);
+        let task = Task {
+            hwnd: 42, pid: 0, title: "Window".into(), exe: None, app_id: Some(id.into()),
+            minimized: false, relaunch: None,
+        };
+        let items = merge(&[], crate::tasklist::grouped(vec![task]), 42);
+        let DockItem::App(app) = &items[0] else { panic!() };
+        assert_eq!(app.launch, None);
+        assert_eq!(app.key, "com.example.mixedcase");
+        let icon = load_one_in(&app.icon_chain(), 32, &env).unwrap();
+        assert!(center(&icon)[1] > 180);
         let _ = std::fs::remove_dir_all(root);
     }
 

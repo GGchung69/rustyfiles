@@ -6,7 +6,7 @@
 //! applications' folders on every refresh.
 
 use std::path::Path;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use crate::platform::apps::{self, AppDetails};
@@ -14,6 +14,12 @@ use crate::tasklist::Task;
 
 /// The app id passed to GPUI by the Linux file manager, including portable builds.
 pub(super) const FILE_MANAGER: &str = "com.rustyfiles.linux";
+
+// An app id or WM_CLASS comes from another client. Only installed entries
+// can supply an absolute path to an icon (#4875).
+pub(super) fn icon_name(id: &str) -> bool {
+    !id.trim().is_empty() && !id.contains(['/', '\\', '\0']) && !matches!(id.trim(), "." | "..")
+}
 
 /// What a window tells the dock about itself when matching it to an installed desktop entry.
 pub struct WindowIdentity<'a> {
@@ -64,23 +70,30 @@ pub fn match_desktop<'a>(details: &'a [AppDetails], info: &WindowIdentity<'_>) -
     }
     let exe_name = info.exe.and_then(|p| p.file_name()).and_then(|n| n.to_str()).filter(|s| !s.is_empty());
     let exe_name = exe_name?;
-    details.iter().find(|d| exec_basename(&d.exec).is_some_and(|n| n.eq_ignore_ascii_case(exe_name)))
+    // A common runner can start unrelated apps, including NoDisplay helpers.
+    // Do not pin or relaunch an arbitrary entry just because its runner matches.
+    let mut candidates = details.iter().filter(|d| exec_basename(&d.exec).is_some_and(|n| n.eq_ignore_ascii_case(exe_name)));
+    let first = candidates.next()?;
+    if id_stem(&first.id).eq_ignore_ascii_case(exe_name) { return Some(first); }
+    if candidates.clone().next().is_none() { return Some(first); }
+    candidates.find(|d| id_stem(&d.id).eq_ignore_ascii_case(exe_name))
 }
 
-type DetailsCache = Mutex<Option<(Instant, Vec<AppDetails>)>>;
+type DetailsCache = Mutex<Option<(Instant, Arc<[AppDetails]>)>>;
 static DETAILS: OnceLock<DetailsCache> = OnceLock::new();
 
 /// The installed desktop entries, held for a minute so one refresh of the task list does not read every `.desktop` file.
-fn cached_details() -> Vec<AppDetails> {
+fn cached_details() -> Arc<[AppDetails]> {
     let cell = DETAILS.get_or_init(|| Mutex::new(None));
-    let mut guard = cell.lock().unwrap_or_else(|p| p.into_inner());
-    if let Some((at, list)) = guard.as_ref()
+    if let Some((at, list)) = cell.lock().unwrap_or_else(|p| p.into_inner()).as_ref()
         && at.elapsed() < Duration::from_secs(60)
     {
-        return list.clone();
+        return Arc::clone(list);
     }
-    let list = apps::details().unwrap_or_default();
-    *guard = Some((Instant::now(), list.clone()));
+    // installed_name also runs when the UI labels a button. Never hold the
+    // cache lock while the listing worker walks the data folders.
+    let list: Arc<[AppDetails]> = apps::details().unwrap_or_default().into();
+    *cell.lock().unwrap_or_else(|p| p.into_inner()) = Some((Instant::now(), Arc::clone(&list)));
     list
 }
 
@@ -164,6 +177,16 @@ mod tests {
         assert_eq!(found.id, "foo.desktop");
         let by_stem = [app("org.gnome.Terminal.desktop", "/usr/bin/gnome-terminal", None)];
         assert_eq!(match_desktop(&by_stem, &info(Some("org.gnome.Terminal"), None, None)).unwrap().id, "org.gnome.Terminal.desktop");
+    }
+
+    #[test]
+    fn shared_runners_do_not_pick_an_unrelated_application() {
+        let apps = [app("chat.desktop", "sunbird chat", Some("Chat")), app("work.desktop", "sunbird work", Some("Work")),
+            app("sunbird.desktop", "sunbird", None)];
+        let w = info(None, None, Some("/opt/sunbird"));
+        assert!(match_desktop(&apps[..2], &w).is_none());
+        assert_eq!(match_desktop(&apps, &w).unwrap().id, "sunbird.desktop");
+        assert_eq!(match_desktop(&apps, &info(None, Some("Work"), Some("/opt/sunbird"))).unwrap().id, "work.desktop");
     }
 
     #[test]

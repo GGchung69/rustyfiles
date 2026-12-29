@@ -44,6 +44,8 @@ impl Task {
         match (&self.app_id, &self.exe) {
             (Some(id), _) => id.to_lowercase(),
             (None, Some(exe)) => exe.to_string_lossy().to_lowercase(),
+            // Missing credentials do not mean that all unnamed clients are the same application.
+            (None, None) if self.pid == 0 => format!("window:{}", self.hwnd),
             (None, None) => format!("pid:{}", self.pid),
         }
     }
@@ -62,9 +64,7 @@ pub(crate) struct CachedWindow {
     pub pid: u32,
     pub title: String,
     pub minimized: bool,
-    #[allow(dead_code)]
     pub app_id: Option<String>,
-    #[allow(dead_code)]
     pub exe: Option<PathBuf>,
     pub wm_class: Option<(String, String)>,
 }
@@ -355,6 +355,14 @@ mod tests {
         assert_eq!(process_exe_path(u32::MAX), None);
         let me = process_exe_path(std::process::id()).expect("the test's own executable");
         assert!(me.is_absolute() || Path::new(&me).exists(), "{me:?}");
+    }
+
+    #[test]
+    fn windows_without_ids_or_processes_keep_their_own_buttons() {
+        let mut a = task(10, "A", None, None, false);
+        a.pid = 0;
+        let b = Task { hwnd: 20, ..a.clone() };
+        assert_eq!(grouped(vec![a, b]).len(), 2);
     }
 
     #[test]
