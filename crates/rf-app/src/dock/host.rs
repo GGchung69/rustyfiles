@@ -756,6 +756,10 @@ fn geo_for(mon: &MonitorInfo, area: Rect, widths: Widths, low_saving: f32, size:
         let w = &mut placements.middle.window;
         *w = Rect { left: w.left.max(mon.rect.left), right: w.right.min(mon.rect.right), ..*w };
     }
+    #[cfg(target_os = "linux")]
+    if super::linux::wayland() {
+        super::linux::layer_windows(&mut placements, mon.rect, edge);
+    }
     Geo {
         scale,
         unit,
@@ -1327,8 +1331,20 @@ impl<V: Render + 'static> Render for Frame<V> {
             .capture_any_mouse_down(move |ev, _, cx| super::linux::island_press(mon, kind, ev.button, cx))
         });
         #[cfg(target_os = "linux")]
-        if let Some((x, y)) = local_slide(self.mon, self.kind, cx) {
-            if self.kind != Kind::Middle {
+        let slide = local_slide(self.mon, self.kind, cx);
+        #[cfg(target_os = "linux")]
+        if self.inset && super::linux::wayland() {
+            // Transparent padding before a centred Start button belongs to
+            // the window underneath it. Translate the hit box with the slide.
+            let (x, y) = slide.unwrap_or_default();
+            let view = _window.viewport_size();
+            let w = (f32::from(view.width) - l - r).max(1.);
+            let h = (f32::from(view.height) - t - b).max(1.);
+            _window.set_input_region(Some(&[Bounds::new(point(px(l + x), px(t + y)), size(px(w), px(h)))]));
+        }
+        #[cfg(target_os = "linux")]
+        if let Some((x, y)) = slide {
+            if self.kind != Kind::Middle && !super::linux::wayland() {
                 let bounds = Bounds::new(point(px(x), px(y)), _window.viewport_size());
                 _window.set_input_region(Some(&[bounds]));
             }
@@ -2917,9 +2933,9 @@ fn make_islands(dock: &mut Dock, geo: &Geo, scale: f32, lines: &rf_win::dock::cl
         dock.left = Some(left);
     }
     let mg = middle_glass.clone();
-    let middle = open_island(geo.placements.middle.window, scale, display, mon, Kind::Middle, false, monitor_rect, edge, move |_, cx| cx.new(|cx| MiddleIsland::new(mg, mon, cx)), cx);
+    let middle = open_island(geo.placements.middle.window, scale, display, mon, Kind::Middle, geo.merged, monitor_rect, edge, move |_, cx| cx.new(|cx| MiddleIsland::new(mg, mon, cx)), cx);
     let (rg, right_lines) = (right_glass.clone(), lines.clone());
-    let right = open_island(geo.placements.right.window, scale, display, mon, Kind::Right, true, monitor_rect, edge, move |_, cx| cx.new(|cx| RightIsland::new(rg, mon, right_lines, content, cx)), cx);
+    let right = open_island(geo.placements.right.window, scale, display, mon, Kind::Right, geo.merged, monitor_rect, edge, move |_, cx| cx.new(|cx| RightIsland::new(rg, mon, right_lines, content, cx)), cx);
     if let Some((handle, hwnd, entity)) = middle {
         dock.placed.push(Placed::new(Kind::Middle, handle, hwnd, middle_glass));
         dock.middle = Some(entity);
@@ -2933,7 +2949,7 @@ fn make_islands(dock: &mut Dock, geo: &Geo, scale: f32, lines: &rf_win::dock::cl
 
 #[allow(clippy::too_many_arguments)]
 fn open_left_window(mon: MonId, monitor_rect: Rect, edge: DockEdge, geo: &Geo, display: Option<DisplayId>, glass: Rc<RefCell<IslandGlass>>, view: Entity<LeftIsland>, cx: &mut App) -> Option<Placed> {
-    let (handle, hwnd, _) = open_island(geo.placements.left.window, geo.scale, display, mon, Kind::Left, true, monitor_rect, edge, move |_, _| view, cx)?;
+    let (handle, hwnd, _) = open_island(geo.placements.left.window, geo.scale, display, mon, Kind::Left, geo.merged, monitor_rect, edge, move |_, _| view, cx)?;
     Some(Placed::new(Kind::Left, handle, hwnd, glass))
 }
 
@@ -3029,7 +3045,7 @@ fn reanchor_layers(home_only: bool, cx: &mut App) {
         macro_rules! rehost {
             ($kind:expr, $view:ident) => {
                 if let Some((handle, hwnd, _)) = open_island(geo.placement($kind).window, geo.scale, Some(display),
-                    mon, $kind, $kind != Kind::Middle, mon_info.rect, edge, move |_, _| $view, cx)
+                    mon, $kind, geo.merged, mon_info.rect, edge, move |_, _| $view, cx)
                 {
                     windows.push(($kind, handle, hwnd));
                 }
@@ -3047,6 +3063,7 @@ fn reanchor_layers(home_only: bool, cx: &mut App) {
                 old.glass.borrow_mut().release();
                 previous.push(std::mem::replace(&mut old.handle, handle));
                 old.hwnd = hwnd;
+                old.requested = None;
             }
         }
         dock.geo = Some(geo);
@@ -4153,6 +4170,7 @@ fn apply_reloaded(fresh: Option<Settings>, stamp: Option<SystemTime>, cx: &mut A
         }
     }
     rf_win::dock::attention::set_ignored(fresh.dock_ignore_attention);
+    let start_icon_changed = cx.global::<Settings>().dock_start_icon != fresh.dock_start_icon;
     cx.set_global(fresh);
     // The desktop follows the file manager's font, even while a dock panel has its own input theme.
     if super::parts::runs(cx.global::<Settings>(), super::parts::Part::Desktop) {
@@ -4188,6 +4206,7 @@ fn apply_reloaded(fresh: Option<Settings>, stamp: Option<SystemTime>, cx: &mut A
         || new.app_theme
         || host.prefs.text_color != new.text_color
         || host.prefs.active_accent != new.active_accent
+        || start_icon_changed
         || host.prefs.weather_colors != new.weather_colors
         // (the search field on the island)
         || host.prefs.panel_corners != new.panel_corners
@@ -4219,14 +4238,16 @@ fn apply_reloaded(fresh: Option<Settings>, stamp: Option<SystemTime>, cx: &mut A
         // told again at the new edge BEFORE the layout below places anything; the layout's own band step repeats it
         // harmlessly, nothing is sent that was not sent before)
         sync_docks_at_new_edge(cx);
-        #[cfg(target_os = "linux")]
-        if super::linux::wayland() {
-            reanchor_layers(false, cx);
-        }
         apply_reserve(cx);
     }
     if rehost {
         rehost_left(cx);
+    }
+    // The layer hosting Start must accept keyboard input, including when
+    // it moves onto the app strip while the dock is running (#4875).
+    #[cfg(target_os = "linux")]
+    if (ch.position || rehost) && super::linux::wayland() {
+        reanchor_layers(false, cx);
     }
     if ch.size {
         // A size from the file: everything at once (what a drag does step by step and at its end).
@@ -4529,7 +4550,7 @@ fn open_island<V: Render + 'static>(
     display: Option<DisplayId>,
     mon: MonId,
     kind: Kind,
-    framed: bool,
+    _merged: bool,
     _monitor_rect: Rect,
     _edge: DockEdge,
     build: impl FnOnce(&mut Window, &mut App) -> Entity<V> + 'static,
@@ -4537,7 +4558,7 @@ fn open_island<V: Render + 'static>(
 ) -> Option<(AnyWindowHandle, isize, Entity<V>)> {
     let (x, y, w, h) = plan::logical(rect, scale);
     #[cfg(target_os = "linux")]
-    let window_kind = super::linux::island(kind, rect, _monitor_rect, _edge, scale);
+    let window_kind = super::linux::island(kind, rect, _monitor_rect, _edge, scale, _merged);
     #[cfg(not(target_os = "linux"))]
     let window_kind = WindowKind::PopUp;
     let mut opts = WindowOptions {
@@ -4571,7 +4592,7 @@ fn open_island<V: Render + 'static>(
     let handle = match cx.open_window_sync(opts, move |window, cx| {
         let view = build(window, cx);
         *slot.borrow_mut() = Some(view.clone());
-        cx.new(|_| Frame { inner: view, mon, kind, inset: framed })
+        cx.new(|_| Frame { inner: view, mon, kind, inset: kind != Kind::Middle })
     }) {
         Ok(h) => h,
         Err(e) => {

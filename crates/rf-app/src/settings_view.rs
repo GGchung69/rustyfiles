@@ -829,8 +829,8 @@ fn build_page(page: Page, p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyEle
         Page::Dock => {
             let s = &*crate::dock_page::as_the_dock_is(s);
             let size = crate::dock::size_slider::control(p, s, cx);
-            let side = cfg!(windows).then(|| crate::dock::side_card::card(p, s, cx));
-            let opacity = cfg!(windows).then(|| crate::dock_page::opacity_slider(p, s, cx));
+            let side = Some(crate::dock::side_card::card(p, s, cx));
+            let opacity = Some(crate::dock_page::opacity_slider(p, s, cx));
             // a part of the dock that could not start tells the page so (a look in the background; not while the search builds pages)
             if cfg!(windows) && !collecting() {
                 crate::dock::parts_status::poll(cx);

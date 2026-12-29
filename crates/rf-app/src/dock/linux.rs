@@ -96,7 +96,7 @@ impl EdgeStrip {
             window_min_size: Some(size(px(1.), px(1.))),
             titlebar: None,
             focus: false,
-            kind: island(Kind::Middle, rect, monitor.rect, edge, scale),
+            kind: island(Kind::Middle, rect, monitor.rect, edge, scale, false),
             is_movable: false,
             is_resizable: false,
             is_minimizable: false,
@@ -162,7 +162,40 @@ fn anchor(kind: Kind, edge: DockEdge) -> Anchor {
     }
 }
 
-pub(super) fn island(kind: Kind, rect: Rect, monitor: Rect, edge: DockEdge, scale: f32) -> WindowKind {
+// Layer-shell positions a surface by its anchors. GPUI can resize it but
+// cannot move its anchors as icons come and go (#4875). Keep the visible
+// rectangles from the layout and extend only the transparent margins.
+// The middle must keep its single edge for its exclusive zone.
+pub(super) fn layer_windows(placements: &mut rf_win::dock::layout::Placements, screen: Rect, edge: DockEdge) {
+    use rf_win::dock::layout::{edge_axes, edge_axes_back};
+    let screen = edge_axes(screen, edge);
+    for (kind, p) in [(Kind::Left, &mut placements.left), (Kind::Middle, &mut placements.middle), (Kind::Right, &mut placements.right)] {
+        if p.window.width() <= 0 || p.window.height() <= 0 { continue; }
+        let mut area = edge_axes(p.window, edge);
+        area.bottom = screen.bottom;
+        match kind {
+            Kind::Left => area.left = screen.left,
+            Kind::Right => area.right = screen.right,
+            Kind::Middle => {
+                let gap = (area.left - screen.left).min(screen.right - area.right).max(0);
+                area.left = screen.left + gap;
+                area.right = screen.right - gap;
+            }
+        }
+        p.window = edge_axes_back(area, edge);
+    }
+}
+
+fn keyboard(kind: Kind, merged: bool) -> KeyboardInteractivity {
+    // A popup needs a focusable parent. Only a separate app strip can
+    // leave focus entirely on the window its click toggles (#4875).
+    match kind {
+        Kind::Middle if !merged => KeyboardInteractivity::None,
+        _ => KeyboardInteractivity::OnDemand,
+    }
+}
+
+pub(super) fn island(kind: Kind, rect: Rect, monitor: Rect, edge: DockEdge, scale: f32, merged: bool) -> WindowKind {
     if !wayland() {
         return WindowKind::Normal;
     }
@@ -181,12 +214,7 @@ pub(super) fn island(kind: Kind, rect: Rect, monitor: Rect, edge: DockEdge, scal
             gap(Anchor::TOP, rect.top - monitor.top), gap(Anchor::RIGHT, monitor.right - rect.right),
             gap(Anchor::BOTTOM, monitor.bottom - rect.bottom), gap(Anchor::LEFT, rect.left - monitor.left),
         )),
-        // The compositor forwards keys to popups only if the parent accepts focus.
-        // The app strip must leave focus on the window its click is about to toggle.
-        keyboard_interactivity: match kind {
-            Kind::Middle => KeyboardInteractivity::None,
-            _ => KeyboardInteractivity::OnDemand,
-        },
+        keyboard_interactivity: keyboard(kind, merged),
     })
 }
 
@@ -375,6 +403,40 @@ pub(super) fn closed(id: gpui::WindowId, cx: &mut App) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn start_search_can_receive_keys_in_both_layouts() {
+        for kind in [Kind::Left, Kind::Right, Kind::Middle] {
+            assert!(matches!(keyboard(kind, true), KeyboardInteractivity::OnDemand));
+        }
+        assert!(matches!(keyboard(Kind::Left, false), KeyboardInteractivity::OnDemand));
+        assert!(matches!(keyboard(Kind::Middle, false), KeyboardInteractivity::None));
+    }
+
+    #[test]
+    fn off_centre_layers_keep_their_glass_coordinates_and_their_edge() {
+        use rf_win::dock::layout::{Placement, Placements, edge_axes, edge_axes_back};
+        let screen = Rect::new(-1600, 80, 0, 1080);
+        for edge in [DockEdge::Bottom, DockEdge::Left, DockEdge::Top, DockEdge::Right] {
+            let m = edge_axes(screen, edge);
+            let place = |from, width| {
+                let r = edge_axes_back(Rect::from_xywh(m.left + from, m.bottom - 66, width, 60), edge);
+                Placement { window: r, glass: r }
+            };
+            let mut p = Placements { left: place(90, 120), middle: place(220, 300), right: place(m.width() - 120, 110) };
+            let original = p;
+            layer_windows(&mut p, screen, edge);
+            for (after, before) in [(p.left, original.left), (p.middle, original.middle), (p.right, original.right)] {
+                assert_eq!(after.glass, before.glass);
+                assert!(after.margins().into_iter().all(|v| v >= 0));
+                assert_eq!(edge_axes(after.window, edge).bottom, m.bottom);
+            }
+            let mid = edge_axes(p.middle.window, edge);
+            assert_eq!(mid.left - m.left, m.right - mid.right);
+            assert_eq!(edge_axes(p.left.window, edge).left, m.left);
+            assert_eq!(edge_axes(p.right.window, edge).right, m.right);
+        }
+    }
 
     #[test]
     fn hidden_islands_only_take_input_at_the_selected_edge() {

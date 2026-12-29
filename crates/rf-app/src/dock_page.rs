@@ -186,12 +186,16 @@ pub(crate) fn entries() -> Vec<Entry> {
                 .any(|d| d.eq_ignore_ascii_case("KDE") || d.eq_ignore_ascii_case("GNOME"));
         all.retain(|e| matches!(e.field,
             "dock_enabled" | "dock_size" | "dock_position" | "dock_all_monitors" | "dock_reserve"
+            | "dock_merge_left" | "dock_side_tall" | "dock_edge_gap" | "dock_apps_left" | "dock_left_centre_space" | "dock_left_width"
             | "dock_pins_main_only" | "dock_places_main_only" | "dock_start_main_only" | "dock_autohide_keep_room"
             | "dock_autohide" | "dock_autohide_delay" | "dock_reveal_delay" | "dock_autohide_slide" | "dock_animation_speed"
             | "dock_autohide_windows" | "dock_ignore_attention" | "dock_apps_where" | "dock_sway_scratchpad"
-            | "dock_thin_when_maximized" | "dock_keep_thin_on_hover" | "dock_thin_when_idle"
+            | "dock_thin_when_maximized" | "dock_keep_thin_on_hover" | "dock_thin_when_idle" | "dock_compact_when_thin" | "dock_middle_low"
             | "dock_corner_radius" | "dock_icon_gap" | "dock_magnify" | "dock_lock_icons"
+            | "dock_labels" | "dock_text_color" | "dock_active_accent" | "dock_lively" | "dock_opacity"
             | "dock_start_size" | "dock_start_app_overview" | "dock_search"
+            | "dock_start_icon" | "dock_start_recommended" | "dock_search_history" | "dock_search_radius"
+            | "dock_attention_bounce" | "dock_pins_left"
             | "dock_hover_previews" | "dock_preview_size" | "dock_preview_close_ms"
             | "dock_preview_open_ms" | "dock_preview_switch_ms" | "dock_preview_near" | "dock_preview_middle_close" | "dock_middle_click_close"
             | "dock_hide_recycle_bin" | "dock_hide_downloads" | "dock_running_divider"
@@ -203,11 +207,17 @@ pub(crate) fn entries() -> Vec<Entry> {
         ) || (workspaces && matches!(e.field, "dock_all_desktops" | "dock_open_on_clicked_monitor"))
             || (external && e.field == "dock_monitor_brightness"));
         for row in &mut all {
+            if row.field == "dock_start_icon" {
+                row.desc = Some(t!("Başlat düğmesi için bir resim seçin. Sıfırla düğmesi rustyfiles logosuna döner."));
+            }
+            if row.field == "dock_merge_left" {
+                row.desc = Some(t!("Başlat ve arama, uygulamalarla aynı adada görünür. Sağ ada ayrı kalır."));
+            }
             if row.field == "dock_own_control_centre" {
                 row.desc = Some(t!("Ağ, ses ve pil simgeleri rustyfiles panelini açar. Kapalıyken varsa masaüstünün ilgili ayarlar sayfası açılır."));
             }
             if matches!(row.field, "shell_tray_host" | "dock_tray_all_icons" | "dock_tray_two_rows"
-                | "dock_all_desktops" | "dock_preview_middle_close" | "dock_middle_click_close") {
+                | "dock_all_desktops" | "dock_preview_middle_close" | "dock_middle_click_close" | "dock_ignore_attention") {
                 // These descriptions refer to the Windows shell or controls absent on Linux (#4875).
                 row.desc = None;
             }
@@ -588,6 +598,8 @@ fn look_rows() -> Vec<Entry> {
             Some(t!("Masaüstünde yalnızca adalar görünür (saydam); büyütülmüş bir pencere varken tam genişlikte çubuk ve adalar opak olur. Bir arka plan stili seçili ve \"Pencereler dock'un altına girmesin\" açık olmalı.")),
             Control::Switch(|s| s.dock_backdrop_hide_maximized, |s, v| s.dock_backdrop_hide_maximized = v),
         ),
+        #[cfg(target_os = "linux")]
+        opacity_row(Look),
         e(
             "dock-corner-radius",
             "dock_corner_radius",
@@ -1574,6 +1586,25 @@ fn alt_tab_rows() -> Vec<Entry> {
     ]
 }
 
+// Linux has no HyperGlass page. Keep the slider, search and reset together
+// on Dock look there (#4875).
+fn opacity_row(section: Section) -> Entry {
+    e(
+        "dock-opacity",
+        "dock_opacity",
+        section,
+        Needs::DockOn,
+        L::Sun,
+        t!("Dock saydamlığı"),
+        Some(if cfg!(target_os = "linux") {
+            t!("Adaların arka plan saydamlığını ayarlar. Sıfırla düğmesi temanın varsayılan değerine döner.")
+        } else {
+            t!("Dock adalarının yoğunluğunu ayarlar (%0 tamamen şeffaf, %100 tam yoğun). Değiştirilmedikçe cam ve düz arka plan varsayılan görünümünü korur.")
+        }),
+        Control::Opacity(|s| s.dock_opacity, |s, v| s.dock_opacity = v),
+    )
+}
+
 /// The rows of the Glass page: the Dock's glass and transparency settings.
 fn glass_rows() -> Vec<Entry> {
     use Section::*;
@@ -1590,16 +1621,8 @@ fn glass_rows() -> Vec<Entry> {
             Some(t!("Adalar cam yerine düz, opak bir zeminle çizilir: hareketli bir duvar kâğıdında ya da pencerelerin önünde simgeler daha kolay seçilir.")),
             Control::Switch(|s| s.dock_opaque, |s, v| s.dock_opaque = v),
         ),
-        e(
-            "dock-opacity",
-            "dock_opacity",
-            Glass,
-            dock,
-            L::Sun,
-            t!("Dock saydamlığı"),
-            Some(t!("Dock adalarının yoğunluğunu ayarlar (%0 tamamen şeffaf, %100 tam yoğun). Değiştirilmedikçe cam ve düz arka plan varsayılan görünümünü korur.")),
-            Control::Opacity(|s| s.dock_opacity, |s, v| s.dock_opacity = v),
-        ),
+        #[cfg(not(target_os = "linux"))]
+        opacity_row(Glass),
         e(
             "dock-adaptive-tone",
             "dock_adaptive_tone",
@@ -1734,19 +1757,23 @@ fn displayed_opacity_of(s: &Settings, opacity: Option<u8>) -> u8 {
     opacity.map_or_else(|| if s.dock_opaque || s.dock_performance { 100 } else { 50 }, |v| v.min(100))
 }
 
-fn displayed_opacity(s: &Settings) -> u8 {
+fn displayed_opacity(s: &Settings, dark: bool) -> u8 {
+    if cfg!(target_os = "linux") && s.dock_opacity.is_none() {
+        return if s.dock_opaque || s.dock_performance || !settings::glass_available() { 100 } else if dark { 72 } else { 78 };
+    }
     displayed_opacity_of(s, s.dock_opacity)
 }
 
 pub(crate) fn opacity_slider(p: &Palette, s: &Settings, cx: &mut App) -> AnyElement {
     /// Slider ID (0..=4 are HyperGlass, 5 is `dock_size`, 6 is `dock_side_size`).
     const DOCK_OPACITY_SLIDER_ID: usize = 7;
-    let val = displayed_opacity(s);
+    let dark = p.dark;
+    let val = displayed_opacity(s, dark);
     let spec = SliderSpec {
         id: DOCK_OPACITY_SLIDER_ID,
         max: 100,
         big: 10,
-        get: std::rc::Rc::new(|cx| displayed_opacity(cx.global::<Settings>())),
+        get: std::rc::Rc::new(move |cx| displayed_opacity(cx.global::<Settings>(), dark)),
         apply: std::rc::Rc::new(|v, cx| {
             let v = v.min(100);
             if cx.global::<Settings>().dock_opacity != Some(v) {
@@ -2961,8 +2988,8 @@ mod tests {
         // the sections hold what the page promises
         let ids = |sec: Section| g.iter().find(|(s, _)| *s == sec).map(|(_, v)| v.iter().map(|e| e.field).collect::<Vec<_>>()).unwrap();
         assert_eq!(ids(Section::Dock), ["dock_enabled", "dock_size", "dock_merge_left", "dock_side_tall", "dock_position", "dock_edge_gap", "dock_all_monitors", "dock_apps_where", "dock_pins_main_only", "dock_places_main_only", "dock_open_on_clicked_monitor", "dock_start_main_only", "dock_autohide", "dock_autohide_keep_room", "dock_autohide_windows", "dock_autohide_delay", "dock_autohide_slide", "dock_reveal_delay", "dock_autohide_search", "dock_reserve", "dock_fullscreen_ignored_apps", "shell_hide_taskbar", "shell_taskbar_fully_hidden", "dock_minimize_flight", "dock_gap_menu", "dock_gap_click_at_once"]);
-        assert_eq!(ids(Section::Look), ["dock_backdrop_always", "dock_maximized_backdrop", "dock_bar_app_theme", "dock_window_titles", "dock_window_title_size", "dock_backdrop_hide_maximized", "dock_corner_radius", "dock_panel_radius", "dock_search_radius", "dock_icon_gap", "dock_labels", "dock_text_color", "dock_windows_font", "dock_active_accent", "dock_magnify", "dock_lively", "dock_animation_speed", "dock_start_grow", "dock_lock_icons", "dock_thin_when_maximized", "dock_keep_thin_on_hover", "dock_thin_when_idle", "dock_compact_when_thin", "dock_middle_low"]);
-        assert_eq!(ids(Section::Glass), ["dock_opaque", "dock_opacity", "dock_adaptive_tone", "dock_icon_shadow", "dock_performance"]);
+        assert_eq!(ids(Section::Look), ["dock_backdrop_always", "dock_maximized_backdrop", "dock_bar_app_theme", "dock_window_titles", "dock_window_title_size", "dock_backdrop_hide_maximized", #[cfg(target_os = "linux")] "dock_opacity", "dock_corner_radius", "dock_panel_radius", "dock_search_radius", "dock_icon_gap", "dock_labels", "dock_text_color", "dock_windows_font", "dock_active_accent", "dock_magnify", "dock_lively", "dock_animation_speed", "dock_start_grow", "dock_lock_icons", "dock_thin_when_maximized", "dock_keep_thin_on_hover", "dock_thin_when_idle", "dock_compact_when_thin", "dock_middle_low"]);
+        assert_eq!(ids(Section::Glass), ["dock_opaque", #[cfg(not(target_os = "linux"))] "dock_opacity", "dock_adaptive_tone", "dock_icon_shadow", "dock_performance"]);
         assert_eq!(ids(Section::Start), ["dock_apps_left", "dock_left_centre_space", "dock_left_width", "dock_own_start", "dock_start_icon", "dock_start_logo_round", "dock_start_app_overview", "dock_start_recommended", "dock_start_size", "dock_power_skip_confirmation", "shell_win_key", "dock_win_search", "dock_leave_digits", "dock_search", "dock_search_hypersearch", "dock_search_history", "dock_weather_city", "dock_weather_colors"]);
         assert_eq!(ids(Section::Apps), ["dock_hyperisland", "dock_hyperisland_lock_keys", "dock_hyperisland_hide_music_fullscreen", "dock_hover_previews", "dock_preview_size", "dock_preview_open_ms", "dock_preview_switch_ms", "dock_preview_close_ms", "dock_preview_near", "dock_preview_controls", "dock_preview_middle_close", "dock_middle_click_end_task", "dock_app_menu", "dock_middle_click_close", "dock_attention_bounce", "dock_ignore_attention", "dock_app_badges", "dock_pins_left", "dock_running_divider", "dock_all_desktops", "dock_sway_scratchpad", "dock_recent_apps", "dock_hide_recycle_bin", "dock_hide_downloads", "dock_show_task_manager", "dock_task_manager_program", "dock_ignored_apps", "dock_scroll_volume", "dock_scroll_volume_step"]);
         assert_eq!(ids(Section::AltTab), ["shell_own_switcher", "dock_switcher_hover_selects", "dock_switcher_glass", "dock_switcher_leave_grave"]);
@@ -3495,7 +3522,11 @@ mod tests {
         assert!(rows.iter().any(|e| e.field == "dock_autohide_slide"));
         assert!(rows.iter().any(|e| e.field == "dock_animation_speed"));
         for field in ["dock_pins_main_only", "dock_places_main_only", "dock_start_main_only", "dock_autohide_keep_room",
-            "dock_preview_open_ms", "dock_preview_switch_ms", "dock_preview_near", "dock_preview_middle_close", "dock_middle_click_close"]
+            "dock_preview_open_ms", "dock_preview_switch_ms", "dock_preview_near", "dock_preview_middle_close", "dock_middle_click_close",
+            "dock_merge_left", "dock_side_tall", "dock_edge_gap", "dock_apps_left", "dock_left_centre_space", "dock_left_width",
+            "dock_compact_when_thin", "dock_middle_low", "dock_labels", "dock_active_accent", "dock_text_color", "dock_lively",
+            "dock_opacity", "dock_start_icon", "dock_search_radius", "dock_start_recommended", "dock_search_history",
+            "dock_attention_bounce", "dock_pins_left"]
         {
             assert!(rows.iter().any(|e| e.field == field), "{field}");
         }

@@ -273,7 +273,7 @@ pub(crate) const PLACEMENT: &[Place] = {
     p("hg_flat_maximized", Some(AppearanceGlass), Child),
     p("hg_freeze_behind", Some(AppearanceGlass), Child),
     p("dock_opaque", Some(AppearanceGlass), Top),
-    p("dock_opacity", Some(AppearanceGlass), Top),
+    p("dock_opacity", Some(if cfg!(target_os = "linux") { DockLook } else { AppearanceGlass }), Top),
     p("dock_adaptive_tone", Some(AppearanceGlass), Top),
     p("dock_icon_shadow", Some(AppearanceGlass), Top),
     p("dock_performance", Some(AppearanceGlass), Top),
