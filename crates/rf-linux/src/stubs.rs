@@ -833,12 +833,7 @@ pub mod engine_guard {
 }
 
 pub mod ethernet {
-    /// A wired network card.
-    #[derive(Clone, Debug, PartialEq, Eq)]
-    pub struct Adapter {
-        pub name: String,
-        pub enabled: bool,
-    }
+    pub use crate::sysstatus::wired::{Adapter, adapters, set_enabled};
 
     const IF_TYPE_ETHERNET: u32 = 6;
     const NCF_PHYSICAL: u32 = 0x4;
@@ -857,16 +852,6 @@ pub mod ethernet {
     pub fn netsh_args(name: &str, on: bool) -> String {
         let name: String = name.chars().filter(|c| *c != '"').collect();
         format!("interface set interface name=\"{name}\" admin={}", if on { "enabled" } else { "disabled" })
-    }
-
-    /// The wired cards of this PC. None on Linux in stage 1.
-    pub fn adapters() -> Vec<Adapter> {
-        Vec::new()
-    }
-
-    /// Turns a card on or off. Not supported on Linux in stage 1.
-    pub fn set_enabled(_name: &str, _on: bool) -> Outcome {
-        Outcome::Failed
     }
 }
 

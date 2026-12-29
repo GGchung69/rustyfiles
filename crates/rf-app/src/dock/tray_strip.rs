@@ -255,7 +255,7 @@ impl TrayState {
 }
 
 /// The picture the toolkit draws: its images hold blue first, the host's pixels have red first.
-fn to_image(pic: &tray_source::Bitmap) -> Option<Arc<RenderImage>> {
+pub(super) fn to_image(pic: &tray_source::Bitmap) -> Option<Arc<RenderImage>> {
     if !pic.is_whole() {
         return None;
     }

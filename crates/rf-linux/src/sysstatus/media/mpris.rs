@@ -1,6 +1,6 @@
-//! Media controls for the Linux dock (#4875). Only the session bus is used.
-//! An artwork or track URL in player metadata is never opened by the dock.
-use super::{MediaSession, MediaSnapshot, Timeline, Transport};
+//! Media controls for the Linux dock (#4875). The selected player can
+//! supply a cached picture. Never fetch a remote cover or open a track URL.
+use super::{ArtState, MediaSession, MediaSnapshot, Timeline, Transport, artwork};
 use crate::dbus::{Reader, SessionBus, Writer};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -17,6 +17,7 @@ struct Info {
     title: String,
     artist: String,
     track: String,
+    cover: String,
     length: i64,
     position: Option<i64>,
     control: bool,
@@ -58,6 +59,12 @@ fn info(body: &[u8], le: bool) -> Option<Info> {
                     ("xesam:artist", "s") => out.artist = r.string()?.to_owned(),
                     ("mpris:length", "x" | "t") => out.length = r.i64()?,
                     ("mpris:trackid", "o") => out.track = r.string()?.to_owned(),
+                    ("mpris:artUrl", "s") => {
+                        let uri = r.string()?;
+                        if uri.starts_with("file://") && uri.len() <= 12_288 {
+                            out.cover = uri.to_owned();
+                        }
+                    }
                     _ => r.skip_property(t)?,
                 }
                 Some(())
@@ -175,17 +182,30 @@ impl Target {
     }
 }
 
-fn snapshot(bus: &mut SessionBus, prev: Option<&Target>, advance: bool) -> (MediaSnapshot, Option<Target>) {
+fn snapshot(bus: &mut SessionBus, prev: Option<&Target>, advance: bool, art: &mut ArtState) -> (MediaSnapshot, Option<Target>) {
     let Some(list) = sources(bus) else { return (MediaSnapshot::default(), None) };
     let kept = prev.map_or("", |t| t.owner.as_str());
     let Some(source) = select(&list, kept, advance) else {
+        art.clear();
         return (MediaSnapshot { available: true, ..Default::default() }, None);
     };
     let player = &list[source];
     let app = prev.filter(|t| t.owner == player.owner).map(|t| t.session.app.clone())
         .or_else(|| identity(bus, &player.owner))
         .unwrap_or_else(|| player.name[PREFIX.len()..].split('.').next().unwrap_or_default().to_owned());
-    let session = player.info.session(app);
+    let mut session = player.info.session(app);
+    let info = &player.info;
+    if info.cover.is_empty() {
+        art.clear();
+    } else {
+        // Players can reuse the same file for successive tracks (#4875).
+        let track = format!("{}\0{}\0{}", info.track, info.title, info.artist);
+        let key = (player.owner.clone(), track, info.cover.clone());
+        if art.needs_decode(&key) {
+            art.offer(key, artwork::load(&info.cover));
+        }
+        session.artwork = art.picture();
+    }
     let target = Target { owner: player.owner.clone(), track: player.info.track.clone(), session: session.clone() };
     let snap = MediaSnapshot {
         available: true, session: Some(session), timeline: player.info.timeline(),
@@ -226,9 +246,10 @@ pub fn subscribe(callback: impl Fn(&MediaSnapshot) + Send + Sync + 'static) -> M
     let _ = std::thread::Builder::new().name("rf-mpris".into()).spawn(move || {
         let Some(mut bus) = connect() else { callback(&MediaSnapshot::default()); return };
         let (mut prev, mut advance) = (None, false);
+        let mut art = ArtState::new();
         let mut last = None;
         loop {
-            let (mut snap, target) = snapshot(&mut bus, prev.as_ref(), advance);
+            let (mut snap, target) = snapshot(&mut bus, prev.as_ref(), advance, &mut art);
             if let Ok(mut shown) = shared.lock() { *shown = target.clone(); }
             prev = target;
             // No need to repaint a paused track on every poll.
@@ -255,7 +276,7 @@ pub fn subscribe(callback: impl Fn(&MediaSnapshot) + Send + Sync + 'static) -> M
 }
 
 pub fn read_once() -> MediaSnapshot {
-    connect().map(|mut bus| snapshot(&mut bus, None, false).0).unwrap_or_default()
+    connect().map(|mut bus| snapshot(&mut bus, None, false, &mut ArtState::new()).0).unwrap_or_default()
 }
 
 pub fn open_player(name: &str) {
@@ -284,6 +305,8 @@ mod tests {
             w.array(8, |w| {
                 field(w, "mpris:trackid", "o");
                 w.string("/track/7");
+                field(w, "mpris:artUrl", "s");
+                w.string("file:///tmp/cover%20art.png");
                 field(w, "xesam:genre", "as");
                 w.array(4, |a| a.string("Unknown"));
                 field(w, "xesam:title", "s");
@@ -309,6 +332,7 @@ mod tests {
     fn mpris_metadata_and_times_use_the_players_units_and_actions() {
         let bytes = example(true);
         let state = info(&bytes, true).unwrap();
+        assert_eq!(state.cover, "file:///tmp/cover%20art.png");
         let s = state.session("Test".into());
         assert_eq!((s.title.as_str(), s.artist.as_str()), ("Project", "First, Second"));
         assert!(s.playing && s.can_toggle && s.can_seek && !s.can_next);

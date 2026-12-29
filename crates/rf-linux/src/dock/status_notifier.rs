@@ -15,10 +15,11 @@ pub use menu::Entry;
 const WATCHER: &str = "org.kde.StatusNotifierWatcher";
 const PATH: &str = "/StatusNotifierWatcher";
 const ITEM: &str = "org.kde.StatusNotifierItem";
+const FDO_ITEM: &str = "org.freedesktop.StatusNotifierItem";
 const PROPS: &str = "org.freedesktop.DBus.Properties";
 const DBUS: &str = "org.freedesktop.DBus";
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Picture {
     pub width: u32,
     pub height: u32,
@@ -113,6 +114,24 @@ fn with_overlay(base: Picture, emblem: Picture) -> Picture {
     Picture { width, height, rgba: img.into_raw() }
 }
 
+// SNI descriptions may include simple markup. Keep the text and line
+// breaks in the shared plain-text tip, without following links or images.
+fn tooltip(text: &str) -> String {
+    let plain = || text.chars().take(256).collect();
+    if text.len() > 4096 || !text.contains(['<', '&']) { return plain(); }
+    let xml = format!("<tip>{}</tip>", text.replace("<br>", "<br/>").replace("&nbsp;", " "));
+    let Ok(doc) = roxmltree::Document::parse(&xml) else { return plain() };
+    let mut out = String::new();
+    for node in doc.descendants() {
+        if node.is_text() {
+            out.push_str(node.text().unwrap_or_default());
+        } else if node.has_tag_name("br") || node.has_tag_name("p") && !out.is_empty() {
+            out.push('\n');
+        }
+    }
+    out.trim().chars().take(256).collect()
+}
+
 fn decode(body: &[u8], le: bool, address: Address) -> Option<Item> {
     let (mut id, mut title, mut tip, mut status) = ("", "", String::new(), "");
     let (mut icon, mut alert, mut normal, mut attention) = ("", "", None, None);
@@ -143,8 +162,7 @@ fn decode(body: &[u8], le: bool, address: Address) -> Option<Item> {
                 tip_name = r.string()?;
                 tip_picture = pixmaps(r)?;
                 let (head, detail) = (r.string()?, r.string()?);
-                tip = [head, detail].into_iter().filter(|s| !s.trim().is_empty())
-                    .map(|s| s.chars().take(256).collect::<String>()).collect::<Vec<_>>().join("\n");
+                tip = [head, detail].into_iter().map(tooltip).filter(|s| !s.trim().is_empty()).collect::<Vec<_>>().join("\n");
             }
             _ => r.skip_property(ty)?,
         }
@@ -169,17 +187,39 @@ fn decode(body: &[u8], le: bool, address: Address) -> Option<Item> {
     Some(Item { address, id, tip, picture, menu_only, menu })
 }
 
-fn get_item(bus: &mut SessionBus, registration_name: &str) -> Option<Item> {
-    let (name, path) = registration(registration_name)?;
-    let owner = bus.name_owner(name)?;
-    for interface in [ITEM, "org.freedesktop.StatusNotifierItem"] {
+// The same object may register by service name and by object path. Keep
+// one slot per owner/path, even when Passive temporarily hides it (#4875).
+struct Registered {
+    owner: String,
+    path: String,
+    dirty: bool,
+    item: Option<Item>,
+}
+
+fn registrations(names: &[String], mut resolve: impl FnMut(&str) -> Option<String>) -> Vec<Registered> {
+    let mut list = Vec::new();
+    for name in names {
+        let Some((service, path)) = registration(name) else { continue };
+        let Some(owner) = resolve(service) else { continue };
+        if !list.iter().any(|s: &Registered| s.owner == owner && s.path == path) {
+            list.push(Registered { owner, path: path.to_owned(), dirty: true, item: None });
+        }
+    }
+    list
+}
+
+fn get_item(bus: &mut SessionBus, owner: &str, path: &str) -> Option<Item> {
+    for interface in [ITEM, FDO_ITEM] {
         let mut w = Writer::new();
         w.string(interface);
-        let serial = bus.send_call(&owner, path, PROPS, "GetAll", Some("s"), &w.into_bytes()).ok()?;
+        let serial = bus.send_call(owner, path, PROPS, "GetAll", Some("s"), &w.into_bytes()).ok()?;
         if let Ok(reply) = bus.wait_reply(serial)
-            && reply.signature.as_deref() == Some("a{sv}") && reply.sender.as_deref() == Some(&owner)
+            && reply.signature.as_deref() == Some("a{sv}") && reply.sender.as_deref() == Some(owner)
         {
-            return decode(&reply.body, reply.le, Address { owner, path: path.to_owned(), interface });
+            // Some freedesktop-only items return an empty property map
+            // for the KDE interface instead of an UnknownInterface error.
+            if Reader::new(&reply.body, reply.le).u32() == Some(0) { continue; }
+            return decode(&reply.body, reply.le, Address { owner: owner.to_owned(), path: path.to_owned(), interface });
         }
     }
     None
@@ -251,6 +291,8 @@ fn listen() -> io::Result<SessionBus> {
         "interface='org.freedesktop.StatusNotifierWatcher'",
         "interface='org.kde.StatusNotifierItem'",
         "interface='org.freedesktop.StatusNotifierItem'",
+        "interface='com.canonical.dbusmenu',member='LayoutUpdated'",
+        "interface='com.canonical.dbusmenu',member='ItemsPropertiesUpdated'",
         "interface='org.freedesktop.DBus.Properties',member='PropertiesChanged',arg0='org.kde.StatusNotifierItem'",
         "interface='org.freedesktop.DBus.Properties',member='PropertiesChanged',arg0='org.freedesktop.StatusNotifierItem'",
         "interface='org.freedesktop.DBus',member='NameOwnerChanged',arg0='org.kde.StatusNotifierWatcher'",
@@ -269,7 +311,7 @@ fn watcher(bus: &mut SessionBus) -> Option<(&'static str, String)> {
         .find_map(|name| bus.name_owner(name).map(|owner| (name, owner)))
 }
 
-fn run(mut wake: UnixStream, commands: crossbeam_channel::Receiver<Command>, mut publish: impl FnMut(Vec<Item>)) -> io::Result<()> {
+fn run(mut wake: UnixStream, commands: crossbeam_channel::Receiver<Command>, mut publish: impl FnMut(Vec<Item>), mut changed: impl FnMut(&Item)) -> io::Result<()> {
     // A second socket keeps signals arriving during a synchronous GetAll.
     let mut events = listen()?;
     let mut bus = SessionBus::connect()?;
@@ -279,9 +321,11 @@ fn run(mut wake: UnixStream, commands: crossbeam_channel::Receiver<Command>, mut
     let mut _local = None;
     let mut current = None;
     let mut latest = Vec::new();
+    let mut slots = Vec::new();
     let mut due = Instant::now();
+    let mut rescan = due;
     loop {
-        if Instant::now() >= due {
+        if Instant::now() >= rescan {
             let mut owner = watcher(&mut bus);
             if owner.is_none() && claimed {
                 // Sway and GNOME may have no panel offering a watcher. Keep
@@ -297,12 +341,20 @@ fn run(mut wake: UnixStream, commands: crossbeam_channel::Receiver<Command>, mut
             }
             current = owner;
             let names = current.as_ref().and_then(|(iface, name)| registered(&mut bus, name, iface)).unwrap_or_default();
-            let next: Vec<_> = names.iter().filter_map(|name| get_item(&mut bus, name)).collect();
+            slots = registrations(&names, |name| bus.name_owner(name));
+            rescan = Instant::now() + Duration::from_secs(60);
+        }
+        if Instant::now() >= due {
+            for slot in slots.iter_mut().filter(|s| s.dirty) {
+                slot.item = get_item(&mut bus, &slot.owner, &slot.path);
+                slot.dirty = false;
+            }
+            let next: Vec<_> = slots.iter().filter_map(|s| s.item.clone()).collect();
             if next != latest {
                 latest = next;
                 publish(latest.clone());
             }
-            due = Instant::now() + Duration::from_secs(60);
+            due = rescan;
         }
         let mut fds = [events.stream.as_raw_fd(), wake.as_raw_fd()].map(|fd| libc::pollfd { fd, events: libc::POLLIN, revents: 0 });
         let timeout = due.saturating_duration_since(Instant::now()).as_millis() as i32 + 1;
@@ -327,7 +379,7 @@ fn run(mut wake: UnixStream, commands: crossbeam_channel::Receiver<Command>, mut
                         w.string(if horizontal { "horizontal" } else { "vertical" });
                         (a, "Scroll", "is")
                     }
-                    Command::Refresh => { due = Instant::now(); continue; }
+                    Command::Refresh => { due = Instant::now(); rescan = due; continue; }
                 };
                 if !latest.iter().any(|it| it.address == a) { continue; }
                 let serial = bus.send_call(&a.owner, &a.path, a.interface, member, Some(sig), &w.into_bytes())?;
@@ -335,20 +387,40 @@ fn run(mut wake: UnixStream, commands: crossbeam_channel::Receiver<Command>, mut
             }
         }
         if fds[0].revents != 0 {
-            dbus::read_message(&mut events.stream)?;
-            due = due.min(Instant::now() + Duration::from_millis(90));
+            let message = dbus::read_message(&mut events.stream)?;
+            if message.interface.as_deref() == Some(menu::MENU) {
+                // A menu label or check mark changed, not every icon in
+                // the tray. Only the open menu needs a fresh layout (#4875).
+                for item in &latest {
+                    if item.menu.is_some() && item.menu == message.path && message.sender.as_ref() == Some(&item.address.owner) {
+                        changed(item);
+                    }
+                }
+            } else if matches!(message.interface.as_deref(), Some(ITEM | FDO_ITEM | PROPS)) {
+                // A changing tooltip must not start a GetAll for every
+                // other program, including slow ones (#4875).
+                if let Some(slot) = slots.iter_mut().find(|s|
+                    Some(&s.owner) == message.sender.as_ref() && Some(&s.path) == message.path.as_ref())
+                {
+                    slot.dirty = true;
+                    due = due.min(Instant::now() + Duration::from_millis(90));
+                }
+            } else {
+                due = due.min(Instant::now() + Duration::from_millis(90));
+                rescan = due;
+            }
         }
     }
     Ok(())
 }
 
 /// Dropping the host closes the wake socket. No UI operation joins a thread.
-pub fn subscribe(publish: impl FnMut(Vec<Item>) + Send + 'static) -> Option<Host> {
+pub fn subscribe(publish: impl FnMut(Vec<Item>) + Send + 'static, changed: impl FnMut(&Item) + Send + 'static) -> Option<Host> {
     let (wake, listener) = UnixStream::pair().ok()?;
     wake.set_nonblocking(true).ok()?;
     let (commands, rx) = crossbeam_channel::bounded(16);
     std::thread::Builder::new().name("dock-tray".into()).spawn(move || {
-        let _ = run(listener, rx, publish);
+        let _ = run(listener, rx, publish, changed);
     }).ok()?;
     Some(Host { wake, commands })
 }
@@ -393,6 +465,25 @@ mod tests {
             });
         });
         w.into_bytes()
+    }
+
+    #[test]
+    fn tray_tips_keep_the_words_and_line_breaks_without_html() {
+        assert_eq!(tooltip("<b>Track</b><br/>Rock &amp; Roll"), "Track\nRock & Roll");
+        assert_eq!(tooltip("<p>A</p><p>2&nbsp;&lt; 3<br>4</p>"), "A\n2 < 3\n4");
+        assert_eq!(tooltip("2 < 3 & 4 > 2"), "2 < 3 & 4 > 2");
+        assert_eq!(tooltip(&"é".repeat(300)).chars().count(), 256);
+    }
+
+    #[test]
+    fn two_names_for_one_tray_object_do_not_duplicate_its_icon() {
+        let names = ["org.demo.Tray", ":1.5/StatusNotifierItem", ":1.5/Second", "org.demo.Gone"]
+            .map(str::to_owned);
+        let slots = registrations(&names, |name| (name != "org.demo.Gone").then(|| ":1.5".to_owned()));
+        assert_eq!(slots.len(), 2);
+        assert_eq!(slots[0].path, "/StatusNotifierItem");
+        assert_eq!(slots[1].path, "/Second");
+        assert!(slots.iter().all(|s| s.dirty));
     }
 
     #[test]

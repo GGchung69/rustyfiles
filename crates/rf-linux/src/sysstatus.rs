@@ -111,6 +111,7 @@ fn run_silent(args: &[&str]) -> bool {
 }
 
 mod wireless;
+pub(crate) mod wired;
 mod bluez;
 pub(crate) mod mixer;
 
@@ -391,6 +392,7 @@ pub mod audio {
         Level(f32),
         Mute(bool),
         Select(Device),
+        Preview,
     }
 
     fn select_args(output: bool, device: &Device, snap: &AudioSnapshot) -> Option<Vec<String>> {
@@ -412,6 +414,7 @@ pub mod audio {
         let (verb, fallback, value) = match change {
             Change::Level(v) => ("set-volume", if output { "set-sink-volume" } else { "set-source-volume" }, format!("{:.0}%", v * 100.)),
             Change::Mute(m) => ("set-mute", if output { "set-sink-mute" } else { "set-source-mute" }, u8::from(m).to_string()),
+            Change::Preview => return preview(),
             Change::Select(device) => {
                 let devices = read_channel_with(output, &super::output_of);
                 return select_args(output, &device, &devices)
@@ -482,7 +485,34 @@ pub mod audio {
     pub fn set_input_muted(muted: bool) {
         set_channel(false, None, Some(muted));
     }
-    pub fn play_volume_feedback() {}
+    // Queue the sound behind the last slider position so it plays at the
+    // new level. Playback itself must not delay another volume change (#4875).
+    pub fn play_volume_feedback() {
+        enqueue(true, Change::Preview);
+    }
+
+    fn preview() -> bool {
+        use crossbeam_channel::{Sender, bounded};
+        // An installed sound helper can still refuse the event. Check
+        // its exit status on a separate worker and keep at most one
+        // trailing sound if the user is still changing the volume (#4875).
+        static PLAYER: std::sync::OnceLock<Option<Sender<()>>> = std::sync::OnceLock::new();
+        let worker = PLAYER.get_or_init(|| {
+            let (tx, rx) = bounded(1);
+            std::thread::Builder::new().name("rf-volume-preview".into()).spawn(move || {
+                let sound = "/usr/share/sounds/freedesktop/stereo/audio-volume-change.oga";
+                while rx.recv().is_ok() {
+                    if !super::run_silent(&["canberra-gtk-play", "--id=audio-volume-change"])
+                        && std::path::Path::new(sound).is_file() && !super::run_silent(&["pw-play", sound])
+                    {
+                        super::run_silent(&["paplay", sound]);
+                    }
+                }
+            }).ok().map(|_| tx)
+        });
+        worker.as_ref().is_some_and(|tx| !matches!(tx.try_send(()), Err(crossbeam_channel::TrySendError::Disconnected(_))))
+    }
+
     fn select(output: bool, id: &str) {
         let snap = if output { snapshot() } else { input_snapshot() };
         if let Some(snap) = snap && can_switch_to(&snap, id)
@@ -808,7 +838,6 @@ pub mod media {
     pub struct ArtState {
         key: Option<ArtKey>,
         art: Option<Arc<Artwork>>,
-        fresh: bool,
         misses: u8,
     }
 
@@ -817,23 +846,28 @@ pub mod media {
             Self::default()
         }
         pub fn picture(&self) -> Option<Arc<Artwork>> {
-            self.fresh.then(|| self.art.clone()).flatten()
+            self.art.clone()
         }
         pub fn needs_decode(&self, key: &ArtKey) -> bool {
-            self.key.as_ref() != Some(key)
+            self.key.as_ref() != Some(key) || (self.art.is_none() && self.misses < 3)
         }
         pub fn clear(&mut self) {
-            self.key = None;
-            self.art = None;
-            self.fresh = false;
-            self.misses = 0;
+            *self = Self::default();
         }
         pub fn offer(&mut self, key: ArtKey, decoded: Option<(Vec<u8>, u32)>) -> ArtNext {
+            // A player can announce a new cover before it finishes writing
+            // the file. Retry on the next polls without showing the old one.
+            if self.key.as_ref() != Some(&key) {
+                self.clear();
+                self.key = Some(key);
+            }
             match decoded {
                 Some((bgra, size)) => {
-                    self.key = Some(key);
-                    self.art = Some(Arc::new(Artwork { size, bgra, id: 1 }));
-                    self.fresh = true;
+                    // The panel keeps its last picture between subscriptions.
+                    use std::sync::atomic::{AtomicU64, Ordering};
+                    static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+                    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+                    self.art = Some(Arc::new(Artwork { size, bgra, id }));
                     self.misses = 0;
                     ArtNext::Done
                 }
@@ -845,6 +879,8 @@ pub mod media {
         }
     }
 
+    mod artwork;
+    pub use artwork::decode_artwork;
     mod mpris;
     pub use mpris::{Media, open_player, read_once, subscribe};
 
@@ -857,10 +893,6 @@ pub mod media {
 
     pub fn next_source(count: usize, shown: Option<usize>) -> Option<usize> {
         (count > 0).then(|| shown.map_or(0, |i| (i + 1) % count))
-    }
-
-    pub fn decode_artwork(_bytes: &[u8], _size: u32, _id: u64) -> Option<Artwork> {
-        None
     }
 
     pub fn app_name(aumid: &str) -> String {

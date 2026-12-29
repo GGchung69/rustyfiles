@@ -38,7 +38,31 @@ fn decode(objects: &Value) -> BluetoothSnapshot {
     let Some((path, power)) = adapter(objects) else { return BluetoothSnapshot::default() };
     let mut snap = BluetoothSnapshot { available: true, power, ..Default::default() };
     if power == Power::On && let Some(objects) = objects.as_object() {
-        snap.devices = objects.values().filter_map(|d| device(d, path)).collect();
+        // BlueZ lists active audio transports separately from the device
+        // that owns them. Only a live link can light its profile (#4875).
+        let mut links = std::collections::HashMap::new();
+        for obj in objects.values() {
+            let t = &obj["org.bluez.MediaTransport1"];
+            if t["State"]["data"] != "active" { continue; }
+            let Some(owner) = t["Device"]["data"].as_str() else { continue };
+            let Some(uuid) = t["UUID"]["data"].as_str() else { continue };
+            let (music, voice) = links.entry(owner).or_insert((false, false));
+            match uuid.to_ascii_lowercase().as_str() {
+                // A2DP source and sink
+                "0000110a-0000-1000-8000-00805f9b34fb" | "0000110b-0000-1000-8000-00805f9b34fb" => *music = true,
+                // Headset and hands-free profiles, either end
+                "00001108-0000-1000-8000-00805f9b34fb" | "00001112-0000-1000-8000-00805f9b34fb" |
+                "0000111e-0000-1000-8000-00805f9b34fb" | "0000111f-0000-1000-8000-00805f9b34fb" => *voice = true,
+                _ => {}
+            }
+        }
+        snap.devices = objects.iter().filter_map(|(id, obj)| {
+            let mut d = device(obj, path)?;
+            if d.audio && d.connected && let Some(&active) = links.get(id.as_str()) {
+                (d.music, d.voice) = active;
+            }
+            Some(d)
+        }).collect();
         snap.devices.sort_by_cached_key(|d| (!d.connected, d.name.to_lowercase()));
         snap.connected = snap.devices.iter().filter(|d| d.connected).map(|d| d.name.clone()).collect();
     }
@@ -84,6 +108,35 @@ pub(super) fn connect(address: &str, connect: bool) -> Result<usize, String> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn the_headset_shows_only_its_own_active_audio_profiles() {
+        let transport = |id: &str, state: &str, profile: &str| json!({
+            "org.bluez.MediaTransport1": {
+                "Device": {"data": id}, "State": {"data": state},
+                "UUID": {"data": format!("0000{profile}-0000-1000-8000-00805F9B34FB")}
+            }
+        });
+        let mut objects = json!({
+            "/a": { "org.bluez.Adapter1": { "Powered": { "data": true } } },
+            "/a/headset": { "org.bluez.Device1": {
+                "Adapter": {"data": "/a"}, "Alias": {"data": "Headset"}, "Address": {"data": "one"},
+                "Paired": {"data": true}, "Connected": {"data": true}, "Icon": {"data": "audio-headset"}
+            }},
+            "/fd0": transport("/a/headset", "active", "110a"),
+            "/fd1": transport("/a/headset", "idle", "111e"),
+            "/fd2": transport("/a/other", "active", "111f")
+        });
+        let state = |objects: &Value| {
+            let d = &decode(objects).devices[0];
+            (d.music, d.voice)
+        };
+        assert_eq!(state(&objects), (true, false));
+        objects["/fd1"] = transport("/a/headset", "active", "111e");
+        assert_eq!(state(&objects), (true, true));
+        objects["/a/headset"]["org.bluez.Device1"]["Connected"]["data"] = json!(false);
+        assert_eq!(state(&objects), (false, false));
+    }
 
     #[test]
     fn only_paired_audio_devices_of_the_powered_adapter_can_be_switched() {
