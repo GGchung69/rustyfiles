@@ -10,8 +10,12 @@ window state and whether each window is on the current workspace to
 `com.rustyfiles.LinuxDock` on the local session bus while the dock is running.
 This lets the dock filter windows by workspace and hide on the screen
 with a fullscreen window.
-It handles requests from that bus name to activate, minimize or close a window.
-It tells the dock when the pointer leaves an island without sending coordinates.
+It handles requests from that bus name to activate, minimize or close a
+window, move it to another monitor or fit it to its work area. The window
+has to allow the operation.
+It tells the dock when the pointer leaves an island or you press the
+desktop background so a menu can close. These signals carry no pointer
+coordinates.
 The bell opens GNOME's notification list. Notification contents stay in GNOME.
 Enable it only in a trusted session. It adds no global shortcuts or panel.
 

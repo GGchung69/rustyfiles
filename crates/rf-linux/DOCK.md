@@ -11,9 +11,17 @@ the switch in Settings to stop future starts.
 ## Using the dock
 
 - Open Start for installed applications. Type a name and press Enter to launch it.
-- Right-click an app to pin or unpin it. Click a running app to switch to its
-  window or minimize it. Middle-click to start another window where the app
-  supports one. Hover to choose or close a window by title.
+  Right-click an app or press Menu or Shift+F10 to see its pinning options
+  and any actions from its desktop file. Use the arrows to select a command.
+- Right-click an app to pin or unpin it. Click a running app to switch to
+  its window or minimize it on desktops that support this. Hover to choose
+  or close a window. On X11 the preview can show live pictures when the
+  server supports Composite and Render. Minimized windows and native
+  Wayland windows have title cards.
+- Middle-click an app or choose **New window** from its menu. The dock
+  uses the app's New Window action when its desktop entry has one. Otherwise
+  it launches the app again, which can bring back the same window. You can
+  also set middle-click to close a window.
 - Apps marked `NoDisplay=true` stay out of Start. The dock still uses their
   desktop entries for running windows, icons, pins and launching another
   window. Without a matching entry it looks for an icon named after the
@@ -27,6 +35,17 @@ the switch in Settings to stop future starts.
   the built-in screen on Plasma.
 - The control centre shows playing or paused MPRIS players. Click the player
   name to switch sources. The player decides which controls are available.
+  For wired connections the dock uses NetworkManager. It can reconnect a
+  device with a single suitable saved profile. Display, casting and screen
+  capture shortcuts depend on the tools installed on your desktop.
+- Turn on the tray to show applications that publish StatusNotifierItem
+  icons. Right-click an icon for its menu. Use the arrow keys to move
+  between items and submenus, Enter to choose and Escape to go back.
+  Your desktop may show the same application in its own tray.
+- Keep the groups separate, join Start to the apps or use a single bar
+  across the screen. To use a bar, reserve space along the chosen edge
+  and select a full-width backdrop. You can keep it visible or show it
+  only when a window is maximized.
 - Choose which monitors show the dock, its edge and whether maximized
   windows should leave room for it. When your desktop already has a panel
   at the bottom, try the right edge.
@@ -35,19 +54,43 @@ the switch in Settings to stop future starts.
   the dock on their own screen. In Dock settings you can also choose
   when the dock gets smaller or hides and how quickly it reappears.
 
+## Desktop shortcuts
+
+You can bind these commands in the keyboard settings of your desktop.
+Use the full path to the executable if it is outside your search path.
+The dock leaves your desktop's key bindings alone.
+
+| Command | Action |
+| --- | --- |
+| `rustyfiles --dock start` | Open or close Start. Type to search and press Enter to launch. |
+| `rustyfiles --dock controls` | Open or close the control centre. |
+| `rustyfiles --dock calendar` | Open or close the calendar. |
+| `rustyfiles --dock 1` through `rustyfiles --dock 9` | Click the corresponding app on the main dock, skipping folders and dividers. |
+
+These commands also start the dock when it is closed. They leave your
+sign-in settings alone. Escape closes an open panel.
+
 ## Desktop support
 
 | Session | Window list and placement |
 | --- | --- |
 | Plasma 6 on Wayland | Layer shell places the dock. A temporary KWin script reports windows, workspaces and monitor coordinates, including screens with different scales. |
-| Sway and compatible Wayland desktops | Placement uses layer shell. Listing and switching windows needs `wlr-foreign-toplevel-management`. Sway ignores minimize requests. |
+| Sway | Layer shell places the dock. The dock uses Sway IPC for workspace, window and output information. |
+| Other wlroots desktops | Placement needs layer shell. Listing and switching windows needs `wlr-foreign-toplevel-management`. |
 | GNOME Shell 48 on Wayland | The dock uses XWayland. Install the [optional GNOME extension](gnome/README.md) to list and control native Wayland windows. |
 | X11 | The dock uses RandR monitors and EWMH work areas. Choose an outer screen edge when reserving room between adjacent monitors would cover a neighbour. |
 
-On Plasma, GNOME with the extension, and X11, you can limit the list to
-the current workspace. The wlroots protocol reports outputs and fullscreen
-state but omits workspaces and ordinary window coordinates. The dock cannot
-detect overlap with an ordinary window there.
+On Plasma, Sway, GNOME with the extension, and X11, you can limit the list
+to the current workspace. Where the window manager permits it, use the
+app menu to move a window to another screen or fit it to the work area.
+On desktops with only the wlroots toplevel protocol the dock can see the
+output and fullscreen state. Workspace filtering and detecting overlap
+with ordinary windows require more information.
+
+Sway has no minimized state. The optional scratchpad switch in Dock
+settings lets you hide an active window by clicking its icon and bring it
+back with another click. It starts off because restoring a window can
+change its position in a tiled layout.
 
 A desktop that exposes no window list can still launch pinned applications.
 The dock stores its own pins in `dock-pins.json` in your rustyfiles settings

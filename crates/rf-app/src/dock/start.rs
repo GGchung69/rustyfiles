@@ -165,6 +165,7 @@ enum AppMenuItem {
     PinDock,
     #[cfg(target_os = "linux")]
     NewWindow,
+    #[cfg(target_os = "linux")]
     Task(usize),
     Admin,
     Location,
@@ -1478,6 +1479,7 @@ impl StartView {
                 let launch = rf_win::dock::Launch::Packaged(m.app.id);
                 self.run_then_close(crate::shellless::start_failure_text, move || rf_win::dock::launch::start_another(&launch), cx);
             }
+            #[cfg(target_os = "linux")]
             AppMenuItem::Task(i) => {
                 if let Some(task) = m.tasks.into_iter().nth(i) {
                     self.run_then_close(crate::shellless::start_failure_text, move || rf_win::jumplists::open(&task), cx);
@@ -2514,6 +2516,7 @@ impl StartView {
                 AppMenuItem::Open => (L::SquareArrowOutUpRight, t!("Aç")),
                 #[cfg(target_os = "linux")]
                 AppMenuItem::NewWindow => (L::AppWindow, t!("Yeni pencere")),
+                #[cfg(target_os = "linux")]
                 AppMenuItem::Task(i) => (L::SquareArrowOutUpRight, m.tasks[i].title.as_str()),
                 AppMenuItem::OpenWith => (L::AppWindow, t!("Birlikte aç…")),
                 AppMenuItem::CopyPath => (L::ClipboardCopy, t!("Yolu kopyala")),
