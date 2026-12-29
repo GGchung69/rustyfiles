@@ -3256,6 +3256,10 @@ fn is_drive_root(path: &Path, drives: &[rf_win::Drive]) -> bool {
     path.parent().is_none() || drives.iter().any(|d| d.root == path)
 }
 
+fn sidebar_drive_usage(path: &Path, drives: &[rf_win::Drive], enabled: bool) -> bool {
+    enabled && is_drive_root(path, drives)
+}
+
 /// Where a new tab asked for by the user starts: Home, or the place of the tab in front when the setting says "the current
 /// folder". Settings and the Recycle Bin are one tab per window, so "the same place again" would only go back to that tab and
 /// no tab would open (issue 358): from them a new tab starts at Home. A search place is not copied either: opening it would
@@ -9004,6 +9008,7 @@ impl Workspace {
             const TERMINAL: u32 = 1;
             const TERMINAL_ADMIN: u32 = 2;
             const PIN: u32 = 3;
+            const DISK_USAGE: u32 = 4;
             let row = |id: u32, label: &str| rf_win::ctxmenu::ExtraItem { id, label: label.to_string(), enabled: true };
             let mut extra = if crate::ctx_menu::can_open_terminal(&path) {
                 let (open, admin) = crate::ctx_menu::terminal_labels();
@@ -9015,11 +9020,19 @@ impl Workspace {
             // not be taken off the sidebar again (issue 7404).
             let pinned = network_pin::pin_of(&self.current_pins(cx), &path).is_some();
             extra.push(row(PIN, if pinned { t!("Kenar çubuğundan kaldır") } else { t!("Kenar çubuğuna sabitle") }));
-            let (chosen, pin_chosen) = futures::channel::oneshot::channel();
+            // Keep Windows' drive verbs alongside ours (PR 7565). Check for a network mapping on the shell thread.
+            let enabled = cx.global::<crate::settings::Settings>().menu.disk_usage;
+            let usage = sidebar_drive_usage(&path, &self.places.read(cx).drives, enabled)
+                .then(|| row(DISK_USAGE, t!("Disk kullanımını göster")));
+            let (chosen, action) = futures::channel::oneshot::channel();
             let folder = path.clone();
-            cx.spawn(async move |this, cx| {
-                if pin_chosen.await.is_ok() {
-                    let _ = this.update(cx, |ws, cx| ws.set_pinned(folder, !pinned, cx));
+            cx.spawn_in(window, async move |this, cx| {
+                if let Ok(id) = action.await {
+                    let _ = this.update_in(cx, |ws, w, cx| match id {
+                        PIN => ws.set_pinned(folder, !pinned, cx),
+                        DISK_USAGE => ws.open_tab_beside(Location::DiskUsage(folder), None, true, w, cx),
+                        _ => {}
+                    });
                 }
             })
             .detach();
@@ -9035,11 +9048,14 @@ impl Workspace {
                 };
                 #[cfg(not(windows))]
                 let pos = (0, 0);
+                if let Some(item) = usage.filter(|_| !rf_win::localized::is_network(&p2)) {
+                    extra.push(item);
+                }
                 match rf_win::ctxmenu::show_for_one(owner, &p2, pos, true, &extra) {
                     Ok(rf_win::ctxmenu::MenuOutcome::Custom(TERMINAL)) => crate::ctx_menu::open_terminal(p2.clone()),
                     Ok(rf_win::ctxmenu::MenuOutcome::Custom(TERMINAL_ADMIN)) => crate::ctx_menu::open_terminal_admin(p2.clone()),
-                    Ok(rf_win::ctxmenu::MenuOutcome::Custom(PIN)) => {
-                        let _ = chosen.send(());
+                    Ok(rf_win::ctxmenu::MenuOutcome::Custom(id)) => {
+                        let _ = chosen.send(id);
                     }
                     Ok(_) => {}
                     Err(e) => log::warn!("sidebar menu: {e:#}"),
@@ -17126,6 +17142,13 @@ mod tests {
         assert_eq!(super::tall_sidebar_width(true, false, false, 232.), 0., "hidden, or no room for it");
         assert_eq!(super::tall_sidebar_width(true, true, true, super::RAIL_W), 0., "the strip of icons");
         assert!(!crate::settings::Settings::default().sidebar_full_height, "off by default");
+    }
+
+    #[test]
+    fn sidebar_drive_usage_needs_a_drive_and_the_menu_switch() {
+        assert!(super::sidebar_drive_usage(Path::new("/"), &[], true));
+        assert!(!super::sidebar_drive_usage(Path::new("/"), &[], false));
+        assert!(!super::sidebar_drive_usage(Path::new("/photos"), &[], true));
     }
 
     #[test]

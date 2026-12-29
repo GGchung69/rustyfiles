@@ -2348,7 +2348,55 @@ enum SelfTest {
             window.orderOut(nil)
         }
         grouped()
-        done()
+        pinBetween(root, then: done)
+    }
+
+    /// A folder dropped between two pinned ones is pinned there; it went into one of the two.
+    private static func pinBetween(_ root: URL, then done: @escaping () -> Void) {
+        let dir = root.appendingPathComponent("pins"), dirs = ["one", "two", "new"].map { dir.appendingPathComponent($0) }, fm = FileManager.default
+        for u in dirs { try? fm.createDirectory(at: u, withIntermediateDirectories: true) }
+        let d = UserDefaults.standard, was = d.object(forKey: "pinned")
+        Pins.save(Array(dirs.prefix(2)))
+        let wc = AppDelegate.shared.openWindow(at: dir)
+        @MainActor func lists(_ v: NSView) -> [SidebarListView] { ((v as? SidebarListView).map { [$0] } ?? []) + v.subviews.flatMap(lists) }
+        @MainActor func names() -> [String] { Pins.load().map(\.lastPathComponent) }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+            MainActor.assumeIsolated {
+                let list = wc.window?.contentView.map(lists)?.first { $0.items.contains { $0.kind == .pinned } }
+                @MainActor func gap(_ i: Int) -> NSPoint? { list.flatMap { l in (0..<Int(l.bounds.height)).map { NSPoint(x: 60, y: CGFloat($0)) }.first { l.pinGap(at: $0) == i } } }
+                /// a drag of the third folder over these places, let go of at the last one
+                @MainActor func drop(_ places: [NSPoint]) {
+                    guard let list, let window = wc.window else { return }
+                    for (i, p) in places.enumerated() {
+                        let drag = TestDrag(window: window, at: list.convert(p, to: nil), from: nil)
+                        drag.draggingPasteboard.clearContents()
+                        drag.draggingPasteboard.writeObjects([dirs[2] as NSURL])
+                        let answer = i == 0 ? list.draggingEntered(drag) : list.draggingUpdated(drag)
+                        if i == places.count - 1 {
+                            if answer != [] { _ = list.performDragOperation(drag) }
+                            list.draggingEnded(drag)
+                        }
+                        drag.draggingPasteboard.releaseGlobally()
+                    }
+                }
+                let first = gap(0), second = gap(1)
+                if let first { drop([first, NSPoint(x: first.x, y: first.y - 8)]) }
+                check(names() == ["one", "two", "new"], "on the Pinned heading it is still pinned last, also when the drag came over the edge below it (got \(names()))")
+                Pins.save(Array(dirs.prefix(2)))
+                if let second { drop([second]) }
+                check(names() == ["one", "new", "two"], "a folder dropped between two pinned ones is pinned there (got \(names()))")
+                Pins.insert([dirs[1]], at: 0)
+                check(names() == ["two", "one", "new"], "one pinned already moves there")
+                d.set(was, forKey: "pinned")
+                NotificationCenter.default.post(name: .rfPinsChanged, object: nil)
+                wc.close()
+                // (dropped into a folder instead, it is moved in the background)
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+                    check(fm.fileExists(atPath: dirs[2].path), "and stays where it was")
+                    done()
+                }
+            }
+        }
     }
 
     /// 25. files shown from another app ("Show in Finder") go to the tab that already shows their
