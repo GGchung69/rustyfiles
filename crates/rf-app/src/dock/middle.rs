@@ -374,8 +374,8 @@ impl MiddleIsland {
             bin_again: false,
             icons: IconCache::default(),
             levels: LevelStore::default(),
-            // (the dock is not in the host's list yet while its islands are made: a secondary dock's unit is asked for at its first load)
-            icon_scale: if mon.is_home() { host::env_on(mon, cx).unit() } else { 0.0 },
+            // With no pins or windows the first refresh keeps the initial places. They still need their first icons (#4875).
+            icon_scale: 0.0,
             levels_peak: 0.0,
             icon_gen: 0,
             pointer_x: None,
