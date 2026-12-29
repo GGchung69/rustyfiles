@@ -189,21 +189,33 @@ fn action(kind: ClickKind, menu: bool) -> Option<&'static str> {
     }
 }
 
-struct Click {
-    address: Address,
-    member: &'static str,
-    at: (i32, i32),
+enum Command {
+    Click(Address, &'static str, (i32, i32)),
+    Scroll(Address, i32, bool),
+    Refresh,
 }
 
 pub struct Host {
     wake: UnixStream,
-    commands: crossbeam_channel::Sender<Click>,
+    commands: crossbeam_channel::Sender<Command>,
 }
 
 impl Host {
     pub fn click(&self, item: &Item, kind: ClickKind, at: (i32, i32)) -> bool {
         let Some(member) = action(kind, item.menu_only) else { return true };
-        if self.commands.try_send(Click { address: item.address.clone(), member, at }).is_err() { return false; }
+        self.send(Command::Click(item.address.clone(), member, at))
+    }
+
+    pub fn scroll(&self, item: &Item, delta: i32, horizontal: bool) -> bool {
+        delta != 0 && self.send(Command::Scroll(item.address.clone(), delta, horizontal))
+    }
+
+    pub fn refresh(&self) {
+        self.send(Command::Refresh);
+    }
+
+    fn send(&self, command: Command) -> bool {
+        if self.commands.try_send(command).is_err() { return false; }
         (&self.wake).write_all(&[1]).is_ok()
     }
 }
@@ -233,7 +245,7 @@ fn watcher(bus: &mut SessionBus) -> Option<(&'static str, String)> {
         .find_map(|name| bus.name_owner(name).map(|owner| (name, owner)))
 }
 
-fn run(mut wake: UnixStream, commands: crossbeam_channel::Receiver<Click>, mut publish: impl FnMut(Vec<Item>)) -> io::Result<()> {
+fn run(mut wake: UnixStream, commands: crossbeam_channel::Receiver<Command>, mut publish: impl FnMut(Vec<Item>)) -> io::Result<()> {
     // A second socket keeps signals arriving during a synchronous GetAll.
     let mut events = listen()?;
     let mut bus = SessionBus::connect()?;
@@ -278,13 +290,23 @@ fn run(mut wake: UnixStream, commands: crossbeam_channel::Receiver<Click>, mut p
         }
         if fds[1].revents != 0 {
             if wake.read(&mut [0; 32])? == 0 { break; }
-            for click in commands.try_iter() {
-                if !latest.iter().any(|it| it.address == click.address) { continue; }
+            for command in commands.try_iter() {
                 let mut w = Writer::new();
-                w.u32(click.at.0 as u32);
-                w.u32(click.at.1 as u32);
-                let a = click.address;
-                let serial = bus.send_call(&a.owner, &a.path, a.interface, click.member, Some("ii"), &w.into_bytes())?;
+                let (a, member, sig) = match command {
+                    Command::Click(a, member, (x, y)) => {
+                        w.u32(x as u32);
+                        w.u32(y as u32);
+                        (a, member, "ii")
+                    }
+                    Command::Scroll(a, delta, horizontal) => {
+                        w.u32(delta as u32);
+                        w.string(if horizontal { "horizontal" } else { "vertical" });
+                        (a, "Scroll", "is")
+                    }
+                    Command::Refresh => { due = Instant::now(); continue; }
+                };
+                if !latest.iter().any(|it| it.address == a) { continue; }
+                let serial = bus.send_call(&a.owner, &a.path, a.interface, member, Some(sig), &w.into_bytes())?;
                 let _ = bus.wait_reply(serial);
             }
         }

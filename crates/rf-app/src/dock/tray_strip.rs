@@ -664,6 +664,15 @@ fn picture_of(st: &TrayState, i: usize, size: f32, scale: f32, pal: Palette, sha
 
 /// The pointer events of a cell: hovering (for the tip and the highlight) and the three buttons.
 pub fn wire(cell: Stateful<Div>, src: Source) -> Stateful<Div> {
+    #[cfg(target_os = "linux")]
+    let cell = cell.on_scroll(move |ev: &ScrollEvent, _, cx| {
+        if let Some(st) = cx.try_global::<TrayState>()
+            && let Some(icon) = st.icon_of(src).and_then(|i| st.icons().get(i))
+            && super::linux_tray::scroll(icon.key, ev.delta, cx)
+        {
+            cx.stop_propagation();
+        }
+    });
     cell.on_hover(move |on: &bool, _, cx| hover(src, *on, cx))
         .on_mouse_move(move |_: &MouseMoveEvent, _, cx| hover_move(src, cx))
         .on_mouse_down(MouseButton::Left, move |e: &MouseDownEvent, _, cx| press(src, PointerButton::Left, e.click_count, cx))
@@ -994,7 +1003,7 @@ pub fn press(src: Source, button: PointerButton, count: usize, cx: &mut App) {
         if src == Source::Chevron && button == PointerButton::Left {
             cx.defer(super::panel::toggle_overflow);
         } else if let Some(icon) = cx.try_global::<TrayState>().and_then(|st| st.icon_of(src)) {
-            let at = source_rect(src, cx).map_or((0, 0), |r| (r.left, r.top));
+            let at = geo::cursor().or_else(|| source_rect(src, cx).map(|r| (r.left, r.top))).unwrap_or((0, 0));
             deliver(icon, ts::pointer_click(button, count), at, cx);
         }
         return;

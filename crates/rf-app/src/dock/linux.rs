@@ -23,6 +23,7 @@ pub(super) fn watch_icons(cx: &mut App) {
             while rx.try_recv().is_ok() {}
             super::icons::forget_theme();
             cx.update(|cx| {
+                super::linux_tray::refresh(cx);
                 for (_, middle) in super::host::middle_islands(cx) {
                     middle.update(cx, |me, cx| me.theme_changed(cx));
                 }

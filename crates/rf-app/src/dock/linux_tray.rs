@@ -89,6 +89,36 @@ pub(super) fn snapshot(cx: &App) -> Option<TraySnapshot> {
     })
 }
 
+pub(super) fn refresh(cx: &App) {
+    if let Some(feed) = cx.try_global::<Feed>() { feed.host.refresh(); }
+}
+
+fn wheel(delta: gpui::ScrollDelta) -> (i32, bool) {
+    // GPUI reports three lines per Linux wheel notch. SNI clients normally
+    // expect 120 units, with smaller deltas for a touchpad (#4875).
+    let (x, y) = match delta {
+        gpui::ScrollDelta::Lines(p) => (p.x, p.y),
+        gpui::ScrollDelta::Pixels(p) => (f32::from(p.x) / 16., f32::from(p.y) / 16.),
+    };
+    let horizontal = x.abs() > y.abs();
+    let delta = if horizontal { x } else { y };
+    ((delta * 40.).round() as i32, horizontal)
+}
+
+pub(super) fn scroll(key: IconKey, delta: gpui::ScrollDelta, cx: &App) -> bool {
+    let Some(feed) = cx.try_global::<Feed>() else { return false };
+    let Some((item, _)) = feed.icons.iter().find(|(_, icon)| icon.key == key) else { return false };
+    let (delta, horizontal) = wheel(delta);
+    feed.host.scroll(item, delta, horizontal)
+}
+
+#[test]
+fn a_notch_and_smooth_horizontal_motion_keep_their_sign_and_axis() {
+    use gpui::{ScrollDelta, point, px};
+    assert_eq!(wheel(ScrollDelta::Lines(point(0., -3.))), (-120, false));
+    assert_eq!(wheel(ScrollDelta::Pixels(point(px(4.), px(0.1)))), (10, true));
+}
+
 pub(super) fn deliver(key: IconKey, click: &TrayClick, cx: &mut App) -> bool {
     let Some(feed) = cx.try_global::<Feed>() else { return false };
     let Some((item, _)) = feed.icons.iter().find(|(_, icon)| icon.key == key && icon.id == click.id) else { return false };
