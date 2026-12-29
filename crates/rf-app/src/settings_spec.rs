@@ -1699,8 +1699,8 @@ pub(crate) const LABELS: &[(&str, &str, Shown)] = &[
     ("dock_weather_location", "Konumumu kullan", Shown::Switch),
     ("dock_weather_fahrenheit", "Fahrenheit kullan", Shown::Switch),
     ("dock_app_menu_hidden", "Sağ tık menüsünde gösterilenler", Shown::Name),
-    ("dock_status_order", "Ağ, ses, pil ve dil simgeleri", Shown::Name),
-    ("dock_status_hidden", "Ağ, ses, pil ve dil simgeleri", Shown::Name),
+    ("dock_status_order", if cfg!(target_os = "linux") { "Sağ adanın simgeleri" } else { "Ağ, ses, pil ve dil simgeleri" }, Shown::Name),
+    ("dock_status_hidden", if cfg!(target_os = "linux") { "Sağ adanın simgeleri" } else { "Ağ, ses, pil ve dil simgeleri" }, Shown::Name),
     ("dock_cc_hidden", "Denetim merkezinde gösterilenler", Shown::Name),
     ("quick_search_typos", "Yanlış ya da eksik yazılan adları da bul", Shown::Switch),
 ];
@@ -2200,7 +2200,7 @@ pub(crate) mod tests {
         "home_split_drives", "home_drives_list", "recent_excluded_exts", "recent_paused_exts", "seasonal_desktop_snow",
         "seasonal_snow_smooth", "open_rules", "space_quicklook", "space_seer", "quick_search_keys", "quick_search_preview_keys",
         "quick_search_bar_moved", "index_drives", "index_clouds", "index_excluded", "index_let_in", "usb_stop_hotkey_keys",
-        "beta_updates", "dismissed_update", "terminal_path", "terminal_profile", "git_path", "dock_app_menu_hidden", "dock_status_order", "dock_status_hidden",
+        "beta_updates", "dismissed_update", "terminal_path", "terminal_profile", "git_path", "dock_app_menu_hidden", "dock_status_hidden",
         "dock_cc_hidden",
     ];
 
