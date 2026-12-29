@@ -463,6 +463,14 @@ pub(super) fn pointer_over(window: &Window) -> bool {
     window.is_window_hovered() && p.x >= px(0.) && p.y >= px(0.)
 }
 
+// GPUI keeps the last in-window point on MouseExited. A redraw can then
+// mark the icon as hovered again while the pointer is on its preview,
+// so returning straight to that icon gives no new enter (#4875).
+pub(super) fn clear_pointer(window: &mut Window, cx: &mut App) {
+    let event = gpui::MouseMoveEvent { position: point(px(-1.), px(-1.)), modifiers: window.modifiers(), pressed_button: None };
+    window.dispatch_event(gpui::PlatformInput::MouseMove(event), cx);
+}
+
 // Wayland reports enter/leave on each surface, but has no global cursor position.
 pub(super) fn hovering(kind: Kind, cx: &mut App) -> bool {
     use super::host;

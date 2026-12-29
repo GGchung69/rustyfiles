@@ -2628,8 +2628,7 @@ fn on_system_event(ev: SystemEvent, cx: &mut App) {
             for handle in windows {
                 let _ = handle.update(cx, |_, w, cx| {
                     if w.is_window_hovered() {
-                        let event = MouseMoveEvent { position: point(px(-1.), px(-1.)), modifiers: w.modifiers(), pressed_button: None };
-                        w.dispatch_event(PlatformInput::MouseMove(event), cx);
+                        super::linux::clear_pointer(w, cx);
                     }
                 });
             }

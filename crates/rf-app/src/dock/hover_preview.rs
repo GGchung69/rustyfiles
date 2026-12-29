@@ -524,6 +524,21 @@ fn hide_begin(cx: &mut App) -> Option<(WindowHandle<PreviewView>, isize)> {
     h.shown = false;
     h.generation += 1;
     h.looker = None;
+    // Mapping the preview can briefly send a leave even when the pointer
+    // stayed on the icon. Clear the old hit only once the preview closes,
+    // and only if the pointer really left its island (#4875).
+    #[cfg(target_os = "linux")]
+    if let Some(source) = h.info.as_ref().map(|i| i.glass.borrow().hwnd())
+        && let Some((island, _)) = [host::Kind::Middle, host::Kind::Left].into_iter()
+            .filter_map(|kind| host::island_window_on(host::active(cx), kind, cx))
+            .find(|&(_, hwnd)| hwnd == source)
+    {
+        let _ = island.update(cx, |_, w, cx| {
+            if !w.is_window_hovered() && !cx.has_active_drag() {
+                super::linux::clear_pointer(w, cx);
+            }
+        });
+    }
     Some((handle, hwnd))
 }
 
