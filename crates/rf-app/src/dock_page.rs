@@ -177,9 +177,9 @@ pub(crate) fn entries() -> Vec<Entry> {
     if !sway { all.retain(|e| e.field != "dock_sway_scratchpad"); }
     if cfg!(target_os = "linux") {
         #[cfg(target_os = "linux")]
-        let external = rf_win::sysstatus::brightness::supports_external();
+        let (external, desktop) = (rf_win::sysstatus::brightness::supports_external(), rf_win::dock::desktop::can_show_desktop());
         #[cfg(not(target_os = "linux"))]
-        let external = false;
+        let (external, desktop) = (false, false);
         // wlr-foreign-toplevel does not report workspaces (#4875).
         let workspaces = sway || std::env::var_os("WAYLAND_DISPLAY").is_none_or(|v| v.is_empty())
             || std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default().split(':')
@@ -207,7 +207,8 @@ pub(crate) fn entries() -> Vec<Entry> {
             | "shell_tray_host" | "dock_tray_all_icons" | "dock_tray_compact"
             | "dock_tray_two_rows" | "dock_tray_chevron_left"
         ) || (workspaces && matches!(e.field, "dock_all_desktops" | "dock_open_on_clicked_monitor"))
-            || (external && e.field == "dock_monitor_brightness"));
+            || (external && e.field == "dock_monitor_brightness")
+            || (desktop && e.field == "dock_show_desktop"));
         for row in &mut all {
             if row.field == "dock_backdrop_always" {
                 row.desc = Some(t!("Adaları ayrı ayrı, birleşik veya ekran boyunca tek çubuk olarak gösterin. Çubuk için ekranda yer ayrılır."));
@@ -3598,6 +3599,7 @@ mod tests {
             assert!(rows.iter().any(|e| e.field == field), "{field}");
         }
         assert_eq!(rows.iter().any(|e| e.field == "dock_monitor_brightness"), rf_win::sysstatus::brightness::supports_external());
+        assert_eq!(rows.iter().any(|e| e.field == "dock_show_desktop"), rf_win::dock::desktop::can_show_desktop());
         assert!(rows.iter().any(|e| e.field == "shell_tray_host"));
         assert!(rows.iter().any(|e| e.field == "dock_tray_all_icons"));
         for key in ["dock_own_control_centre", "dock_volume_mixer", "dock_volume_right_click_menu", "dock_scroll_volume", "dock_scroll_volume_step", "dock_volume_preview_sound"] {

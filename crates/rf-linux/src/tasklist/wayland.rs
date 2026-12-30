@@ -16,6 +16,7 @@ use std::os::fd::AsRawFd;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use crossbeam_channel::{Receiver, Sender, TryRecvError};
+use rf_core::desktop::cover::showdesktop;
 use wayland_client::backend::WaylandError;
 use wayland_client::globals::{registry_queue_init, GlobalListContents};
 use wayland_client::protocol::wl_output::{self, WlOutput};
@@ -60,6 +61,7 @@ pub(crate) struct WaylandWindow {
 #[serde(default)]
 pub(crate) struct Placement {
     pid: u32,
+    minimizable: bool,
     movable: bool,
     fit: bool,
     #[serde(skip)]
@@ -230,6 +232,34 @@ pub(crate) fn has_date_menu() -> bool {
 
 pub(crate) fn toggle_date_menu() -> bool {
     has_date_menu() && shared().is_some_and(|w| w.commands.send(WaylandCommand::Notifications).is_ok())
+}
+
+// On KWin 6 showDesktop also hides the layer-shell dock, including the
+// strip that would bring the windows back. Apply the Windows toggle to
+// the current workspace's normal windows through our KWin script (#4875).
+fn desktop_action(state: &mut showdesktop::State, windows: &HashMap<u32, WaylandWindow>) -> showdesktop::Action {
+    let mut local: Vec<_> = windows.values().filter(|w| !w.placement.elsewhere && (w.placement.minimizable || w.minimized)).collect();
+    local.sort_by_key(|w| (!w.activated, std::cmp::Reverse(w.id)));
+    let now: Vec<_> = local.iter().map(|w| showdesktop::Now {
+        hwnd: w.id, exists: true, minimized: w.minimized,
+    }).collect();
+    let z: Vec<_> = local.iter().map(|w| showdesktop::Win {
+        hwnd: w.id, visible: true, cloaked: false, tool_window: false, minimizable: w.placement.minimizable,
+        minimized: w.minimized, ours: false, shell: false, speck: false,
+    }).collect();
+    state.toggle_show_desktop(&z, &now)
+}
+
+pub(crate) fn toggle_plasma_desktop() {
+    static DESKTOP: OnceLock<Mutex<showdesktop::State>> = OnceLock::new();
+    let Some(shared) = shared() else { return };
+    let mut state = DESKTOP.get_or_init(Default::default).lock().unwrap_or_else(|p| p.into_inner());
+    let action = desktop_action(&mut state, &shared.windows.lock().unwrap_or_else(|p| p.into_inner()));
+    match action {
+        showdesktop::Action::Minimize { windows, .. } => for id in windows { minimize_window(id); },
+        showdesktop::Action::Restore { windows, .. } => for id in windows { activate_window(id); },
+        showdesktop::Action::Nothing => {}
+    }
 }
 
 pub(super) fn activate_window(hwnd: isize) -> bool {
@@ -604,6 +634,27 @@ mod tests {
         displays[1].name = "wayland-db1cfde6a3075263bfaa7643e0b07250".into();
         placement.output_name = Some(display_name("HEADLESS-2"));
         assert_eq!(placement.output(&displays), Some(displays[1].info.rect));
+    }
+
+    #[test]
+    fn showing_the_plasma_desktop_restores_only_our_windows_with_the_active_one_last() {
+        let mut state = showdesktop::State::default();
+        let mut windows: HashMap<_, _> = (1..=6).map(|id| {
+            let mut w = WaylandWindow::new(id);
+            w.placement.minimizable = id != 3;
+            w.activated = id == 1;
+            w.minimized = id == 4;
+            w.placement.elsewhere = id == 5;
+            (id, w)
+        }).collect();
+        assert_eq!(desktop_action(&mut state, &windows), showdesktop::Action::Minimize {
+            windows: vec![1, 6, 2], raise_desktop: true,
+        });
+        for id in [1, 2, 6] { windows.get_mut(&id).unwrap().minimized = true; }
+        windows.remove(&6);
+        assert_eq!(desktop_action(&mut state, &windows), showdesktop::Action::Restore {
+            windows: vec![2, 1], lower_desktop: true,
+        });
     }
 
     #[test]

@@ -256,9 +256,10 @@ pub fn items(spot: Spot, right: bool, home: bool, offered: &[Status], tray: bool
 // Linux trash has no shell confirmation dialog for Empty. Keep that action
 // in the file manager, where the user can review the files before deleting.
 #[cfg(target_os = "linux")]
-fn linux_items(mut items: Vec<Item>, monitor: bool, has_page: impl Fn(&str) -> bool) -> Vec<Item> {
+fn linux_items(mut items: Vec<Item>, monitor: bool, desktop: bool, has_page: impl Fn(&str) -> bool) -> Vec<Item> {
     items.retain(|item| match item {
-        Item::Row(Row::EmptyBin | Row::DesktopStrip | Row::ShowDesktop) => false,
+        Item::Row(Row::EmptyBin) => false,
+        Item::Row(Row::DesktopStrip | Row::ShowDesktop) => desktop,
         Item::Row(Row::Shown(Status::Security | Status::Language | Status::ImeMode)) => false,
         Item::Row(Row::TaskManager) => monitor,
         Item::Row(Row::Page(p)) => has_page(p.uri()),
@@ -543,7 +544,7 @@ fn open_now(req: MenuRequest, cx: &mut App) {
         }
     }
     #[cfg(target_os = "linux")]
-    let items = linux_items(items, rf_win::dock::desktop::system_monitor().is_some(), |uri| {
+    let items = linux_items(items, rf_win::dock::desktop::system_monitor().is_some(), rf_win::dock::desktop::can_show_desktop(), |uri| {
         uri == Page::VolumeMixer.uri() && rf_win::dock::desktop::has_mixer() || rf_win::dock::desktop::has_page(uri)
     });
     let (w, h) = (width(&items), height(&items));
@@ -1173,12 +1174,15 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn linux_menus_leave_out_unavailable_actions_and_extra_separators() {
-        let trim = |spot| super::linux_items(items(spot, true, true, &[], false), false, |_| false);
+        let trim = |spot| super::linux_items(items(spot, true, true, &[], false), false, false, |_| false);
         assert_eq!(rows(&trim(Spot::RecycleBin)), [Row::OpenBin, Row::RestoreLastDeleted,
             Row::HidePlace(rf_win::dock::Place::RecycleBin), Row::DockSettings]);
         assert_eq!(trim(Spot::Clock), [Item::Row(Row::DockSettings)]);
         assert!(!rows(&trim(Spot::Glass)).contains(&Row::TaskManager));
-        let menu = rows(&super::linux_items(items(Spot::Glass, true, true, &[], true), false, |_| false));
+        assert!(!rows(&trim(Spot::Glass)).contains(&Row::ShowDesktop));
+        assert!(!rows(&trim(Spot::Glass)).contains(&Row::DesktopStrip));
+        let menu = rows(&super::linux_items(items(Spot::Glass, true, true, &[], true), false, true, |_| false));
+        assert!(menu.contains(&Row::ShowDesktop) && menu.contains(&Row::DesktopStrip));
         for row in [Row::AutoHide, Row::TrayCompact, Row::TrayTwoRows, Row::TrayAllIcons] {
             assert!(menu.contains(&row));
         }

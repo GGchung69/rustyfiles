@@ -1348,6 +1348,8 @@ fn without_date(lines: ClockLines, hide_date: bool) -> ClockLines {
 
 /// The setting "Masaüstünü göster şeridi" (issue 127).
 pub(super) fn show_desktop_on(cx: &App) -> bool {
+    #[cfg(target_os = "linux")]
+    if !rf_win::dock::desktop::can_show_desktop() { return false; }
     cx.try_global::<crate::settings::Settings>().is_some_and(|s| s.dock_show_desktop)
 }
 

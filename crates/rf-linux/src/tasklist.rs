@@ -11,7 +11,7 @@ use crossbeam_channel::{RecvTimeoutError, Sender};
 
 mod wayland;
 pub use wayland::set_sway_scratchpad;
-pub(crate) use wayland::{has_date_menu, toggle_date_menu};
+pub(crate) use wayland::{has_date_menu, toggle_date_menu, toggle_plasma_desktop};
 mod x11;
 
 /// Called by the dock's background quit hook. No thread or bus is opened on other desktops.

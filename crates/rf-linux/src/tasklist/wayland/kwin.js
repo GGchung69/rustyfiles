@@ -46,6 +46,7 @@ function publish() {
         rows.push({
             id: entry.id,
             pid: Math.max(0, Number(w.pid) || 0),
+            minimizable: !!w.minimizable,
             movable: !!w.moveableAcrossScreens,
             fit: !!w.moveable && !!w.resizeable && !w.fullScreen,
             title: String(w.caption || ""),

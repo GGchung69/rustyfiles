@@ -86,7 +86,7 @@ pub mod shell {
         pub fn on_settings(_cx: &mut gpui::App) {}
         pub fn stop(_cx: &mut gpui::App) {}
         pub fn watch(_cx: &mut gpui::App, _role: Role) {}
-        pub fn toggle_show_desktop() {}
+        pub use rf_win::dock::desktop::toggle_show_desktop;
         pub(crate) fn history_enabled(_cx: &gpui::App) -> bool { false }
         pub(crate) fn history_changed(_cx: &gpui::App) {}
         pub fn wanted(_s: &crate::settings::Settings) -> (bool, bool) { (false, false) }

@@ -3,8 +3,12 @@
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
+mod show;
+pub use show::{can_show_desktop, toggle_show_desktop};
+
 #[derive(Default)]
 struct Tools {
+    show_desktop: Option<show::Backend>,
     settings: Option<PathBuf>,
     monitor: Option<PathBuf>,
     sound: Option<PathBuf>,
@@ -71,6 +75,7 @@ pub fn prepare() {
             first(&paths, &["gnome-screenshot", "flameshot", "xfce4-screenshooter"])
         };
         Tools {
+            show_desktop: show::detect(),
             settings, monitor, mixer, sound: first(&paths, &["pavucontrol"]), network: first(&paths, &["nm-connection-editor"]),
             bluetooth: first(&paths, &["blueman-manager"]), swaync, display, cast: first(&paths, &["gnome-network-displays"]), snip,
         }
