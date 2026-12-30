@@ -18,7 +18,9 @@ the switch in Settings to stop future starts.
   cycling in Dock settings to visit each window by clicking the same icon.
   Hover to choose or close a window. On X11 the preview can show live pictures when the
   server supports Composite and Render. Minimized windows and native
-  Wayland windows have title cards.
+  Wayland windows have title cards. Turn on **App controls in window previews**
+  to control playback when the app has one open window and one matching
+  MPRIS player. The buttons work on title cards and live previews.
 - Middle-click an app or choose **New window** from its menu. The dock
   uses the app's New Window action when its desktop entry has one. Otherwise
   it launches the app again, which can bring back the same window. You can

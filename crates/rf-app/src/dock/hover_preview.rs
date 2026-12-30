@@ -444,7 +444,7 @@ fn show_now(key: String, started: Instant, cx: &mut App) {
         dismiss(cx);
         return;
     }
-    let controls = !cfg!(target_os = "linux") && cx.try_global::<Settings>().is_some_and(|s| s.dock_preview_controls);
+    let controls = cx.try_global::<Settings>().is_some_and(|s| s.dock_preview_controls);
     let grid = preview::grid(alive.len(), work.width() as f32 / scale);
     // (a window without a title, as some games' launchers have, is called by its app's name, as on Windows' taskbar)
     let title_of = |hwnd| Some(winops::window_title(hwnd)).filter(|t| !t.trim().is_empty()).unwrap_or_else(|| info.app.name.clone());
@@ -503,9 +503,12 @@ fn show_now(key: String, started: Instant, cx: &mut App) {
         host.rect = rect;
         host.generation
     };
-    if controls {
+    if controls && (!cfg!(target_os = "linux") || alive.len() == 1) {
         let windows: Vec<_> = alive.iter().take(count).copied().collect();
-        watch_controls(handle, generation, windows, key, alive.len() == 1, cx);
+        watch_controls(handle, generation, windows, key, alive.len() == 1,
+            #[cfg(target_os = "linux")]
+            move |v, cx| v.fit_title_controls(generation, room_h, place, cx),
+            cx);
     }
     let animate = super::preview_fade::wanted(cx);
     #[cfg(target_os = "linux")]
@@ -517,11 +520,11 @@ fn show_now(key: String, started: Instant, cx: &mut App) {
         // Give a local X server a short head start to size the popup. A slow or missing
         // compositor must not keep the titles and close buttons waiting (#4875).
         #[cfg(target_os = "linux")]
-        let rect = if let Some(first) = first {
+        if let Some(first) = first {
             let _ = futures::future::select(first, cx.background_executor().timer(Duration::from_millis(32))).await;
-            let Some(rect) = cx.update(|cx| x11::current_rect(cx, generation)) else { return };
-            rect
-        } else { rect };
+        }
+        #[cfg(target_os = "linux")]
+        let Some(rect) = cx.update(|cx| x11::current_rect(cx, generation)) else { return };
         rf_win::window::set_dark_mode(hwnd, dark);
         super::preview_fade::before_show(hwnd, animate, cx);
         super::popup_win::show_at(hwnd, rect, cx);
@@ -775,7 +778,11 @@ fn actions(windows: &[WinRef], key: &str, single: bool) -> Vec<Vec<Action>> {
 }
 
 // Only poll while this preview is visible. A late reply cannot move a toolbar to the next app.
-fn watch_controls(handle: WindowHandle<PreviewView>, generation: u64, windows: Vec<WinRef>, key: String, single: bool, cx: &mut App) {
+fn watch_controls(
+    handle: WindowHandle<PreviewView>, generation: u64, windows: Vec<WinRef>, key: String, single: bool,
+    #[cfg(target_os = "linux")] fit: impl Fn(&mut PreviewView, &mut Context<PreviewView>) + 'static,
+    cx: &mut App,
+) {
     cx.spawn(async move |cx| {
         loop {
             let (wins, id) = (windows.clone(), key.clone());
@@ -783,7 +790,13 @@ fn watch_controls(handle: WindowHandle<PreviewView>, generation: u64, windows: V
             if !cx.update(|cx| {
                 if !cx.try_global::<PreviewHost>().is_some_and(|h| h.shown && h.generation == generation) { return false; }
                 let on = cx.try_global::<Settings>().is_some_and(|s| s.dock_preview_controls);
-                let changed = handle.update(cx, |v, _, cx| v.set_actions(if on { next } else { Vec::new() }, cx));
+                let changed = handle.update(cx, |v, _, cx| {
+                    let next = if on { next } else { Vec::new() };
+                    if !v.shown || next == v.actions { return; }
+                    v.set_actions(next, cx);
+                    #[cfg(target_os = "linux")]
+                    fit(v, cx);
+                });
                 on && changed.is_ok()
             }) { break; }
             cx.background_executor().timer(Duration::from_millis(450)).await;
@@ -881,18 +894,27 @@ impl PreviewView {
 
     /// Retire the buttons and X11 pictures from the GPU atlas after the last frame that draws them.
     fn let_go_images(&mut self, cx: &mut Context<Self>) {
-        let old: Vec<_> = self.images.drain(..).flatten().flatten().collect();
+        self.let_go_buttons(cx);
         #[cfg(target_os = "linux")]
-        let old: Vec<_> = old.into_iter().chain(self.x11.stop()).collect();
+        {
+            let old: Vec<_> = self.x11.stop().collect();
+            if !old.is_empty() {
+                cx.defer(move |cx| old.into_iter().for_each(|img| cx.drop_image(img, None)));
+            }
+        }
+    }
+
+    fn let_go_buttons(&mut self, cx: &mut Context<Self>) {
+        let old: Vec<_> = self.images.drain(..).flatten().flatten().collect();
         if !old.is_empty() {
             cx.defer(move |cx| old.into_iter().for_each(|img| cx.drop_image(img, None)));
         }
     }
 
     fn set_actions(&mut self, next: Vec<Vec<Action>>, cx: &mut Context<Self>) {
-        if !self.shown || next == self.actions { return; }
         let resize = (0..self.cards.len()).any(|i| self.actions.get(i).is_none_or(Vec::is_empty) != next.get(i).is_none_or(Vec::is_empty));
-        self.let_go_images(cx);
+        // A change from Play to Pause must not stop live X11 pictures (#4875).
+        self.let_go_buttons(cx);
         self.images = next.iter().map(|row| row.iter().map(|a| {
             let Action::Native(b) = a else { return None };
             let icon = b.icon.as_ref()?;
@@ -1052,6 +1074,8 @@ impl Render for PreviewView {
             // on a tile of its own
             let actions = self.actions.get(i).map(Vec::as_slice).unwrap_or_default();
             let bar_h = bar_height(b.picture_in_card[3], !actions.is_empty());
+            #[cfg(target_os = "linux")]
+            let bar_h = if !live && !actions.is_empty() { b.picture_in_card[3].min(32.) } else { bar_h };
             let picture_box = div()
                 .absolute()
                 .left(px(b.picture_in_card[0]))
@@ -1158,7 +1182,7 @@ impl Render for PreviewView {
                             close_window(win, cx);
                         }
                     }))
-                    .when(b.picture_in_card[3] > 0., |d| d.child(picture_box))
+                    .when(b.picture_in_card[3] > bar_h, |d| d.child(picture_box))
                     .child(row)
                     .when(bar_h > 0., |d| d.child(bar)),
             );

@@ -53,6 +53,36 @@ fn layout(images: &[Frame], room: (f32, f32)) -> preview::Layout {
 }
 
 impl PreviewView {
+    fn title_layout(&self, layout: preview::Layout, height: f32) -> preview::Layout {
+        let titles = layout.titles_only();
+        if self.actions.first().is_some_and(|row| !row.is_empty()) {
+            titles.title_controls(32., height)
+        } else { titles }
+    }
+
+    pub(super) fn fit_title_controls(
+        &mut self, generation: u64, height: f32, place: impl Fn((f32, f32)) -> Rect, cx: &mut Context<Self>,
+    ) {
+        // A live picture already provides room for the buttons. Wayland and
+        // minimized windows only need extra height while actions exist (#4875).
+        if self.x11.images.iter().any(Option::is_some) || current_rect(cx, generation).is_none() { return; }
+        let layout = self.title_layout(self.layout.clone(), height);
+        if layout == self.layout { return; }
+        self.layout = layout;
+        let rect = place(self.layout.size());
+        cx.global_mut::<PreviewHost>().rect = rect;
+        let hwnd = self.hwnd;
+        cx.defer(move |cx| {
+            if current_rect(cx, generation) != Some(rect) { return; }
+            if hwnd < 0 {
+                super::super::linux::resize_popup(hwnd, rect, cx);
+            } else {
+                geo::reposition(hwnd, rect);
+            }
+        });
+        cx.notify();
+    }
+
     pub(super) fn watch_x11(
         &mut self,
         generation: u64,
@@ -83,6 +113,9 @@ impl PreviewView {
                     let Some(old) = current_rect(cx, generation) else { return false };
                     if view.x11.images == images { return true; }
                     view.layout = layout(&images, room);
+                    if images.iter().all(Option::is_none) {
+                        view.layout = view.title_layout(view.layout.clone(), room.1);
+                    }
                     let rect = place(view.layout.size());
                     if rect != old {
                         cx.global_mut::<PreviewHost>().rect = rect;
@@ -118,6 +151,19 @@ mod tests {
         assert_eq!(picture(pixel(64), &first), first);
         assert_ne!(picture(pixel(65), &first), first);
         assert!(picture(Bgra { width: 2, ..pixel(64) }, &first).is_none());
+    }
+
+    #[test]
+    fn controls_fit_under_one_title_without_pushing_it_off_screen() {
+        let title = layout(&[None], (1200., 800.));
+        let height = title.size().1;
+        let controls = title.clone().title_controls(32., height + 32.);
+        assert_eq!(controls.size().1, height + 32.);
+        assert_eq!(controls.card(0).title, title.card(0).title);
+        assert_eq!(title.clone().title_controls(32., height + 31.), title);
+        assert_eq!(controls.titles_only(), title);
+        let group = layout(&[None, None], (1200., 800.));
+        assert_eq!(group.clone().title_controls(32., 800.), group);
     }
 
     #[test]

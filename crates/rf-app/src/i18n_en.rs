@@ -2926,6 +2926,7 @@ pub const EN: &[(&str, &str)] = &[
     ("Simge üzerinde pencere önizlemesi", "Window previews on icons"),
     ("Dock'taki çalışan bir uygulamanın simgesinde fareyi bir an bekletince, o uygulamanın pencereleri canlı küçük resimlerle üstte görünür: pencereye tıklayınca öne gelir, x pencereyi kapatmasını ister.", "Hover over a running app in the Dock to see live previews of its windows. Click a window to bring it to the front, or its x to ask it to close."),
     ("Önizlemede uygulama düğmeleri", "App controls in window previews"),
+    ("Tek penceresi açık olan uygulamalarda oynatıcı eşleşirse medya düğmelerini gösterir.", "Show media controls when the app has one open window and one matching player."),
     ("Uygulamanın araç çubuğunu veya Windows medya denetimlerini gösterir. Araç çubuğu için sistem tepsisi açık olmalıdır. Uygulamayı yeniden başlatmanız gerekebilir.", "Show the app’s toolbar or Windows media controls. App toolbars require the tray host. You may need to restart the app."),
     ("Önizlemede orta tıkla pencereyi kapat", "Middle click closes a window in the preview"),
     ("Pencere önizlemesinde bir pencerenin üzerine farenin orta tuşuyla (tekerlek) tıklamak, Windows görev çubuğundaki gibi o pencereyi kapatmasını ister.", "A middle click (the wheel) on a window in the preview asks that window to close, as on the Windows taskbar."),

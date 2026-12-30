@@ -572,6 +572,16 @@ impl Layout {
         self
     }
 
+    /// Reserve just the buttons below a single title when the compositor
+    /// does not supply a picture. The close button must still fit (#4875).
+    #[cfg(target_os = "linux")]
+    pub fn title_controls(mut self, height: f32, room: f32) -> Self {
+        if self.grid.shown == 1 && self.size().1 + height <= room {
+            self.pic_h.fill(height);
+        }
+        self
+    }
+
     pub fn grid(&self) -> &Grid {
         &self.grid
     }

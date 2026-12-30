@@ -34,19 +34,10 @@ struct Registry {
     hosts: Vec<Client>,
 }
 
-fn pid(bus: &mut SessionBus, connection: &str) -> Option<u32> {
-    let mut args = Writer::new();
-    args.string(connection);
-    let serial = bus.send_call(DBUS, "/org/freedesktop/DBus", DBUS, "GetConnectionUnixProcessID",
-        Some("s"), &args.into_bytes()).ok()?;
-    let reply = bus.wait_reply(serial).ok()?;
-    Reader::new(&reply.body, reply.le).u32().filter(|n| *n > 0)
-}
-
 fn owner(bus: &mut SessionBus, name: &str, sender: &str) -> Option<String> {
     let owner = bus.name_owner(name)?;
     // Qt applications may export each item on its own session connection.
-    if owner != sender && pid(bus, &owner)? != pid(bus, sender)? { return None; }
+    if owner != sender && bus.connection_pid(&owner)? != bus.connection_pid(sender)? { return None; }
     Some(owner)
 }
 

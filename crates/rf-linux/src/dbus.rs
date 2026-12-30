@@ -629,6 +629,15 @@ impl SessionBus {
         name.starts_with(':').then(|| name.to_owned())
     }
 
+    pub(crate) fn connection_pid(&mut self, connection: &str) -> Option<u32> {
+        let mut args = Writer::new();
+        args.string(connection);
+        let id = self.send_call("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus",
+            "GetConnectionUnixProcessID", Some("s"), &args.into_bytes()).ok()?;
+        let reply = self.wait_reply(id).ok()?;
+        Reader::new(&reply.body, reply.le).u32().filter(|n| *n > 0)
+    }
+
     pub(crate) fn request_name(&mut self, name: &str, flags: u32) -> io::Result<u32> {
         let mut bw = Writer::new();
         bw.string(name);

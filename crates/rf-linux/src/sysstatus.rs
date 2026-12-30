@@ -911,7 +911,7 @@ pub mod media {
     mod artwork;
     pub use artwork::decode_artwork;
     mod mpris;
-    pub use mpris::{Media, open_player, read_once, subscribe};
+    pub use mpris::{Media, open_player, preview_media, read_once, subscribe};
 
     pub fn is_program_of(aumid: &str, exe: &std::path::Path) -> bool {
         let want = aumid.to_lowercase();
@@ -934,11 +934,6 @@ pub mod media {
         pub source: String,
         pub playing: bool,
         pub actions: Vec<Transport>,
-    }
-
-    /// The preview controls of a window's media session. MPRIS identifies the program, not which of its windows is playing.
-    pub fn preview_media(_win: crate::dock::winops::WinRef, _key: &str, _action: Option<(&PreviewMedia, Transport)>) -> Option<PreviewMedia> {
-        None
     }
 }
 

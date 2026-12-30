@@ -198,7 +198,7 @@ pub(crate) fn entries() -> Vec<Entry> {
             | "dock_start_icon" | "dock_start_recommended" | "dock_search_history" | "dock_search_home" | "dock_search_radius"
             | "dock_attention_bounce" | "dock_pins_left" | "dock_recent_apps" | "dock_ignored_apps"
             | "dock_hover_previews" | "dock_preview_size" | "dock_preview_close_ms"
-            | "dock_preview_open_ms" | "dock_preview_switch_ms" | "dock_preview_near" | "dock_preview_middle_close" | "dock_middle_click_close" | "dock_click_next_window"
+            | "dock_preview_open_ms" | "dock_preview_switch_ms" | "dock_preview_near" | "dock_preview_controls" | "dock_preview_middle_close" | "dock_middle_click_close" | "dock_click_next_window"
             | "dock_hide_recycle_bin" | "dock_hide_downloads" | "dock_running_divider"
             | "dock_own_control_centre" | "dock_scroll_volume" | "dock_scroll_volume_step" | "dock_volume_mixer" | "dock_volume_right_click_menu"
             | "dock_volume_preview_sound"
@@ -1105,6 +1105,9 @@ fn apps_rows() -> Vec<Entry> {
             dock,
             L::Play,
             t!("Önizlemede uygulama düğmeleri"),
+            #[cfg(target_os = "linux")]
+            Some(t!("Tek penceresi açık olan uygulamalarda oynatıcı eşleşirse medya düğmelerini gösterir.")),
+            #[cfg(not(target_os = "linux"))]
             Some(t!("Uygulamanın araç çubuğunu veya Windows medya denetimlerini gösterir. Araç çubuğu için sistem tepsisi açık olmalıdır. Uygulamayı yeniden başlatmanız gerekebilir.")),
             Control::Switch(|s| s.dock_preview_controls, |s, v| s.dock_preview_controls = v),
         ),
@@ -3585,7 +3588,7 @@ mod tests {
         assert!(rows.iter().any(|e| e.field == "dock_autohide_slide"));
         assert!(rows.iter().any(|e| e.field == "dock_animation_speed"));
         for field in ["dock_pins_main_only", "dock_places_main_only", "dock_start_main_only", "dock_autohide_keep_room",
-            "dock_preview_open_ms", "dock_preview_switch_ms", "dock_preview_near", "dock_preview_middle_close", "dock_middle_click_close",
+            "dock_preview_open_ms", "dock_preview_switch_ms", "dock_preview_near", "dock_preview_controls", "dock_preview_middle_close", "dock_middle_click_close",
             "dock_merge_left", "dock_side_tall", "dock_edge_gap", "dock_apps_left", "dock_left_centre_space", "dock_left_width",
             "dock_compact_when_thin", "dock_middle_low", "dock_labels", "dock_active_accent", "dock_text_color", "dock_lively",
             "dock_opacity", "dock_start_icon", "dock_search_radius", "dock_start_recommended", "dock_search_history", "dock_search_home", "dock_click_next_window",
