@@ -368,7 +368,7 @@ pub fn changes(old: &Prefs, new: &Prefs) -> Changes {
     Changes {
         desktop_only: old.desktop_only != new.desktop_only,
         reserve: old.reserve != new.reserve || old.keep_room != new.keep_room || old.position != new.position || old.edge_gap != new.edge_gap
-            || (cfg!(target_os = "linux") && old.window_titles != new.window_titles),
+            || (cfg!(target_os = "linux") && (old.window_titles != new.window_titles || old.low != new.low)),
         city: old.city != new.city || old.location != new.location,
         weather_unit: old.fahrenheit != new.fahrenheit,
         size: old.size != new.size || old.position != new.position || old.other_same != new.other_same || old.other_size != new.other_size,

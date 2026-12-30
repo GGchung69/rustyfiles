@@ -247,7 +247,7 @@ pub fn band_is_thin_on(_mon: MonId, cx: &App) -> bool {
     // Keep maximised content clear on compositors that omit window geometry. Changing the exclusive zone
     // on hover would also resize a maximised window under the pointer (#4875).
     if cfg!(target_os = "linux") {
-        return window_titles();
+        return window_titles() || cx.try_global::<Settings>().is_some_and(|s| s.dock_middle_low);
     }
     match cx.try_global::<ThinHost>() {
         Some(h) => h.enabled,

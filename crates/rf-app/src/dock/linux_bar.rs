@@ -40,7 +40,7 @@ impl Geo {
         let edge = prefs.position;
         let layers = linux::wayland();
         if prefs.reserve && prefs.maximized_backdrop.is_on() && !prefs.unified {
-            let depth = super::band_thickness_for(self.unit, self.side_unit, edge.is_vertical(), prefs.window_titles);
+            let depth = super::band_thickness_for(self.unit, self.side_unit, edge.is_vertical(), prefs.window_titles || prefs.low);
             let a = edge_axes(area, edge);
             let band = Rect::new(a.left, (a.bottom - depth).max(a.top), a.right, a.bottom);
             self.bar = Some(split(&mut self.placements, band, self.merged, edge, if layers { step } else { 1 }));
@@ -56,7 +56,7 @@ impl Geo {
 // No backdrop window is created or destroyed on Linux. A change to the
 // style alone must resize the three existing windows too (#4875).
 pub(super) fn layout_changed(old: &Prefs, new: &Prefs) -> bool {
-    let style = |p: &Prefs| (p.reserve && p.maximized_backdrop.is_on(), p.backdrop_always, p.hide_maximized, p.window_titles);
+    let style = |p: &Prefs| (p.reserve && p.maximized_backdrop.is_on(), p.backdrop_always, p.hide_maximized, p.window_titles, p.low);
     style(old) != style(new)
 }
 
@@ -146,6 +146,50 @@ mod tests {
         }
         assert!(super::super::changes(&solid, &titles).reserve);
         assert!(!super::super::changes(&solid, &solid).side);
+    }
+
+    #[test]
+    fn middle_low_uses_the_thin_bar_band_and_triggers_reserve() {
+        let base_settings = Settings {
+            dock_backdrop_always: true,
+            dock_maximized_backdrop: DockMaximizedBackdrop::MergeBar,
+            dock_reserve: true,
+            dock_middle_low: false,
+            ..Settings::default()
+        };
+        let tall = Prefs::of(&base_settings);
+        let low = Prefs::of(&Settings { dock_middle_low: true, ..base_settings });
+        assert!(super::super::changes(&tall, &low).reserve);
+        assert!(super::super::changes(&tall, &low).side);
+
+        let area = Rect::new(0, 0, 1920, 1080);
+        let make_geo = || {
+            let left = Rect::from_xywh(12, 1020, 260, 48);
+            let middle = Rect::from_xywh(800, 1020, 320, 48);
+            let right = Rect::from_xywh(1648, 1020, 260, 48);
+            Geo {
+                bar: None,
+                scale: 1.0,
+                unit: 1.0,
+                side_unit: 1.0,
+                islands: rf_win::dock::layout::Islands { left, middle, right },
+                placements: Placements {
+                    left: Placement { glass: left, window: left },
+                    middle: Placement { glass: middle, window: middle },
+                    right: Placement { glass: right, window: right },
+                },
+                growth_px: 0,
+                slack_px: 0,
+                merged: false,
+                area_width: 1920,
+            }
+        };
+
+        let tall_bar = make_geo().styled(&tall, area, area, DEFAULT_STEP).bar.unwrap().0;
+        let low_bar = make_geo().styled(&low, area, area, DEFAULT_STEP).bar.unwrap().0;
+        assert_eq!(tall_bar[0].height(), super::super::band_thickness_for(1.0, 1.0, false, false));
+        assert_eq!(low_bar[0].height(), super::super::band_thickness_for(1.0, 1.0, false, true));
+        assert_eq!(low_bar[0].height(), 56);
     }
 
     #[test]
