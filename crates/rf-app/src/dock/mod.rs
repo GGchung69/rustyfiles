@@ -125,6 +125,8 @@ mod tray_strip;
 mod tray_tip;
 // the weather's condition in words, and Settings' card for the weather from the PC's position
 pub(crate) mod weather_card;
+#[cfg(target_os = "linux")]
+mod linux_weather;
 mod weather_text;
 
 use futures::channel::mpsc::UnboundedReceiver;

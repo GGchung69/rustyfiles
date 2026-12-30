@@ -17,6 +17,7 @@ use rf_win::dock::monitors::{Content, Search};
 use rf_win::dock::panel as geo;
 use rf_win::dock::status_order;
 use rf_win::weather::{Observation, Outcome};
+#[cfg(not(target_os = "linux"))]
 use rf_win::weather_location::LocatedWeather;
 
 use super::backdrop::IslandGlass;
@@ -715,6 +716,9 @@ impl LeftIsland {
     /// The weather's source changed (or is set for the first time): the city, or the switch for the PC's position. With neither, no
     /// weather is shown and no request of any kind is made (Windows' location service is not asked either).
     pub fn set_weather_source(&mut self, city: &str, location: bool, cx: &mut Context<Self>) {
+        // A Windows profile can carry a location preference. Linux only
+        // uses the city the user entered (#4875).
+        let location = cfg!(windows) && location;
         let city = city.trim().to_string();
         if city == self.city && location == self.location && self.weather_gen != 0 {
             return;
@@ -730,7 +734,10 @@ impl LeftIsland {
         }
         let generation = self.weather_gen;
         cx.spawn(async move |this, cx| {
+            #[cfg(not(target_os = "linux"))]
             let mut feed = LocatedWeather::new(&city, location);
+            #[cfg(target_os = "linux")]
+            let mut feed = rf_win::weather::WeatherFeed::new(&city);
             let mut failures = 0u32;
             // when the reading on the screen was fetched (see `plan::keeps_last_reading`)
             let mut good_at: Option<Instant> = None;
@@ -744,7 +751,10 @@ impl LeftIsland {
                 let (back, outcome) = cx
                     .background_executor()
                     .spawn(async move {
+                        #[cfg(not(target_os = "linux"))]
                         let o = feed.poll();
+                        #[cfg(target_os = "linux")]
+                        let o = super::linux_weather::poll(&mut feed);
                         (feed, o)
                     })
                     .await;

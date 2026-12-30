@@ -37,6 +37,10 @@ the switch in Settings to stop future starts.
   apps island in Dock settings. Its window takes the same spot when open.
 - Enable app badges to see unread counts from applications that send
   Unity LauncherEntry updates. This works independently of the tray.
+- In **Start and search**, enter a city to see the weather on the main
+  screen. The dock sends the city name to Open-Meteo and uses the returned
+  coordinates to refresh the forecast. It never requests device location
+  on Linux. Leave the city blank to make no weather requests.
 - Click the clock for the calendar. Click the sound, network or battery
   indicator for the control centre. The available controls depend on your
   desktop. Sound uses PipeWire (`wpctl`) or PulseAudio (`pactl`). Brightness

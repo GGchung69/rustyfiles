@@ -202,7 +202,7 @@ pub static SUBS: [SubInfo; 60] = [
     #[cfg(not(target_os = "linux"))]
     s(Sub::DockLeft, Cat::Shell, L::PanelLeft, "Başlat ve arama", "Başlat menüsü, arama kutusu, Windows tuşu, hava durumu", true),
     #[cfg(target_os = "linux")]
-    s(Sub::DockLeft, Cat::Shell, L::PanelLeft, "Başlat ve arama", "Başlat menüsü, arama kutusu ve arama geçmişi", true),
+    s(Sub::DockLeft, Cat::Shell, L::PanelLeft, "Başlat ve arama", "Başlat menüsü, arama kutusu, arama geçmişi ve hava durumu", true),
     #[cfg(not(target_os = "linux"))]
     s(Sub::DockMiddle, Cat::Shell, L::LayoutGrid, "Uygulamalar", "Çalışan ve sabitlenmiş uygulamalar, önizlemeler, HyperIsland", true),
     #[cfg(target_os = "linux")]

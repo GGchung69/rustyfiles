@@ -11614,8 +11614,10 @@ mod search_tests {
             let s = Settings { dock_enabled: true, ..Default::default() };
             let titles: Vec<String> = noted_on_the_dock_page(&s, &p).into_iter().map(|f| f.title).collect();
             if cfg!(target_os = "linux") {
-                // Linux has neither the weather provider nor Windows location permissions.
-                assert!(!titles.iter().any(|t| t == "Hava durumu şehri" || t == "Konumumu kullan"));
+                // Linux offers city weather and units without location permissions (#4875).
+                let city = titles.iter().position(|t| t == "Hava durumu şehri").expect("the city row");
+                assert_eq!(titles.get(city + 1).map(String::as_str), Some("Fahrenheit kullan"));
+                assert!(!titles.iter().any(|t| t == "Konumumu kullan"));
                 for entry in crate::dock_page::entries() {
                     assert!(titles.iter().any(|t| t == entry.title), "missing {}", entry.field);
                 }

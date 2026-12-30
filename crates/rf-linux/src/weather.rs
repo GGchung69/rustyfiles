@@ -6,8 +6,8 @@
 //! position is `weather_location.rs`). NO REQUEST IS MADE while the city is
 //! empty (not even a failed one): [`WeatherFeed::refresh`] returns before it touches the network.
 //!
-//! The HTTP is Windows' own (WinHTTP, through the `windows` crate), with timeouts. Everything here blocks: call it from a worker
-//! thread, not the UI thread. Parsing and the weather-code mapping are pure and tested with canned answers.
+//! The Linux dock supplies its HTTP client to `WeatherFeed::refresh_with`
+//! on a worker. Parsing and the weather-code mapping are pure.
 
 use std::time::Duration;
 
@@ -18,7 +18,7 @@ pub const REFRESH_EVERY: Duration = Duration::from_secs(30 * 60);
 /// One request's limit for connecting, sending and receiving, each.
 pub const TIMEOUT_MS: u32 = 8_000;
 /// An answer bigger than this is not an Open-Meteo answer.
-const MAX_BODY: usize = 256 * 1024;
+pub const MAX_BODY: usize = 256 * 1024;
 
 const GEOCODING: &str = "https://geocoding-api.open-meteo.com/v1/search";
 const FORECAST: &str = "https://api.open-meteo.com/v1/forecast";

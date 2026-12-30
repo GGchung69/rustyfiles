@@ -199,6 +199,7 @@ pub(crate) fn entries() -> Vec<Entry> {
             | "dock_labels" | "dock_text_color" | "dock_active_accent" | "dock_lively" | "dock_opacity"
             | "dock_start_size" | "dock_start_app_overview" | "dock_search"
             | "dock_start_icon" | "dock_start_recommended" | "dock_search_history" | "dock_search_home" | "dock_search_radius"
+            | "dock_weather_city" | "dock_weather_colors"
             | "dock_attention_bounce" | "dock_app_badges" | "dock_pins_left" | "dock_recent_apps" | "dock_ignored_apps"
             | "dock_hover_previews" | "dock_preview_size" | "dock_preview_close_ms"
             | "dock_preview_open_ms" | "dock_preview_switch_ms" | "dock_preview_near" | "dock_preview_controls" | "dock_preview_middle_close" | "dock_middle_click_close" | "dock_click_next_window"
@@ -214,6 +215,12 @@ pub(crate) fn entries() -> Vec<Entry> {
             || (monitor && e.field == "dock_show_task_manager")
             || (desktop && e.field == "dock_show_desktop"));
         for row in &mut all {
+            if row.field == "dock_all_monitors" {
+                row.desc = Some(t!("Dock'u tüm ekranlarda gösterir. Hava durumu, tepsi simgeleri, ağ ve ses düğmeleri ana ekranda kalır."));
+            }
+            if row.field == "dock_active_accent" {
+                row.desc = Some(t!("Etkin uygulamanın simgesinin altındaki çizgi için vurgu rengini kullanır."));
+            }
             if row.field == "dock_backdrop_always" {
                 row.desc = Some(t!("Adaları ayrı ayrı, birleşik veya ekran boyunca tek çubuk olarak gösterin. Çubuk için ekranda yer ayrılır."));
             }
@@ -1975,7 +1982,7 @@ fn row_state(e: &Entry, s: &Settings, shell_holds_dock: bool) -> RowState {
 fn row(p: &Palette, s: &Settings, e: &Entry, slider: Option<AnyElement>, shell_holds_dock: bool, changes: &Changes) -> AnyElement {
     let state = row_state(e, s, shell_holds_dock);
     let desc: Option<String> = match e.control {
-        Control::City(get, _) => Some(city_line(get(s), s.dock_weather_location)),
+        Control::City(get, _) => Some(city_line(get(s), cfg!(windows) && s.dock_weather_location)),
         Control::Apps(get, _) => Some(get(s).trim().to_string()).filter(|v| !v.is_empty()),
         Control::Calendar(get, _) => {
             let feeds = crate::dock::cal_feed::parse_urls(get(s)).len();
@@ -3569,12 +3576,12 @@ mod tests {
         let all: Vec<Entry> = all.into_iter().filter(dock_pages).collect();
         // (+ "What the Dock takes over": its heading and its card under the one switch, M28; + the card of the icons' menu rows;
         // + the Glass section's line under its heading)
-        // Linux has separate control centre and status cards, even when the dock is off.
-        let extras = if cfg!(windows) { 2 + crate::dock::weather_card::cards(&p, &s).len() + 3 + 1 } else { 2 * usize::from(cfg!(target_os = "linux")) };
+        // Linux has separate temperature unit, control centre and status cards, even when the dock is off.
+        let extras = if cfg!(windows) { 2 + crate::dock::weather_card::cards(&p, &s).len() + 3 + 1 } else { 3 * usize::from(cfg!(target_os = "linux")) };
         let ungrouped = 1 + sections + all.len() + extras;
         assert_eq!(page(&p, &s, None, None, None).len(), ungrouped, "every entry is a row of its own: the style is no longer drawn inside the backdrop's card");
         let off = Settings { dock_enabled: false, ..Default::default() };
-        let off_extras = if cfg!(windows) { 2 + crate::dock::weather_card::cards(&p, &off).len() + 3 + 1 } else { 2 * usize::from(cfg!(target_os = "linux")) };
+        let off_extras = if cfg!(windows) { 2 + crate::dock::weather_card::cards(&p, &off).len() + 3 + 1 } else { 3 * usize::from(cfg!(target_os = "linux")) };
         assert_eq!(page(&p, &off, None, None, None).len(), 1 + sections + all.len() + off_extras);
     }
 
@@ -3608,6 +3615,7 @@ mod tests {
             "dock_merge_left", "dock_side_tall", "dock_edge_gap", "dock_apps_left", "dock_left_centre_space", "dock_left_width",
             "dock_compact_when_thin", "dock_middle_low", "dock_labels", "dock_active_accent", "dock_text_color", "dock_lively",
             "dock_opacity", "dock_start_icon", "dock_search_radius", "dock_start_recommended", "dock_search_history", "dock_search_home", "dock_click_next_window",
+            "dock_weather_city", "dock_weather_colors",
             "dock_attention_bounce", "dock_app_badges", "dock_pins_left", "dock_recent_apps", "dock_ignored_apps", "dock_panel_radius", "dock_start_grow",
             "dock_backdrop_always", "dock_window_titles", "dock_window_title_size", "dock_bar_app_theme"]
         {
