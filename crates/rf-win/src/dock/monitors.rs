@@ -31,7 +31,7 @@ pub struct Display {
 }
 
 /// Replaces the cached display list with what the app reported from the desktop (name, whole rectangle, work area, primary).
-/// Each display's handle is 1 for the primary and counts up for the others; the stage 1 dock only lays out the primary monitor.
+/// Each display's handle is 1 for the primary and counts up for the others. The name identifies its GPUI output (#4875).
 #[cfg(not(windows))]
 pub fn set_displays(displays: Vec<(String, Rect, Rect, bool)>) {
     let mut next = 2isize;

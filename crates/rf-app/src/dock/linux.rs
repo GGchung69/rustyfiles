@@ -134,8 +134,15 @@ pub(super) fn display_name(display: &dyn gpui::PlatformDisplay) -> String {
 
 pub(super) fn display_for(name: Option<&str>, cx: &App) -> Option<DisplayId> {
     let monitors = rf_win::dock::monitors::displays();
+    let outputs = cx.displays().into_iter().map(|d| (display_name(d.as_ref()), d.id()));
+    island_display(name, &monitors, outputs)
+}
+
+// KWin can place both sets of islands on the same screen without a target. Match the output by name even
+// when two screens have the same size and the primary is listed last (#4875).
+fn island_display(name: Option<&str>, monitors: &[rf_win::dock::monitors::Display], mut outputs: impl Iterator<Item = (String, DisplayId)>) -> Option<DisplayId> {
     let name = name.or_else(|| monitors.iter().find(|m| m.primary).map(|m| m.name.as_str()))?;
-    cx.displays().into_iter().find(|d| display_name(d.as_ref()) == name).map(|d| d.id())
+    outputs.find_map(|(n, id)| (n == name).then_some(id))
 }
 
 pub(super) fn rect_of(b: Bounds<Pixels>) -> Rect {
@@ -560,6 +567,22 @@ pub(super) fn closed(id: gpui::WindowId, cx: &mut App) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn each_island_uses_its_own_output_even_when_the_primary_is_listed_last() {
+        use rf_win::dock::{MonitorInfo, monitors::Display};
+        let r = Rect::new(0, 0, 1360, 880);
+        let info = |handle| MonitorInfo { handle, rect: r, work: r, dpi: 96 };
+        let displays = [
+            Display { name: "wayland-second".into(), info: info(2), primary: false },
+            Display { name: "wayland-home".into(), info: info(1), primary: true },
+        ];
+        let outputs = || [("wayland-home".into(), DisplayId::new(19)), ("wayland-second".into(), DisplayId::new(37))].into_iter();
+        assert_eq!(island_display(None, &displays, outputs()), Some(DisplayId::new(19)));
+        assert_eq!(island_display(Some("wayland-second"), &displays, outputs()), Some(DisplayId::new(37)));
+        assert_eq!(island_display(Some("wayland-unplugged"), &displays, outputs()), None);
+        assert_eq!(island_display(None, &[], outputs()), None);
+    }
 
     #[test]
     fn a_shortcut_follows_the_foreground_output_or_keeps_the_active_dock() {

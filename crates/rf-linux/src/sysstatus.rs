@@ -593,6 +593,7 @@ pub mod audio {
             assert_eq!(step_towards(0.5, 0.49, 5), 0.25);
             assert_eq!(step_towards(0.5, 0.51, 5), 0.75);
             assert_eq!(step_towards(0.5, 0.5, 5), 0.5);
+            assert_eq!(step_towards(1.0, 1.02, 5), 1.0);
         }
 
         #[test]
