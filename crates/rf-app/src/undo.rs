@@ -139,6 +139,7 @@ impl History {
     fn publish(&mut self, op: Option<UndoOp>) {
         let action = self.pending.take();
         let drives = std::mem::take(&mut self.begun);
+        let born = std::mem::take(&mut self.begun_born);
         let Some(mut op) = op else { return };
         match action {
             Some(Replay::Undo) => {
@@ -153,7 +154,7 @@ impl History {
                     }
                     _ => {}
                 }
-                self.redo.push(Entry { op, drives, born: Born(None) });
+                self.redo.push(Entry { op, drives, born });
             }
             Some(Replay::Redo) => self.push_undo(Entry { op, drives, born: Born(None) }),
             _ => {}
@@ -203,6 +204,14 @@ impl History {
 struct Born(Option<Arc<OnceLock<HashMap<PathBuf, SystemTime>>>>);
 
 impl Born {
+    /// The restore worker can read the dates now, before a question about another item gives a replacement time to arrive.
+    fn restored(paths: &[PathBuf]) -> Born {
+        if !cfg!(windows) || paths.is_empty() {
+            return Born(None);
+        }
+        Born(Some(Arc::new(created_dates(paths).into())))
+    }
+
     /// Read on a thread of its own, from the lists of the folders.
     fn of(op: &UndoOp) -> Born {
         // (on Linux most editors save by putting a new file in the place of the old one, which gives it a new date)
@@ -739,6 +748,39 @@ mod tests {
         h.begin(Replay::Redo).unwrap();
         h.finish(Vec::new());
         assert!(h.begin(Replay::Undo).is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn redo_delete_leaves_a_replacement_alone_after_a_successful_restore() {
+        use std::os::windows::fs::FileTimesExt;
+        let dir = std::env::temp_dir().join(format!("rf-redo-delete-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let (one, two) = (dir.join("one.txt"), dir.join("two.txt"));
+        let pairs = vec![(one.clone(), dir.join("$RA")), (two.clone(), dir.join("$RB"))];
+        let mut h = History::default();
+        h.push(UndoOp::Recycled { pairs: pairs.clone() });
+        h.begin(Replay::Undo).unwrap();
+        std::fs::write(&one, "restored").unwrap();
+        std::fs::write(&two, "restored").unwrap();
+        h.begun_born = super::Born::restored(&[one.clone(), two.clone()]);
+        h.finish(pairs);
+
+        std::fs::rename(&one, dir.join("old.txt")).unwrap();
+        std::fs::write(&one, "different").unwrap();
+        // Windows can give a new file the creation date of the one that just left.
+        let later = super::SystemTime::now() + super::Duration::from_secs(60);
+        std::fs::File::options().write(true).open(&one).unwrap().set_times(std::fs::FileTimes::new().set_created(later)).unwrap();
+        std::fs::write(&two, "edited").unwrap();
+        let Some(UndoOp::Recycled { pairs }) = h.begin(Replay::Redo) else { panic!() };
+        let mut paths = pairs.into_iter().map(|(orig, _)| orig).collect();
+        assert!(h.begun_born.leave_others(&mut paths, None).unwrap().contains("one.txt"));
+        assert_eq!(paths, vec![two.clone()]);
+        let again = (two, dir.join("$RC"));
+        h.finish(vec![again.clone()]);
+        let Some(UndoOp::Recycled { pairs }) = h.begin(Replay::Undo) else { panic!() };
+        assert_eq!(pairs, vec![again]);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -1302,10 +1344,10 @@ fn replay_flatten(title: &str, dir: PathBuf, mut rec: crate::ops::Flattened, und
 }
 
 /// Check before delete_ex releases folders or removes their pins. A new folder with the same name may now have files of its own.
-fn undo_create(mut paths: Vec<PathBuf>, cx: &mut App) {
+fn recycle_again(mut paths: Vec<PathBuf>, history: DeleteHistory, cx: &mut App) {
     let born = std::mem::take(&mut HISTORY.lock().begun_born);
     if born.0.is_none() {
-        return crate::status_center::delete_ex(cx, paths, false, DeleteHistory::Ignore);
+        return crate::status_center::delete_ex(cx, paths, false, history);
     }
     cx.spawn(async move |cx| {
         let (paths, others) = cx.background_executor().spawn(async move {
@@ -1314,11 +1356,15 @@ fn undo_create(mut paths: Vec<PathBuf>, cx: &mut App) {
         }).await;
         cx.update(|cx| {
             if let Some(why) = others {
-                let title = format!("{}: {}", t!("Geri al"), t!("Oluşturma"));
+                let title = if matches!(history, DeleteHistory::Redo(_)) {
+                    format!("{}: {}", t!("Yinele"), t!("Silme"))
+                } else {
+                    format!("{}: {}", t!("Geri al"), t!("Oluşturma"))
+                };
                 crate::status_center::start_with(cx, title, move |_| Err(anyhow::anyhow!(why)), None);
             }
             if !paths.is_empty() {
-                crate::status_center::delete_ex(cx, paths, false, DeleteHistory::Ignore);
+                crate::status_center::delete_ex(cx, paths, false, history);
             }
         });
     })
@@ -1329,8 +1375,8 @@ fn undo_op(op: UndoOp, cx: &mut App) {
     match op {
         UndoOp::RenamedAll { dir, pairs } => rename_batch(t!("Geri alınıyor: yeniden adlandırma →"), dir, reversed(&pairs), cx),
         UndoOp::Renamed { from, to } => rename_one(t!("Geri alınıyor: yeniden adlandırma →"), to, from, cx),
-        UndoOp::Created { path } => undo_create(vec![path], cx),
-        UndoOp::CreatedAll { paths } => undo_create(paths, cx),
+        UndoOp::Created { path } => recycle_again(vec![path], DeleteHistory::Ignore, cx),
+        UndoOp::CreatedAll { paths } => recycle_again(paths, DeleteHistory::Ignore, cx),
         UndoOp::Transferred { kind: Transfer::Copy, pairs } => {
             let made = pairs.iter().map(|(_, dst)| dst.clone()).collect();
             let all = Transferring::new(Transfer::Copy, true);
@@ -1350,7 +1396,10 @@ fn undo_op(op: UndoOp, cx: &mut App) {
                 // The shell can skip or rename a conflict without reporting the destination.
                 // Never redo a delete against the unrelated file occupying its old name.
                 let restored = !r.done.is_empty();
-                *came.lock() = r.done.iter().map(|(orig, _)| orig.clone()).collect();
+                let paths: Vec<_> = r.done.iter().map(|(orig, _)| orig.clone()).collect();
+                let born = Born::restored(&paths);
+                HISTORY.lock().begun_born = born;
+                *came.lock() = paths;
                 replay.moved(r.done);
                 // an item whose old place is taken goes to the shell's restore, which asks what to do
                 if !r.taken.is_empty() {
@@ -1388,7 +1437,7 @@ fn redo_op(op: UndoOp, cx: &mut App) {
         // (under the names they had there: asked again, another answer would leave this record naming an item that is not there)
         UndoOp::Transferred { kind, pairs } => transfer_again(kind, pairs, false, cx),
         UndoOp::Recycled { pairs } => {
-            crate::status_center::delete_ex(cx, pairs.into_iter().map(|(orig, _)| orig).collect(), false, DeleteHistory::Redo(RecycleReplay::default()))
+            recycle_again(pairs.into_iter().map(|(orig, _)| orig).collect(), DeleteHistory::Redo(RecycleReplay::default()), cx)
         }
         UndoOp::Flattened { dir, rec } => replay_flatten(t!("Yineleniyor: düzleştirme →"), dir, rec, false, cx),
         UndoOp::Organized { rec } => crate::organizer::redo_run(rec, cx),

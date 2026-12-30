@@ -43,7 +43,7 @@
       "license": "MIT",
       "by": "rustyfiles",
       "source": "https://github.com/gelenmedya/hyperdrive",
-      "icon": "https://rclone.org/img/rclone-120x120.png",
+      "icon": "https://raw.githubusercontent.com/rclone/rclone/v1.76.1/graphics/logo/logo_symbol/logo_symbol_color_256px.png",
       "summary": "Browse cloud folders and transfer files with Google Drive, OneDrive, Dropbox and other providers, through rclone.",
       "description": "hyperdrive is rustyfiles' cloud add-on; it runs rclone (MIT, by Nick Craig-Wood and the rclone contributors), downloaded from rclone.org. Open cloud folders in tabs and follow transfers in the Status Center. Removing hyperdrive keeps your accounts in the separate rclone configuration.",
       "usage": "After installation, turn on Show hyperdrive accounts here. Add an account, then select it in the sidebar.",

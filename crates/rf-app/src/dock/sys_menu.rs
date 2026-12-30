@@ -38,6 +38,10 @@ const PAD: f32 = 6.0;
 /// How often an open menu looks at the foreground and the mouse (the same as the dock's other menus).
 const WATCH_EVERY: Duration = Duration::from_millis(50);
 
+/// Explorer's Run dialog, for when ours can't be opened.
+#[cfg(windows)]
+const RUN_DIALOG: &str = "shell:::{2559a1f3-21d7-11d4-bdaf-00c04f60b9f0}";
+
 /// What a row does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Act {
@@ -52,6 +56,8 @@ pub enum Act {
     /// The same terminal with administrator rights (Windows shows its consent prompt: the user asked with this click).
     TerminalAdmin,
     TaskManager,
+    /// Windows' Run dialog, opened by us as Win+R is: Explorer's own came up behind a maximized window (issue 3200).
+    Run,
     /// rustyfiles' own Settings window.
     OwnSettings,
     /// A rustyfiles window.
@@ -95,9 +101,16 @@ pub fn rows() -> Vec<Row> {
         r(t!("rustyfiles ayarları"), L::Settings2, Act::OwnSettings, 1),
         r(t!("Dosya yöneticisi"), L::Folder, Act::Files, 2),
         // (the shell's own Run dialog)
-        r(t!("Çalıştır"), L::Play, Act::Open("shell:::{2559a1f3-21d7-11d4-bdaf-00c04f60b9f0}"), 2),
+        r(t!("Çalıştır"), L::Play, Act::Run, 2),
         r(t!("Güç"), L::Power, Act::Power, 3),
     ]
+}
+
+fn visible_rows() -> Vec<Row> {
+    let rows = rows();
+    #[cfg(target_os = "linux")]
+    let rows = rows.into_iter().filter(|r| r.act != Act::Run).collect();
+    rows
 }
 
 /// The row Windows' own Win+X menu reaches with this letter (its English access keys, which people type blind: Win+X, U, U shuts
@@ -117,7 +130,7 @@ fn letter_act(key: &str) -> Option<Act> {
         "t" => Act::TaskManager,
         "n" => Act::Uri("ms-settings:"),
         "e" => Act::Files,
-        "r" => Act::Open("shell:::{2559a1f3-21d7-11d4-bdaf-00c04f60b9f0}"),
+        "r" => Act::Run,
         "u" => Act::Power,
         _ => return None,
     })
@@ -465,7 +478,7 @@ impl MenuView {
             anim: None,
             focus: cx.focus_handle(),
             scroll: ScrollHandle::new(),
-            rows: rows(),
+            rows: visible_rows(),
             hot: 0,
             power: PowerMenu::Closed,
             power_items: Vec::new(),
@@ -478,7 +491,7 @@ impl MenuView {
 
     fn on_open(&mut self, island: Rc<RefCell<IslandGlass>>, cx: &mut Context<Self>) {
         self.island = island;
-        self.rows = rows();
+        self.rows = visible_rows();
         self.hot = 0;
         self.power = PowerMenu::Closed;
         self.power_items.clear();
@@ -633,6 +646,16 @@ impl MenuView {
                     }).detach();
                 } else {
                     super::actions::open_task_manager();
+                }
+                self.finish_chosen(cx);
+            }
+            Act::Run => {
+                #[cfg(windows)]
+                {
+                    rf_win::look::win::allow_any_foreground();
+                    if !rf_win::shell::open_run_dialog() {
+                        Self::open_in_shell(PathBuf::from(RUN_DIALOG));
+                    }
                 }
                 self.finish_chosen(cx);
             }
@@ -966,6 +989,12 @@ mod tests {
     use super::{Act, PAD, SEPARATOR_H, height, letter_act, letter_power, rows, scroll_child_index, step_index};
     use rf_win::dock::power::Action as PowerAction;
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_windows_run_dialog_is_not_offered_on_linux() {
+        assert!(super::visible_rows().iter().all(|r| r.act != Act::Run));
+    }
+
     #[test]
     fn windows_access_keys_reach_their_rows_and_u_u_shuts_down() {
         let acts: Vec<Act> = rows().iter().map(|r| r.act).collect();
@@ -990,7 +1019,7 @@ mod tests {
         let rows = rows();
         // (the labels are looked up in the display language of the moment: compare what does not depend on it)
         let acts: Vec<Act> = rows.iter().map(|r| r.act).collect();
-        for want in [Act::Open("devmgmt.msc"), Act::Open("diskmgmt.msc"), Act::Open("compmgmt.msc"), Act::Open("eventvwr.msc"), Act::Open("ncpa.cpl"), Act::Uri("ms-settings:appsfeatures"), Act::Uri("ms-settings:"), Act::TaskManager, Act::Terminal, Act::TerminalAdmin, Act::OwnSettings, Act::Files, Act::Power] {
+        for want in [Act::Open("devmgmt.msc"), Act::Open("diskmgmt.msc"), Act::Open("compmgmt.msc"), Act::Open("eventvwr.msc"), Act::Open("ncpa.cpl"), Act::Uri("ms-settings:appsfeatures"), Act::Uri("ms-settings:"), Act::TaskManager, Act::Run, Act::Terminal, Act::TerminalAdmin, Act::OwnSettings, Act::Files, Act::Power] {
             assert!(acts.contains(&want), "{want:?}");
         }
         for (i, a) in acts.iter().enumerate() {
