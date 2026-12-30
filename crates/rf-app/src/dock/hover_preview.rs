@@ -560,22 +560,27 @@ fn hide_begin(cx: &mut App) -> Option<(WindowHandle<PreviewView>, isize)> {
     h.shown = false;
     h.generation += 1;
     h.looker = None;
-    // Mapping the preview can briefly send a leave even when the pointer
-    // stayed on the icon. Clear the old hit only once the preview closes,
-    // and only if the pointer really left its island (#4875).
     #[cfg(target_os = "linux")]
-    if let Some(source) = h.info.as_ref().map(|i| i.glass.borrow().hwnd())
+    clear_source_hit(cx);
+    Some((handle, hwnd))
+}
+
+// Mapping a preview can briefly send a leave while the pointer is still
+// on the icon. Wait for a real entry into the card or for it to close.
+// Otherwise GPUI can miss the return straight to the same icon (#4875).
+#[cfg(target_os = "linux")]
+fn clear_source_hit(cx: &mut App) {
+    if let Some(source) = cx.global::<PreviewHost>().info.as_ref().map(|i| i.glass.borrow().hwnd())
         && let Some((island, _)) = [host::Kind::Middle, host::Kind::Left].into_iter()
             .filter_map(|kind| host::island_window_on(host::active(cx), kind, cx))
             .find(|&(_, hwnd)| hwnd == source)
     {
         let _ = island.update(cx, |_, w, cx| {
-            if !w.is_window_hovered() && !cx.has_active_drag() {
+            if !w.is_window_hovered() && w.mouse_position().x >= px(0.) && !cx.has_active_drag() {
                 super::linux::clear_pointer(w, cx);
             }
         });
     }
-    Some((handle, hwnd))
 }
 
 fn start_looking(generation: u64, cx: &mut App) {
@@ -620,6 +625,7 @@ fn look_once(generation: u64, cx: &mut App) -> bool {
         let over_preview = handle.is_some_and(|w| w.update(cx, |_, w, _| w.is_window_hovered()).unwrap_or(false));
         let over_apps = super::linux::hovering(host::Kind::Middle, cx) || super::linux::hovering(host::Kind::Left, cx);
         if !over_apps {
+            if over_preview { clear_source_hit(cx); }
             feed(Input::Icon(None), cx);
         }
         feed(Input::Preview(over_preview), cx);
