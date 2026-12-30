@@ -76,6 +76,7 @@ pub fn notification_center_steps_for_build(build: u32) -> Vec<KeyStep> {
 
 /// Sends the steps in one `SendInput` call. Whether all of them were accepted (a window of a higher integrity level can block the
 /// input; then nothing was sent).
+#[cfg(windows)]
 pub fn send(steps: &[KeyStep]) -> bool {
     use windows::Win32::UI::Input::KeyboardAndMouse::{INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, SendInput, VIRTUAL_KEY};
     if steps.is_empty() || !is_balanced(steps) {
@@ -93,6 +94,16 @@ pub fn send(steps: &[KeyStep]) -> bool {
         })
         .collect();
     unsafe { SendInput(&inputs, size_of::<INPUT>() as i32) as usize == inputs.len() }
+}
+
+/// Sends the steps. On Linux nothing is sent yet: false.
+#[cfg(not(windows))]
+pub fn send(steps: &[KeyStep]) -> bool {
+    if steps.is_empty() || !is_balanced(steps) {
+        return false;
+    }
+    log::debug!("dock: sending key chords is not supported on Linux yet");
+    false
 }
 
 /// The user clicked the Windows logo: open the Start menu.

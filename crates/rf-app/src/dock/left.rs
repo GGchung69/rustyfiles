@@ -683,12 +683,15 @@ impl LeftIsland {
         // island is squeezed: issue 3072)
         super::host::set_left_pins(self.mon, self.pins_n, cx);
         self.sync_room(cx);
-        let wanted = self.wanted_length(cx);
-        if let Some(w) = width_to_report(self.reported, wanted) {
+        if let Some(w) = self.pending_width(cx) {
             // (the host has no dock for this island yet while it is made: a width it did not take is asked for again, issue 2192)
             let taken = super::host::set_width(self.mon, Kind::Left, w, cx);
             self.reported = plan::remembered_width(self.reported, w, taken);
         }
+    }
+
+    fn pending_width(&self, cx: &App) -> Option<f32> {
+        width_to_report(self.reported, super::host::left_width_on(self.mon, cx), self.wanted_length(cx))
     }
 
     /// The host's layout may have changed what this island holds (the search field or a button, by the monitor's width): true when it
@@ -780,9 +783,10 @@ fn field_lift(icon: f32) -> f32 {
     (icon - plan::SEARCH_H) * 0.5
 }
 
-/// The width (logical px) to tell the host, if any: the content's width when it differs from the one told last.
-fn width_to_report(reported: f32, wanted: f32) -> Option<f32> {
-    ((wanted - reported).abs() > 0.5).then_some(wanted)
+/// On the first move from the right edge to the bottom, the island may still remember
+/// the field width it guessed before the host opened it at button width (#4875, #2192).
+fn width_to_report(reported: f32, placed: Option<f32>, wanted: f32) -> Option<f32> {
+    ((wanted - placed.unwrap_or(reported)).abs() > 0.5).then_some(wanted)
 }
 
 /// Natural colour for each weather icon (warm golden sun, luminous lunar moon, cool rain/snow),
@@ -912,7 +916,7 @@ impl LeftIsland {
     fn sync_custom_icon(&mut self, path: &str, px_size: u32, cx: &mut Context<Self>) {
         let trimmed = path.trim();
         let is_svg = std::path::Path::new(trimmed).extension().is_some_and(|e| e.eq_ignore_ascii_case("svg"));
-        let key_px = if is_svg { px_size.clamp(24, 256) } else { 0 };
+        let key_px = if is_svg || (cfg!(target_os = "linux") && trimmed.is_empty()) { px_size.clamp(24, 256) } else { 0 };
         if self.custom_icon_key.0 == trimmed && self.custom_icon_key.1 == key_px {
             return;
         }
@@ -920,7 +924,7 @@ impl LeftIsland {
         self.custom_icon_key = (trimmed.to_string(), key_px);
         self.custom_icon_gen = self.custom_icon_gen.wrapping_add(1);
         let seq = self.custom_icon_gen;
-        if trimmed.is_empty() {
+        if trimmed.is_empty() && !cfg!(target_os = "linux") {
             self.custom_icon = None;
             return;
         }
@@ -930,7 +934,15 @@ impl LeftIsland {
         let path_owned = trimmed.to_string();
         let decode_px = px_size.clamp(24, 256);
         cx.spawn(async move |this, cx| {
-            let media = cx.background_executor().spawn(async move { start_button::load_custom_icon_media(&path_owned, decode_px) }).await;
+            let media = cx.background_executor().spawn(async move {
+                #[cfg(target_os = "linux")]
+                if path_owned.is_empty() {
+                    let image = crate::brand::small_logo_image(decode_px)?;
+                    let frame = start_button::CustomIconFrame { image, delay_ms: 0 };
+                    return Some(start_button::CustomIcon { frames: vec![frame].into(), total_ms: 0 });
+                }
+                start_button::load_custom_icon_media(&path_owned, decode_px)
+            }).await;
             let _ = this.update(cx, |me, cx| {
                 if me.custom_icon_gen == seq {
                     me.custom_icon = media;
@@ -950,6 +962,8 @@ impl Render for LeftIsland {
         // only the island whose Start panel is open shows what is typed in it (the others keep their word)
         let typed = (super::host::active(cx) == self.mon).then(|| super::panel::typed_text(cx)).flatten();
         let (pal, fallback) = super::host::frame_palette(&self.glass, window);
+        #[cfg(target_os = "linux")]
+        let fallback = fallback && super::host::bar_part(self.mon, super::host::Kind::Left, cx).is_none();
         // (while this row stands on the Start panel's grown glass it takes the panel's tone, not its own; issue 4160)
         let pal = if super::grow_host::island_fade(self.mon, Kind::Left, cx).is_some() { super::panel::palette(cx) } else { pal };
         let pressed = pal.pressed_fill().hsla();
@@ -967,8 +981,7 @@ impl Render for LeftIsland {
         }
         // a layout that changed the display's room (a monitor, a size) may take the condition line away or give it back: the width is
         // reported again from a task, never from inside this render
-        if self.sync_room(cx) | self.sync_content(cx)
-            || super::host::left_width_on(self.mon, cx).and_then(|w| width_to_report(w, self.wanted_length(cx))).is_some() {
+        if self.sync_room(cx) | self.sync_content(cx) || self.pending_width(cx).is_some() {
             cx.spawn(async move |this, cx| {
                 let _ = this.update(cx, |me, cx| me.report_width(cx));
             })
@@ -1072,7 +1085,15 @@ impl Render for LeftIsland {
             .cursor_pointer()
             .child(div().relative().flex_shrink_0().size(px(logo_size * k)).flex().items_center().justify_center().child(logo_el))
             .child(canvas(|_, _, _| (), move |bounds, _, window, _| pointer_probe(me, bounds, window)).absolute().top_0().left_0().size_full())
-            .on_mouse_down(MouseButton::Left, cx.listener(|me, _, _, cx| me.logo_press(cx)))
+            .on_mouse_down(MouseButton::Left, cx.listener(move |me, _, _, cx| {
+                me.logo_press(cx);
+                #[cfg(target_os = "linux")]
+                if super::linux::wayland() {
+                    // Open with the button serial still valid and after the island update
+                    // ends. Closing Start also updates this island.
+                    cx.defer(move |cx| press_start(mon, cx));
+                }
+            }))
             // A right click opens the Start button's own menu of system tools in a standalone pop-up window (issue 156).
             .on_mouse_up(MouseButton::Right, move |ev: &MouseUpEvent, _, cx| {
                 // Shift+Right-click anywhere on the island opens the dock's own menu instead of Start's.
@@ -1087,6 +1108,10 @@ impl Render for LeftIsland {
             // the user's click is the only thing that ever sends the Windows key (and only when our own Start is switched off);
             // right-clicking the logo opens `sys_menu` above, so ignore non-left clicks here (issue 3470)
             .on_click(move |ev, _, cx| {
+                #[cfg(target_os = "linux")]
+                if super::linux::wayland() && matches!(ev, ClickEvent::Mouse(_)) {
+                    return;
+                }
                 if is_left_click(ev) {
                     press_start(mon, cx);
                 }
@@ -1140,15 +1165,23 @@ impl Render for LeftIsland {
                 })
             })
             .when(!field_hidden, |d| {
-                d.on_click(move |ev, _, cx| {
-                    if !is_left_click(ev) {
-                        return;
-                    }
+                let search = move |cx: &mut App| {
                     // (HyperSearch when the setting says so: issue 41)
                     if own_start(cx) && !cx.global::<crate::settings::Settings>().dock_search_hypersearch {
                         super::panel::toggle_search_on(mon, cx);
                     } else {
                         super::actions::open_quick_search();
+                    }
+                };
+                #[cfg(target_os = "linux")]
+                let d = d.when(super::linux::wayland(), |d| d.on_mouse_down(MouseButton::Left, move |_, _, cx| search(cx)));
+                d.on_click(move |ev, _, cx| {
+                    #[cfg(target_os = "linux")]
+                    if super::linux::wayland() && matches!(ev, ClickEvent::Mouse(_)) {
+                        return;
+                    }
+                    if is_left_click(ev) {
+                        search(cx);
                     }
                 })
                 // The search pill is a button (not a text input while Start is closed), so right-clicking it offers an easy
@@ -1436,9 +1469,18 @@ mod tests {
     /// as it is and nothing of the panel stands under the island's window any more (the gear and the power button moved to the header).
     #[test]
     fn the_islands_width_is_told_when_it_changes_by_half_a_pixel_or_more() {
-        assert_eq!(width_to_report(330.0, 372.0), Some(372.0));
-        assert_eq!(width_to_report(330.0, 330.2), None, "a change below half a pixel is no change");
-        assert_eq!(width_to_report(372.0, 330.0), Some(330.0));
+        assert_eq!(width_to_report(330.0, None, 372.0), Some(372.0));
+        assert_eq!(width_to_report(330.0, None, 330.2), None, "a change below half a pixel is no change");
+        assert_eq!(width_to_report(372.0, None, 330.0), Some(330.0));
+    }
+
+    #[test]
+    fn moving_from_the_right_edge_restores_the_whole_search_field() {
+        let (button, field) = (88.0, 276.0);
+        assert_eq!(width_to_report(field, Some(button), field), Some(field));
+        assert_eq!(width_to_report(field, Some(button), button), None);
+        assert_eq!(width_to_report(button, Some(field), button), Some(button));
+        assert_eq!(width_to_report(button, Some(field), field), None);
     }
 
     #[test]

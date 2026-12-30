@@ -75,6 +75,10 @@ mod jump_source;
 // the input language shown at the caret when it was switched (a setting, off by default)
 mod lang_hint;
 mod left;
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(target_os = "linux")]
+pub(crate) mod linux_tray;
 pub(crate) mod look;
 mod middle;
 mod net_speed;
@@ -135,7 +139,13 @@ pub fn restart_requested() -> bool {
 /// Takes the dock's single-instance place. `None`: a dock is already running (it has been greeted) and this process should end.
 /// The guard must be kept for the life of the process; the receiver carries the messages other processes send (`stop`, `reload`).
 pub fn acquire() -> Option<(rf_win::single_instance::InstanceGuard, UnboundedReceiver<String>)> {
-    match rf_win::single_instance::acquire_app(control::APP, "hello") {
+    #[cfg(target_os = "linux")]
+    let shortcut = control::shortcut_message(&std::env::args().skip(1).take(3).collect::<Vec<_>>());
+    #[cfg(target_os = "linux")]
+    let message = shortcut.as_deref().unwrap_or("hello");
+    #[cfg(not(target_os = "linux"))]
+    let message = "hello";
+    match rf_win::single_instance::acquire_app(control::APP, message) {
         rf_win::single_instance::Role::Forwarded => None,
         rf_win::single_instance::Role::Primary(guard) => {
             // A dock that is alive but did not answer the greeting in time (the place is then taken anyway, for a dock that hung
@@ -150,6 +160,10 @@ pub fn acquire() -> Option<(rf_win::single_instance::InstanceGuard, UnboundedRec
                 std::mem::forget(here);
             }
             let (tx, rx) = futures::channel::mpsc::unbounded::<String>();
+            #[cfg(target_os = "linux")]
+            if let Some(message) = shortcut {
+                let _ = tx.unbounded_send(message);
+            }
             rf_win::single_instance::serve_app(control::APP, move |m| {
                 let _ = tx.unbounded_send(m);
             });

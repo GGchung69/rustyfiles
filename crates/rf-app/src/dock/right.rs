@@ -403,9 +403,23 @@ impl RightIsland {
         .detach();
     }
 
+    #[cfg(target_os = "linux")]
+    fn status_buttons(&self, cx: &App) -> Vec<Status> {
+        if !self.mon.is_home() {
+            return Vec::new();
+        }
+        let removable = !super::eject_view::drives(cx).is_empty();
+        let battery = super::sysstate::has_battery(cx);
+        match cx.try_global::<crate::settings::Settings>() {
+            Some(s) => linux_status_buttons(&s.dock_status_order, &s.dock_status_hidden, removable, battery),
+            None => linux_status_buttons(&[], &[], removable, battery),
+        }
+    }
+
     /// The island's own buttons to draw now, in the user's order and without the ones the user hid (the settings `dock_status_order`
     /// and `dock_status_hidden`; `status_order::drawn`: the IME's mode with the input language). Safe removal is among them only while
     /// there is something to remove. They are the primary monitor's: a secondary monitor's island has none.
+    #[cfg(not(target_os = "linux"))]
     fn status_buttons(&self, cx: &App) -> Vec<Status> {
         if !self.mon.is_home() {
             return Vec::new();
@@ -642,7 +656,7 @@ impl RightIsland {
         }
         let clock_w = self.clock_width();
         if self.mon.is_home() {
-            plan::SIDE_PAD + plan::status_block_of(&self.status_widths(cx)) + clock_w + plan::RIGHT_GAP + plan::BUTTON + plan::SIDE_PAD + self.tray_extra + if show_desktop_on(cx) { plan::SHOW_DESKTOP_EXTRA } else { 0.0 }
+            plan::SIDE_PAD + plan::status_block_of(&self.status_widths(cx)) + clock_w + if self.content.bell { plan::RIGHT_GAP + plan::BUTTON } else { 0.0 } + plan::SIDE_PAD + self.tray_extra + if show_desktop_on(cx) { plan::SHOW_DESKTOP_EXTRA } else { 0.0 }
         } else {
             plan::right_width_secondary(clock_w, self.content.bell)
         }
@@ -668,6 +682,8 @@ impl RightIsland {
     /// The host's layout may have changed what this island holds (the bell, by the monitor's width): true when it did.
     fn sync_content(&mut self, cx: &App) -> bool {
         let content = super::host::content_on(self.mon, cx);
+        #[cfg(target_os = "linux")]
+        let content = Content { bell: content.bell && rf_win::dock::desktop::has_notifications(), ..content };
         std::mem::replace(&mut self.content, content) != content
     }
 
@@ -820,7 +836,10 @@ impl RightIsland {
         let clock_width = if super::host::vertical(cx) { self.vertical_clock_h(cx) } else { self.clock_width() };
         if self.mon.is_home() {
             let mut c = super::empty::right_controls_with(clock_width, super::tray_strip::shape(cx), self.tray_extra, &self.status_widths(cx));
-            // the "Show desktop" strip after the bell (the last box), the island's full height
+            if !self.content.bell {
+                c.pop();
+            }
+            // the "Show desktop" strip after the last box, the island's full height
             if show_desktop_on(cx)
                 && let Some(bell) = c.last().copied()
             {
@@ -944,6 +963,19 @@ impl RightIsland {
 /// that app, the network and the volume symbol open the control centre. (The input language is the island's own:
 /// `RightIsland::open_methods_menu`; the island does not take the focus, so the window the user types in is still in front.)
 fn run_status(which: Status, cx: &mut App) {
+    #[cfg(target_os = "linux")]
+    if !own_control_centre(cx) {
+        let uri = match which {
+            Status::Network => Some("ms-settings:network"),
+            Status::Battery => Some("ms-settings:powersleep"),
+            Status::Volume => Some("ms-settings:sound"),
+            _ => None,
+        };
+        if let Some(uri) = uri.filter(|uri| rf_win::dock::desktop::has_page(uri)) {
+            super::panel_parts::open_uri(uri);
+            return;
+        }
+    }
     match which {
         Status::Eject => super::panel::toggle_eject(cx),
         Status::Security => super::panel_parts::open_uri("windowsdefender:"),
@@ -1275,7 +1307,7 @@ fn own_notifications(cx: &App) -> bool {
 
 /// What a click on the clock does: our calendar, or Windows' notification centre and calendar (Win+N) as before.
 fn open_calendar(mon: MonId, cx: &mut App) {
-    if own_calendar(cx) {
+    if cfg!(target_os = "linux") || own_calendar(cx) {
         super::panel::toggle_calendar_on(mon, cx);
     } else {
         rf_win::dock::triggers::notification_center();
@@ -1284,7 +1316,7 @@ fn open_calendar(mon: MonId, cx: &mut App) {
 
 /// What a click on the bell does: our notification panel, or Windows' notification centre (Win+N) as before.
 fn open_notifications(mon: MonId, cx: &mut App) {
-    if own_notifications(cx) {
+    if cfg!(target_os = "linux") || own_notifications(cx) {
         super::panel::toggle_notifications_on(mon, cx);
     } else {
         rf_win::dock::triggers::notification_center();
@@ -1507,7 +1539,9 @@ fn volume_after_notches(volume: f32, notches: i32, step: u8) -> f32 {
 
 /// What a click on the network or the volume symbol does (the symbols are the primary monitor's).
 fn open_controls(cx: &mut App) {
-    if own_control_centre(cx) {
+    // A minimal session may not ship a settings app. Keep the controls
+    // reachable there even if the preference came from another desktop.
+    if cfg!(target_os = "linux") || own_control_centre(cx) {
         super::panel::toggle_control_centre_on(MonId::HOME, cx);
     } else {
         rf_win::dock::triggers::quick_settings();
@@ -1524,7 +1558,10 @@ fn volume_opens_mixer(cx: &App) -> bool {
 /// open: a user who had EarTrumpet for that wanted it in the one button he already clicks. The wheel over the symbol is the
 /// system's volume either way (`RightIsland::volume_scrolled`).
 fn open_volume(cx: &mut App) {
-    if own_control_centre(cx) && volume_opens_mixer(cx) {
+    let mixer = own_control_centre(cx) && volume_opens_mixer(cx);
+    #[cfg(target_os = "linux")]
+    let mixer = mixer && rf_win::dock::desktop::has_mixer();
+    if mixer {
         super::panel::toggle_mixer_on(MonId::HOME, cx);
     } else {
         open_controls(cx);
@@ -1545,6 +1582,11 @@ fn volume_right_click_menu(setting: Option<bool>) -> bool {
 /// A right click on the volume symbol with the menu switch off: the output devices, to choose the one Windows plays to (issue 22).
 /// Our control centre opens with its list of them open; with Windows' own quick settings in use, it is Windows' sound page.
 fn open_output_devices(cx: &mut App) {
+    #[cfg(target_os = "linux")]
+    if !rf_win::dock::desktop::has_page("ms-settings:sound") {
+        super::panel::show_output_devices_on(MonId::HOME, cx);
+        return;
+    }
     if own_control_centre(cx) {
         super::panel::show_output_devices_on(MonId::HOME, cx);
     } else {
@@ -1562,6 +1604,8 @@ impl Render for RightIsland {
             self.desktop_hold = None;
         }
         let (pal, fallback) = super::host::frame_palette(&self.glass, window);
+        #[cfg(target_os = "linux")]
+        let fallback = fallback && super::host::bar_part(self.mon, super::host::Kind::Right, cx).is_none();
         // While a panel's glass has grown out of this island (grow_host.rs) the island's own glass is put away and the whole row stays on
         // the panel's glass: the island paints no fill of its own over it (nothing of the row fades, so no frames are asked for).
         let grown = super::grow_host::island_fade(self.mon, Kind::Right, cx);
@@ -1682,6 +1726,13 @@ impl Render for RightIsland {
                         .on_hover(cx.listener(move |me, on: &bool, _, cx| me.own_hover(OwnTip::Status(which), *on, cx)))
                         .on_mouse_down(MouseButton::Left, cx.listener(move |me, e: &MouseDownEvent, _, cx| {
                             super::tray_tip::press(cx);
+                            // Wayland only reports pointer events on our surfaces. Polling a global
+                            // cursor position would discard the press before it reaches the button.
+                            #[cfg(target_os = "linux")]
+                            if super::linux::local_pointer() {
+                                cx.defer(move |cx| run_status(which, cx));
+                                return;
+                            }
                             me.status_down(which, e.click_count, cx)
                         }))
                         // a right click on the volume symbol with its menu switch off: the output devices, to choose from
@@ -1804,6 +1855,32 @@ fn classify_home_hit(hit: usize, visible_tray: usize, has_chevron: bool, buttons
         Some(i) if i == buttons.len() + 1 => Some(Spot::Bell),
         // (the "Show desktop" strip)
         Some(_) => for_menu.then_some(Spot::Glass),
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn linux_status_buttons(order: &[String], hidden: &[String], removable: bool, battery: bool) -> Vec<Status> {
+    // Windows Security and the input language have no source on Linux; safe removal stays while a removable drive is present.
+    status_order::drawn(order, hidden, removable, false, false, battery)
+        .into_iter()
+        .filter(|s| !matches!(s, Status::Security | Status::Language | Status::ImeMode))
+        .collect()
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod linux_status_tests {
+    use super::linux_status_buttons;
+    use rf_win::dock::status_order::Status;
+
+    #[test]
+    fn linux_status_buttons_show_network_volume_battery_and_eject_only_when_present() {
+        assert_eq!(linux_status_buttons(&[], &[], true, true), [Status::Eject, Status::Network, Status::Volume, Status::Battery]);
+        assert_eq!(linux_status_buttons(&[], &[], false, false), [Status::Network, Status::Volume]);
+        let hidden = ["volume".to_string()];
+        assert!(!linux_status_buttons(&[], &hidden, false, true).contains(&Status::Volume));
+        for s in linux_status_buttons(&[], &[], true, true) {
+            assert!(!matches!(s, Status::Security | Status::Language | Status::ImeMode));
+        }
     }
 }
 
