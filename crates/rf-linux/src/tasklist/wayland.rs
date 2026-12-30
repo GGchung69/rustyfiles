@@ -62,6 +62,7 @@ pub(crate) struct WaylandWindow {
 pub(crate) struct Placement {
     pid: u32,
     minimizable: bool,
+    stacking: i32,
     movable: bool,
     fit: bool,
     #[serde(skip)]
@@ -239,7 +240,9 @@ pub(crate) fn toggle_date_menu() -> bool {
 // the current workspace's normal windows through our KWin script (#4875).
 fn desktop_action(state: &mut showdesktop::State, windows: &HashMap<u32, WaylandWindow>) -> showdesktop::Action {
     let mut local: Vec<_> = windows.values().filter(|w| !w.placement.elsewhere && (w.placement.minimizable || w.minimized)).collect();
-    local.sort_by_key(|w| (!w.activated, std::cmp::Reverse(w.id)));
+    // Pressing the strip can take focus before the click arrives. KWin's
+    // stacking order still tells us which window was in front (#4875).
+    local.sort_by_key(|w| (!w.activated, std::cmp::Reverse((w.placement.stacking, w.id))));
     let now: Vec<_> = local.iter().map(|w| showdesktop::Now {
         hwnd: w.id, exists: true, minimized: w.minimized,
     }).collect();
@@ -654,6 +657,27 @@ mod tests {
         windows.remove(&6);
         assert_eq!(desktop_action(&mut state, &windows), showdesktop::Action::Restore {
             windows: vec![2, 1], lower_desktop: true,
+        });
+    }
+
+    #[test]
+    fn the_desktop_strip_restores_the_stack_even_if_it_took_focus() {
+        let mut state = showdesktop::State::default();
+        let mut windows: HashMap<_, _> = [(1, 3), (10, 4), (11, 2)].into_iter().map(|(id, stacking)| {
+            let mut w = WaylandWindow::new(id);
+            w.placement.minimizable = true;
+            w.placement.stacking = stacking;
+            (id, w)
+        }).collect();
+        assert_eq!(desktop_action(&mut state, &windows), showdesktop::Action::Minimize {
+            windows: vec![10, 1, 11], raise_desktop: true,
+        });
+        for w in windows.values_mut() {
+            w.minimized = true;
+            w.placement.stacking = 0;
+        }
+        assert_eq!(desktop_action(&mut state, &windows), showdesktop::Action::Restore {
+            windows: vec![11, 1, 10], lower_desktop: true,
         });
     }
 

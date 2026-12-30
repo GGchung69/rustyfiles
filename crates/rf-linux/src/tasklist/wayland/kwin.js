@@ -47,6 +47,7 @@ function publish() {
             id: entry.id,
             pid: Math.max(0, Number(w.pid) || 0),
             minimizable: !!w.minimizable,
+            stacking: Number(w.stackingOrder) || 0,
             movable: !!w.moveableAcrossScreens,
             fit: !!w.moveable && !!w.resizeable && !w.fullScreen,
             title: String(w.caption || ""),
@@ -145,6 +146,7 @@ function next() {
 workspace.windowAdded.connect(added);
 workspace.windowRemoved.connect(removed);
 workspace.windowActivated.connect(changed);
+if (workspace.stackingOrderChanged) workspace.stackingOrderChanged.connect(changed);
 workspace.currentDesktopChanged.connect(changed);
 workspace.screensChanged.connect(changed);
 workspace.virtualScreenGeometryChanged.connect(changed);
