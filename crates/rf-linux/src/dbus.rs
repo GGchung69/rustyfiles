@@ -17,7 +17,7 @@ use std::time::Duration;
 pub(crate) const MSG_METHOD_CALL: u8 = 1;
 const MSG_METHOD_RETURN: u8 = 2;
 const MSG_ERROR: u8 = 3;
-const MSG_SIGNAL: u8 = 4;
+pub(crate) const MSG_SIGNAL: u8 = 4;
 
 const HDR_PATH: u8 = 1;
 const HDR_INTERFACE: u8 = 2;

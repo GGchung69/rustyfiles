@@ -1266,6 +1266,10 @@ impl Render for LeftIsland {
                         Some(im) => gpui::img(im).size(px(24. * pk)).into_any_element(),
                         None => text_14(div(), pk).child(plan::initial(&app.name)).into_any_element(),
                     };
+                    #[cfg(target_os = "linux")]
+                    let face = if let Some(badge) = super::linux_counts::badge(&app.key, 24. * pk, cx) {
+                        div().relative().size(px(24. * pk)).child(face).child(badge).into_any_element()
+                    } else { face };
                     row = row.child(
                         div()
                             .id(("dock-left-pin", i))

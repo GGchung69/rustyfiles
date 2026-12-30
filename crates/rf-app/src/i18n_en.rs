@@ -3375,6 +3375,7 @@ pub const EN: &[(&str, &str)] = &[
     ("Son kullanılıp kapatılan en çok üç uygulama, çalışan uygulamalardan sonra kendi çizgisinin ardında durur; bir tıkla yeniden açılır. Sabitlenmiş ya da çalışan uygulamalar burada tekrarlanmaz. Hangi uygulamaların çalıştığı yalnızca bu bilgisayarda, bu anahtar açıkken tutulur.", "Up to three apps you used last and closed stand after the running apps, behind a line of their own; one click opens them again. Pinned and running apps are not repeated there. Which apps ran is kept on this PC only, and only while this is on."),
     // (issue 705: the Turkish is the maintainer's to give; until then the key is the English)
     ("Uygulamaların düğmelerine koyduğu rozetler", "Badges apps put on their buttons"),
+    ("Destekleyen uygulamaların bildirdiği okunmamış ileti sayısını simgelerinde gösterir.", "Show unread counts on the icons of apps that publish them."),
     ("Dikkat isteyen uygulamanın simgesi zıplasın", "Bounce the icon of an app that asks for attention"),
     ("Dikkat isteyen uygulamaları gösterme", "Do not show which apps ask for attention"),
     ("Bir pencere yanıp söndüğünde uygulamasının simgesinde kırmızı nokta çıkmaz, simge zıplamaz ve otomatik gizlenen Dock açılmaz. Windows'un \"Görev çubuğu uygulamalarında yanıp sönmeyi göster\" ayarı kapalıysa bu zaten böyledir.", "When a window flashes, its app's icon gets no red dot and does not bounce, and an auto-hidden Dock does not come up. With Windows' own \"Show flashing on taskbar apps\" off this is so already."),

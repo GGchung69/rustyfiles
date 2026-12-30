@@ -199,7 +199,7 @@ pub(crate) fn entries() -> Vec<Entry> {
             | "dock_labels" | "dock_text_color" | "dock_active_accent" | "dock_lively" | "dock_opacity"
             | "dock_start_size" | "dock_start_app_overview" | "dock_search"
             | "dock_start_icon" | "dock_start_recommended" | "dock_search_history" | "dock_search_home" | "dock_search_radius"
-            | "dock_attention_bounce" | "dock_pins_left" | "dock_recent_apps" | "dock_ignored_apps"
+            | "dock_attention_bounce" | "dock_app_badges" | "dock_pins_left" | "dock_recent_apps" | "dock_ignored_apps"
             | "dock_hover_previews" | "dock_preview_size" | "dock_preview_close_ms"
             | "dock_preview_open_ms" | "dock_preview_switch_ms" | "dock_preview_near" | "dock_preview_controls" | "dock_preview_middle_close" | "dock_middle_click_close" | "dock_click_next_window"
             | "dock_hide_recycle_bin" | "dock_hide_downloads" | "dock_running_divider"
@@ -228,6 +228,10 @@ pub(crate) fn entries() -> Vec<Entry> {
             }
             if row.field == "dock_ignored_apps" {
                 row.title = t!("Dock'ta gizlenecek uygulamalar (ad veya masaüstü kimliği)");
+            }
+            if row.field == "dock_app_badges" {
+                row.needs = Needs::DockOn;
+                row.desc = Some(t!("Destekleyen uygulamaların bildirdiği okunmamış ileti sayısını simgelerinde gösterir."));
             }
             if row.field == "dock_start_icon" {
                 row.desc = Some(t!("Başlat düğmesi için bir resim seçin. Sıfırla düğmesi rustyfiles logosuna döner."));
@@ -3597,7 +3601,7 @@ mod tests {
             "dock_merge_left", "dock_side_tall", "dock_edge_gap", "dock_apps_left", "dock_left_centre_space", "dock_left_width",
             "dock_compact_when_thin", "dock_middle_low", "dock_labels", "dock_active_accent", "dock_text_color", "dock_lively",
             "dock_opacity", "dock_start_icon", "dock_search_radius", "dock_start_recommended", "dock_search_history", "dock_search_home", "dock_click_next_window",
-            "dock_attention_bounce", "dock_pins_left", "dock_recent_apps", "dock_ignored_apps", "dock_panel_radius", "dock_start_grow",
+            "dock_attention_bounce", "dock_app_badges", "dock_pins_left", "dock_recent_apps", "dock_ignored_apps", "dock_panel_radius", "dock_start_grow",
             "dock_backdrop_always", "dock_window_titles", "dock_window_title_size", "dock_bar_app_theme"]
         {
             assert!(rows.iter().any(|e| e.field == field), "{field}");

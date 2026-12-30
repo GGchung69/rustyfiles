@@ -4252,6 +4252,7 @@ fn apply_reloaded(fresh: Option<Settings>, stamp: Option<SystemTime>, cx: &mut A
     #[cfg(target_os = "linux")]
     {
         rf_win::tasklist::set_sway_scratchpad(fresh.dock_sway_scratchpad);
+        super::linux_counts::set_enabled(fresh.dock_app_badges, cx);
         // Do not keep the desktop awake after the user hides the only
         // button that can end this dock's request (#4875).
         let can_release = |s: &Settings| s.dock_own_control_centre
@@ -4614,6 +4615,8 @@ pub fn shutdown(cx: &mut App) {
     crate::shell::live::stop(cx);
     // the tray host's window goes next: Explorer's tray window is the first again and programs are asked to add their icons again
     crate::shell::trayhost::stop(cx);
+    #[cfg(target_os = "linux")]
+    super::linux_counts::set_enabled(false, cx);
     // the desktop cover goes next: its windows close and Explorer's desktop is simply visible again
     crate::shell::cover::stop(cx);
     super::thin::shutdown(cx);
@@ -4748,6 +4751,7 @@ pub fn run(messages: Option<UnboundedReceiver<String>>, cx: &mut App) {
     {
         publish_linux_displays(cx);
         rf_win::tasklist::set_sway_scratchpad(cx.global::<Settings>().dock_sway_scratchpad);
+        super::linux_counts::set_enabled(cx.global::<Settings>().dock_app_badges, cx);
         cx.background_spawn(async { rf_win::dock::power::prepare() }).detach();
         cx.on_app_quit(|cx| cx.background_spawn(async { rf_win::tasklist::stop_dock() })).detach();
         cx.observe_displays(|_, cx| {

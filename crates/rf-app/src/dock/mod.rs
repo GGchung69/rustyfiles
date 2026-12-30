@@ -78,6 +78,8 @@ mod left;
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "linux")]
+mod linux_counts;
+#[cfg(target_os = "linux")]
 pub(crate) mod linux_tray;
 pub(crate) mod look;
 mod middle;

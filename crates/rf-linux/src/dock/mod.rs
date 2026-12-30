@@ -31,6 +31,7 @@ pub mod tray_strip;
 pub mod attention;
 #[path = "../../../rf-win/src/dock/badges.rs"]
 pub mod badges;
+pub mod launcher_counts;
 pub mod band_backdrop;
 #[path = "../../../rf-win/src/dock/calendar.rs"]
 pub mod calendar;

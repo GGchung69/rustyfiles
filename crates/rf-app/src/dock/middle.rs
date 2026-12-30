@@ -1203,6 +1203,18 @@ impl MiddleIsland {
         !same
     }
 
+    fn app_badge(&self, item: &DockItem, side: f32, scale: f32, k: f32, offset: f32, _cx: &App) -> Option<AnyElement> {
+        let DockItem::App(app) = item else { return None };
+        #[cfg(target_os = "linux")]
+        if let Some(count) = super::linux_counts::badge(&app.key, side * k, _cx) {
+            return Some(count.into_any_element());
+        }
+        let p = self.badges.iter().find(|p| p.key == app.key)?;
+        let (factor, size) = rf_win::dock::badges::drawn(p.src, side * scale, p.images.len() as u32);
+        let image = p.images.get(factor.max(1) as usize - 1)?.clone();
+        Some(gpui::img(image).absolute().top(px(offset * k)).right(px(offset * k)).size(px(size / scale * k)).into_any_element())
+    }
+
     /// Marks the icons of the apps whose lone window has another icon than the one that was read (a group is pictured after its app, see
     /// `iconload`); the old picture stays until the new one is there. Whether there are any.
     fn take_window_icons(&mut self, items: &[DockItem]) -> bool {
@@ -2550,13 +2562,7 @@ impl Render for MiddleIsland {
                             .into_any_element(),
                     };
                     let wants = matches!(item, DockItem::App(a) if self.wanting.contains(&a.key));
-                    let badge = match item {
-                        DockItem::App(a) => self.badges.iter().find(|p| p.key == a.key).and_then(|p| {
-                            let (k, side) = rf_win::dock::badges::drawn(p.src, icon_side * scale, p.images.len() as u32);
-                            p.images.get(k.max(1) as usize - 1).map(|img| (img.clone(), side / scale))
-                        }),
-                        _ => None,
-                    };
+                    let badge = self.app_badge(item, icon_side, scale, k, -1., cx);
                     let hud = match (item, &self.vol_hud) {
                         (DockItem::App(a), Some(h)) if h.key == a.key => Some(vol_hud_look(h.level)),
                         _ => None,
@@ -2579,7 +2585,7 @@ impl Render for MiddleIsland {
                         .h(u(icon_side))
                         .child(picture)
                         // (the badge at the top right, the attention dot at the bottom right, as on the big icons: issue 3215)
-                        .when_some(badge, |d, (img, side)| d.child(gpui::img(img).absolute().top(u(-1.0)).right(u(-1.0)).size(u(side))))
+                        .when_some(badge, |d, badge| d.child(badge))
                         .when(wants, |d| {
                             let r = (icon_side * 0.34).clamp(6.0, 9.0);
                             d.child(div().absolute().bottom(u(-1.0)).right(u(-1.0)).size(u(r)).rounded_full().bg(look::attention_dot().hsla()).border(u(1.0)).border_color(gpui::hsla(0., 0., 1., 0.9)))
@@ -2728,16 +2734,10 @@ impl Render for MiddleIsland {
                     // the badge the app put on its taskbar button (a chat's unread count), at the icon's top right: the outer side of the
                     // icon on a dock at the bottom and on one at the right, as macOS draws it (issue 3215). The attention dot took the
                     // bottom right in its place, so an app with both (Discord with an unread count, flashing) shows both
-                    let badge = match item {
-                        DockItem::App(a) => self.badges.iter().find(|p| p.key == a.key).and_then(|p| {
-                            let (k, side) = rf_win::dock::badges::drawn(p.src, posed * scale, p.images.len() as u32);
-                            p.images.get(k.max(1) as usize - 1).map(|img| (img.clone(), side / scale))
-                        }),
-                        _ => None,
-                    };
+                    let badge = self.app_badge(item, posed, scale, k, 0., cx);
                     let has_marks = badge.is_some() || dot.is_some();
                     let marks = |d: gpui::Div| {
-                        d.when_some(badge, |d, (img, side)| d.child(gpui::img(img).absolute().top(u(0.0)).right(u(0.0)).size(u(side))))
+                        d.when_some(badge, |d, badge| d.child(badge))
                             .when_some(dot, |d, r| {
                                 d.child(
                                     div()
