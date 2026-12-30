@@ -2695,6 +2695,14 @@ fn start_windows(setup: Vec<Setup>, dark: bool) {
     }
 }
 
+// Without an explicit output KWin puts both sets of islands on the same screen (#4875).
+// The monitor handles are just ordinals. The names from publish_linux_displays carry GPUI's IDs.
+#[cfg(target_os = "linux")]
+fn island_display(name: Option<&str>, displays: &[monitors::Display]) -> Option<DisplayId> {
+    let display = displays.iter().find(|d| name.map_or(d.primary, |n| n == d.name))?;
+    display.name.strip_prefix("display-")?.parse().ok().map(DisplayId::new)
+}
+
 /// Opens the three windows of a dock. The home dock gets the weather source; a secondary one has no weather. False when no island could
 /// be opened.
 fn make_islands(dock: &mut Dock, geo: &Geo, scale: f32, lines: &rf_win::dock::clock::ClockLines, city: &str, locate: bool, edge: DockEdge, cx: &mut App) -> bool {
@@ -2702,12 +2710,14 @@ fn make_islands(dock: &mut Dock, geo: &Geo, scale: f32, lines: &rf_win::dock::cl
     let content = dock.content;
     let monitor_rect = dock.monitor.rect;
     let display = cx.primary_display().map(|d| d.id());
+    #[cfg(target_os = "linux")]
+    let display = island_display(dock.name.as_deref(), &monitors::displays()).or(display);
     let (middle_glass, right_glass) = (Rc::new(RefCell::new(IslandGlass::new())), Rc::new(RefCell::new(IslandGlass::new())));
     let left_glass = if geo.merged { middle_glass.clone() } else { Rc::new(RefCell::new(IslandGlass::new())) };
     let left = cx.new(|cx| LeftIsland::new(left_glass.clone(), mon, city, locate, content, cx));
     if geo.merged {
         dock.left = Some(left);
-    } else if let Some(placed) = open_left_window(mon, monitor_rect, edge, geo, left_glass, left.clone(), cx) {
+    } else if let Some(placed) = open_left_window(mon, monitor_rect, edge, geo, display, left_glass, left.clone(), cx) {
         dock.placed.push(placed);
         dock.left = Some(left);
     }
@@ -2726,8 +2736,8 @@ fn make_islands(dock: &mut Dock, geo: &Geo, scale: f32, lines: &rf_win::dock::cl
     !dock.placed.is_empty()
 }
 
-fn open_left_window(mon: MonId, monitor_rect: Rect, edge: DockEdge, geo: &Geo, glass: Rc<RefCell<IslandGlass>>, view: Entity<LeftIsland>, cx: &mut App) -> Option<Placed> {
-    let display = cx.primary_display().map(|d| d.id());
+#[allow(clippy::too_many_arguments)]
+fn open_left_window(mon: MonId, monitor_rect: Rect, edge: DockEdge, geo: &Geo, display: Option<DisplayId>, glass: Rc<RefCell<IslandGlass>>, view: Entity<LeftIsland>, cx: &mut App) -> Option<Placed> {
     let (handle, hwnd, _) = open_island(geo.placements.left.window, geo.scale, display, mon, Kind::Left, true, monitor_rect, edge, move |_, _| view, cx)?;
     Some(Placed { kind: Kind::Left, handle, hwnd, glass })
 }
@@ -2763,7 +2773,10 @@ fn rehost_left(cx: &mut App) {
         } else {
             let glass = Rc::new(RefCell::new(IslandGlass::new()));
             let show = cx.try_global::<Host>().and_then(|h| Some((h.dock(mon)?, h.prefs.desktop_only))).is_some_and(|(d, desktop_only)| stands_on_screen(desktop_only, d.fullscreen, d.tucked));
-            let Some(placed) = open_left_window(mon, monitor_rect, edge, &geo, glass.clone(), view.clone(), cx) else { continue };
+            let display = cx.primary_display().map(|d| d.id());
+            #[cfg(target_os = "linux")]
+            let display = island_display(monitor_name_on(mon, cx).as_deref(), &monitors::displays()).or(display);
+            let Some(placed) = open_left_window(mon, monitor_rect, edge, &geo, display, glass.clone(), view.clone(), cx) else { continue };
             let pl = geo.placements.left;
             glass.borrow_mut().set_shape(pl.glass_in_window());
             // (a dock parked for a full-screen program keeps its new island parked too, and shown past the screens with the
@@ -4877,6 +4890,21 @@ mod tests {
 
     fn monitor(rect: Rect, work: Rect) -> rf_win::dock::MonitorInfo {
         rf_win::dock::MonitorInfo { handle: 0, rect, work, dpi: 96 }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn each_island_uses_its_own_output_even_when_the_primary_is_listed_last() {
+        use super::{DisplayId, island_display, monitors::Display};
+        let r = Rect::new(0, 0, 1360, 880);
+        let displays = [
+            Display { name: "display-37".into(), info: monitor(r, r), primary: false },
+            Display { name: "display-19".into(), info: monitor(r, r), primary: true },
+        ];
+        assert_eq!(island_display(None, &displays), Some(DisplayId::new(19)));
+        assert_eq!(island_display(Some("display-37"), &displays), Some(DisplayId::new(37)));
+        assert_eq!(island_display(Some("display-42"), &displays), None);
+        assert_eq!(island_display(None, &[]), None);
     }
 
     /// The band a secondary dock keeps is put back into its area whether or not our hide of Explorer's taskbar is in force: a shown
