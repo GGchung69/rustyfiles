@@ -524,7 +524,14 @@ pub(super) fn search_requested(cx: &App) -> bool {
 fn toggle_home(mon: MonId, search: bool, cx: &mut App) -> bool {
     // "Start only on the main screen" (issue 907): wherever it was asked for, it opens on the main screen's dock
     let mon = if super::plan::start_main_only() { MonId::HOME } else { mon };
-    // Preserve the activating button even when both buttons show the same page.
+    if select_home(mon, search, cx) { return true; }
+    more::toggle_made(PanelId::START, mon, cx);
+    false
+}
+
+// A desktop shortcut and a click must select the same page, including
+// when Search was opened last and this request is for Start (#4875).
+fn select_home(mon: MonId, search: bool, cx: &mut App) -> bool {
     host_global(cx).search_requested = search;
     if separate_search(cx) && host::active(cx) == mon
         && let Some(p) = panel(cx).filter(|p| p.open == Some(PanelId::START))
@@ -533,7 +540,6 @@ fn toggle_home(mon: MonId, search: bool, cx: &mut App) -> bool {
         hooks.switch_home(search, cx);
         return true;
     }
-    more::toggle_made(PanelId::START, mon, cx);
     false
 }
 
@@ -547,7 +553,14 @@ pub(super) fn shortcut(key: super::control::Shortcut, cx: &mut App) {
     use super::control::Shortcut;
     super::linux::dismiss_menus(cx);
     let id = match key {
-        Shortcut::Start => PanelId::START,
+        Shortcut::Start | Shortcut::Search => {
+            if key == Shortcut::Search && cx.global::<crate::settings::Settings>().dock_search_hypersearch {
+                super::actions::open_quick_search();
+                return;
+            }
+            if select_home(host::active(cx), key == Shortcut::Search, cx) { return; }
+            PanelId::START
+        }
         Shortcut::Calendar => CALENDAR,
         Shortcut::Controls => CONTROL_CENTRE_ID,
         Shortcut::App(n) => {

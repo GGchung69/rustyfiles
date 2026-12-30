@@ -54,6 +54,7 @@ pub enum Command {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Shortcut {
     Start,
+    Search,
     Controls,
     Calendar,
     App(usize),
@@ -63,8 +64,10 @@ pub enum Shortcut {
 fn shortcut(key: &str) -> Option<Shortcut> {
     match key {
         "start" => Some(Shortcut::Start),
+        "search" => Some(Shortcut::Search),
         "controls" => Some(Shortcut::Controls),
         "calendar" => Some(Shortcut::Calendar),
+        "0" => Some(Shortcut::App(9)),
         _ => match key.as_bytes() {
             [n @ b'1'..=b'9'] => Some(Shortcut::App(usize::from(*n - b'1'))),
             _ => None,
@@ -914,7 +917,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     fn desktop_shortcuts_only_open_panels_and_numbered_apps() {
         use super::{shortcut, shortcut_message, Shortcut::*};
-        for (key, action) in [("start", Start), ("controls", Controls), ("calendar", Calendar), ("1", App(0)), ("9", App(8))] {
+        for (key, action) in [("start", Start), ("search", Search), ("controls", Controls), ("calendar", Calendar), ("1", App(0)), ("9", App(8)), ("0", App(9))] {
             assert_eq!(shortcut(key), Some(action));
             let message = shortcut_message(&["--dock".into(), key.into()]).unwrap();
             assert_eq!(parse_command(&message), Command::Shortcut(action));
@@ -922,7 +925,7 @@ mod tests {
         assert_eq!(shortcut_message(&["--dock".into()]), None);
         assert_eq!(shortcut_message(&["--shell".into(), "1".into()]), None);
         assert_eq!(shortcut_message(&["--dock".into(), "1".into(), "2".into()]), None);
-        for key in ["stop", "reload", "pin-path x", "0", "10", "-1", "1\nstop", "start\n", ""] {
+        for key in ["stop", "reload", "pin-path x", "00", "10", "-1", "1\nstop", "start\n", ""] {
             assert_eq!(shortcut(key), None);
             assert_eq!(shortcut_message(&["--dock".into(), key.into()]), None);
             assert_eq!(parse_command(&format!("shortcut {key}")), Command::Nothing);

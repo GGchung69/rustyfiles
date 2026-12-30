@@ -1815,12 +1815,16 @@ impl StartView {
         cx.notify();
     }
 
-    /// Left and Right belong to the panel and not to the search field: the power question, the letters, a cursor among the pinned apps or
-    /// the recommended entries.
+    // Field bindings can take an arrow before on_key sees it. Use the same
+    // test for pins, recommendations and the two columns in Search (#4875).
+    fn home_selected(&self) -> bool {
+        self.page == Page::Home && (self.spot.is_some() || self.suggestion_cursor.is_some())
+    }
+
     fn takes_sideways(&self) -> bool {
         matches!(self.power, PowerMenu::Confirming(_))
             || self.alphabet.is_some()
-            || (self.query.trim().is_empty() && self.page == Page::Home && self.spot.is_some())
+            || (self.query.trim().is_empty() && self.home_selected())
     }
 
     fn on_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -1984,7 +1988,7 @@ impl StartView {
                 cx.notify();
             }
             // left and right are the text field's, except while the cursor is in the pinned grid or the recommended entries
-            "left" | "right" if !searching && self.page == Page::Home && (self.spot.is_some() || self.suggestion_cursor.is_some()) => {
+            "left" | "right" if !searching && self.home_selected() => {
                 cx.stop_propagation();
                 self.move_cursor(if key == "left" { Move::Left } else { Move::Right }, field_at(cx));
                 cx.notify();

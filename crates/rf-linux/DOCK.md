@@ -14,8 +14,9 @@ the switch in Settings to stop future starts.
   Right-click an app or press Menu or Shift+F10 to see its pinning options
   and any actions from its desktop file. Use the arrows to select a command.
 - Right-click an app to pin or unpin it. Click a running app to switch to
-  its window or minimize it on desktops that support this. Hover to choose
-  or close a window. On X11 the preview can show live pictures when the
+  its window or minimize it on desktops that support this. Enable window
+  cycling in Dock settings to visit each window by clicking the same icon.
+  Hover to choose or close a window. On X11 the preview can show live pictures when the
   server supports Composite and Render. Minimized windows and native
   Wayland windows have title cards.
 - Middle-click an app or choose **New window** from its menu. The dock
@@ -63,9 +64,10 @@ The dock leaves your desktop's key bindings alone.
 | Command | Action |
 | --- | --- |
 | `rustyfiles --dock start` | Open or close Start. Type to search and press Enter to launch. |
+| `rustyfiles --dock search` | Open Search. With separate Start and Search enabled, switch between the two without closing the panel. |
 | `rustyfiles --dock controls` | Open or close the control centre. |
 | `rustyfiles --dock calendar` | Open or close the calendar. |
-| `rustyfiles --dock 1` through `rustyfiles --dock 9` | Click the corresponding app on the main dock, skipping folders and dividers. |
+| `rustyfiles --dock 1` through `rustyfiles --dock 9`, then `rustyfiles --dock 0` | Click one of the first ten apps on the main dock, skipping folders and dividers. |
 
 These commands also start the dock when it is closed. They leave your
 sign-in settings alone. Escape closes an open panel.
