@@ -462,7 +462,7 @@ impl MiddleIsland {
         let mut initial = model::merge(&[], Vec::new(), 0);
         if let Some(s) = cx.try_global::<Settings>() {
             let hidden = hidden_places(s, me.mon.is_home());
-            initial = model::shape(initial, hidden, &s.dock_ignored_apps, s.dock_running_divider, s.dock_show_task_manager);
+            initial = model::shape(initial, hidden, &s.dock_ignored_apps, s.dock_running_divider, show_task_manager(s));
         }
         me.items = initial;
         me.feel_keys = feel_keys(&me.items);
@@ -611,7 +611,7 @@ impl MiddleIsland {
         // what the user left out of the island or wants a line in (Settings › Dock)
         if let Some(s) = cx.try_global::<Settings>() {
             let hidden = hidden_places(s, self.mon.is_home());
-            items = model::shape(items, hidden, &s.dock_ignored_apps, s.dock_running_divider, s.dock_show_task_manager);
+            items = model::shape(items, hidden, &s.dock_ignored_apps, s.dock_running_divider, show_task_manager(s));
         }
         // the apps used last that are neither pinned nor running, behind a line of their own (Settings › Dock, off by default)
         if cx.try_global::<Settings>().is_some_and(|s| s.dock_recent_apps) {
@@ -3087,6 +3087,16 @@ fn take_idle_pins(items: &mut Vec<DockItem>) -> Vec<rf_win::dock::DockApp> {
     out
 }
 
+fn show_task_manager(s: &Settings) -> bool {
+    // A saved switch can outlive the installed monitor. Use the same
+    // startup probe as Settings, including on the very first frame (#4875).
+    #[cfg(target_os = "linux")]
+    if s.dock_task_manager_program.trim().is_empty() && rf_win::dock::desktop::system_monitor().is_none() {
+        return false;
+    }
+    s.dock_show_task_manager
+}
+
 /// The places one monitor's middle island leaves out. With `dock_places_main_only` a dock that is not on the main monitor has
 /// neither, whatever the two hide switches say; the main dock only follows those switches.
 fn hidden_places(s: &Settings, home: bool) -> model::HiddenPlaces {
@@ -3258,6 +3268,17 @@ mod tests {
         assert_eq!(super::apps_start(0.0, 0.0, 304.0, true), 0.0);
         assert_eq!(super::apps_start(0.0, 0.0, 304.0, false), 152.0);
         assert_eq!(super::apps_start(260.0, 0.0, 0.0, true), super::apps_start(260.0, 0.0, 0.0, false), "the full dock is the same");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_monitor_button_needs_both_the_switch_and_a_program() {
+        let mut s = super::Settings { dock_show_task_manager: true, ..Default::default() };
+        assert_eq!(super::show_task_manager(&s), rf_win::dock::desktop::system_monitor().is_some());
+        s.dock_task_manager_program = "/usr/local/bin/monitor".into();
+        assert!(super::show_task_manager(&s));
+        s.dock_show_task_manager = false;
+        assert!(!super::show_task_manager(&s));
     }
 
     #[test]

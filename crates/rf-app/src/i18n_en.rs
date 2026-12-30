@@ -3376,6 +3376,9 @@ pub const EN: &[(&str, &str)] = &[
     // (issue 705: the Turkish is the maintainer's to give; until then the key is the English)
     ("Uygulamaların düğmelerine koyduğu rozetler", "Badges apps put on their buttons"),
     ("Destekleyen uygulamaların bildirdiği okunmamış ileti sayısını simgelerinde gösterir.", "Show unread counts on the icons of apps that publish them."),
+    ("Pencereleri görmek için simgenin üzerinde bekleyin. Wayland pencerelerinin başlıkları gösterilir. X11'de canlı önizlemeler de gösterilebilir.", "Hover over an icon to see its windows. Wayland windows show their titles. On X11 you can also see live previews."),
+    ("Dock'ta sistem izleyici", "System monitor on the Dock"),
+    ("Uygulama simgelerinin sonuna sistem izleyiciyi ekler.", "Add the system monitor after the app icons."),
     ("Dikkat isteyen uygulamanın simgesi zıplasın", "Bounce the icon of an app that asks for attention"),
     ("Dikkat isteyen uygulamaları gösterme", "Do not show which apps ask for attention"),
     ("Bir pencere yanıp söndüğünde uygulamasının simgesinde kırmızı nokta çıkmaz, simge zıplamaz ve otomatik gizlenen Dock açılmaz. Windows'un \"Görev çubuğu uygulamalarında yanıp sönmeyi göster\" ayarı kapalıysa bu zaten böyledir.", "When a window flashes, its app's icon gets no red dot and does not bounce, and an auto-hidden Dock does not come up. With Windows' own \"Show flashing on taskbar apps\" off this is so already."),
@@ -4369,6 +4372,8 @@ pub const EN: &[(&str, &str)] = &[
     ("Dock tarzı, simgelerin boyutu ve büyümesi, köşeler, yazılar, hareket", "Dock style, icon size and growth, corners, text, motion"),
     ("Başlat ve arama", "Start and search"),
     ("Başlat menüsü, arama kutusu, Windows tuşu, hava durumu", "Start menu, search box, Windows key, weather"),
+    ("Başlat menüsü, arama kutusu ve arama geçmişi", "Start menu, search box and search history"),
+    ("Çalışan ve sabitlenmiş uygulamalar, pencere önizlemeleri", "Running and pinned apps, window previews"),
     ("Çalışan ve sabitlenmiş uygulamalar, önizlemeler, HyperIsland", "Running and pinned apps, previews, HyperIsland"),
     ("Tepsi, saat ve denetim merkezi", "Tray, clock and control centre"),
     ("Tepsi simgeleri, ağ ve ses simgeleri, saat, takvim, bildirimler", "Tray icons, network and volume icons, clock, calendar, notifications"),

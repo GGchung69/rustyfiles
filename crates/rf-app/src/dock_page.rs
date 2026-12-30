@@ -229,6 +229,13 @@ pub(crate) fn entries() -> Vec<Entry> {
             if row.field == "dock_ignored_apps" {
                 row.title = t!("Dock'ta gizlenecek uygulamalar (ad veya masaüstü kimliği)");
             }
+            if row.field == "dock_hover_previews" {
+                row.desc = Some(t!("Pencereleri görmek için simgenin üzerinde bekleyin. Wayland pencerelerinin başlıkları gösterilir. X11'de canlı önizlemeler de gösterilebilir."));
+            }
+            if row.field == "dock_show_task_manager" {
+                row.title = t!("Dock'ta sistem izleyici");
+                row.desc = Some(t!("Uygulama simgelerinin sonuna sistem izleyiciyi ekler."));
+            }
             if row.field == "dock_app_badges" {
                 row.needs = Needs::DockOn;
                 row.desc = Some(t!("Destekleyen uygulamaların bildirdiği okunmamış ileti sayısını simgelerinde gösterir."));

@@ -199,8 +199,14 @@ pub static SUBS: [SubInfo; 60] = [
     s(Sub::DockGeneral, Cat::Shell, L::PanelBottom, "Dock", "Dock'u açma, neleri üstlendiği, boyutu, yeri, gizlenmesi", true),
     // (the 48-row Dock page split in two, design 1.3.2: its look and its behaviour)
     s(Sub::DockLook, Cat::Shell, L::Palette, "Dock'un görünüşü", "Dock tarzı, simgelerin boyutu ve büyümesi, köşeler, yazılar, hareket", true),
+    #[cfg(not(target_os = "linux"))]
     s(Sub::DockLeft, Cat::Shell, L::PanelLeft, "Başlat ve arama", "Başlat menüsü, arama kutusu, Windows tuşu, hava durumu", true),
+    #[cfg(target_os = "linux")]
+    s(Sub::DockLeft, Cat::Shell, L::PanelLeft, "Başlat ve arama", "Başlat menüsü, arama kutusu ve arama geçmişi", true),
+    #[cfg(not(target_os = "linux"))]
     s(Sub::DockMiddle, Cat::Shell, L::LayoutGrid, "Uygulamalar", "Çalışan ve sabitlenmiş uygulamalar, önizlemeler, HyperIsland", true),
+    #[cfg(target_os = "linux")]
+    s(Sub::DockMiddle, Cat::Shell, L::LayoutGrid, "Uygulamalar", "Çalışan ve sabitlenmiş uygulamalar, pencere önizlemeleri", true),
     s(Sub::DockRight, Cat::Shell, L::PanelRight, "Tepsi, saat ve denetim merkezi", "Tepsi simgeleri, ağ ve ses simgeleri, saat, takvim, bildirimler", true),
     // (FAQ #7: about twenty people looked through every page for the switcher's settings)
     s(Sub::DockAltTab, Cat::Shell, L::AppWindow, "Alt+Tab", "rustyfiles'ın pencere değiştiricisi ya da Windows'unki", true),
