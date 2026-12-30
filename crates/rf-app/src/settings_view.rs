@@ -1040,6 +1040,15 @@ fn show_place(place: Place, cx: &mut App) {
 /// also made anew for this window: the one it was made in may be closed.
 pub(crate) fn entered(cx: &mut App) {
     ui(cx).shortcut_box = None;
+    #[cfg(target_os = "linux")]
+    cx.spawn(async move |cx| {
+        if cx.background_executor().spawn(async { rf_win::dock::desktop::prepare_system_monitor() }).await {
+            cx.update(|cx| {
+                pages_changed(cx);
+                cx.refresh_windows();
+            });
+        }
+    }).detach();
     // (Back in Settings goes through the pages of this visit, then out of it)
     ui(cx).trail.clear();
     // (an add-on installed on the last visit stands with the installed ones now)

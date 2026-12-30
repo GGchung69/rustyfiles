@@ -177,9 +177,12 @@ pub(crate) fn entries() -> Vec<Entry> {
     if !sway { all.retain(|e| e.field != "dock_sway_scratchpad"); }
     if cfg!(target_os = "linux") {
         #[cfg(target_os = "linux")]
-        let (external, desktop) = (rf_win::sysstatus::brightness::supports_external(), rf_win::dock::desktop::can_show_desktop());
+        let (external, desktop, monitor) = (
+            rf_win::sysstatus::brightness::supports_external(), rf_win::dock::desktop::can_show_desktop(),
+            rf_win::dock::desktop::system_monitor().is_some(),
+        );
         #[cfg(not(target_os = "linux"))]
-        let (external, desktop) = (false, false);
+        let (external, desktop, monitor) = (false, false, false);
         // wlr-foreign-toplevel does not report workspaces (#4875).
         let workspaces = sway || std::env::var_os("WAYLAND_DISPLAY").is_none_or(|v| v.is_empty())
             || std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default().split(':')
@@ -208,6 +211,7 @@ pub(crate) fn entries() -> Vec<Entry> {
             | "dock_tray_two_rows" | "dock_tray_chevron_left"
         ) || (workspaces && matches!(e.field, "dock_all_desktops" | "dock_open_on_clicked_monitor"))
             || (external && e.field == "dock_monitor_brightness")
+            || (monitor && e.field == "dock_show_task_manager")
             || (desktop && e.field == "dock_show_desktop"));
         for row in &mut all {
             if row.field == "dock_backdrop_always" {
@@ -3600,6 +3604,7 @@ mod tests {
         }
         assert_eq!(rows.iter().any(|e| e.field == "dock_monitor_brightness"), rf_win::sysstatus::brightness::supports_external());
         assert_eq!(rows.iter().any(|e| e.field == "dock_show_desktop"), rf_win::dock::desktop::can_show_desktop());
+        assert_eq!(rows.iter().any(|e| e.field == "dock_show_task_manager"), rf_win::dock::desktop::system_monitor().is_some());
         assert!(rows.iter().any(|e| e.field == "shell_tray_host"));
         assert!(rows.iter().any(|e| e.field == "dock_tray_all_icons"));
         for key in ["dock_own_control_centre", "dock_volume_mixer", "dock_volume_right_click_menu", "dock_scroll_volume", "dock_scroll_volume_step", "dock_volume_preview_sound"] {

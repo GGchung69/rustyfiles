@@ -145,6 +145,19 @@ pub(super) fn installed_name(id: &str) -> Option<String> {
     cache.as_ref()?.1.iter().find(|app| app.id.eq_ignore_ascii_case(id)).map(|app| app.name.clone())
 }
 
+// The dock launches a system monitor by program, but its window is grouped
+// under an installed desktop ID such as org.gnome.SystemMonitor (#4875).
+pub(super) fn installed_program(id: &str, program: &str) -> bool {
+    let Some(cache) = DETAILS.get() else { return false };
+    let cached = cache.lock().unwrap_or_else(|p| p.into_inner());
+    cached.as_ref().is_some_and(|(_, entries)| starts_program(entries, id, program))
+}
+
+fn starts_program(entries: &[AppDetails], id: &str, program: &str) -> bool {
+    entries.iter().find(|app| app.id.eq_ignore_ascii_case(id))
+        .and_then(|app| exec_basename(&app.exec)).is_some_and(|name| name == program)
+}
+
 fn standalone(info: &WindowIdentity<'_>) -> bool {
     [info.app_id, info.wm_class, info.wm_instance].into_iter().flatten().any(|id| id.eq_ignore_ascii_case(FILE_MANAGER))
 }
@@ -209,6 +222,14 @@ mod tests {
 
     fn info<'a>(wm_class: Option<&'a str>, app_id: Option<&'a str>, exe: Option<&'a str>) -> WindowIdentity<'a> {
         WindowIdentity { wm_instance: None, wm_class, app_id, exe: exe.map(Path::new) }
+    }
+
+    #[test]
+    fn a_system_monitors_launcher_can_have_a_different_name_from_its_program() {
+        let apps = [app("org.gnome.SystemMonitor.desktop", "env LANG=C /usr/bin/gnome-system-monitor %U", None)];
+        assert!(starts_program(&apps, "org.gnome.systemmonitor.desktop", "gnome-system-monitor"));
+        assert!(!starts_program(&apps, "org.gnome.systemmonitor.desktop", "gnome-system"));
+        assert!(!starts_program(&apps, "org.other.SystemMonitor.desktop", "gnome-system-monitor"));
     }
 
     #[test]

@@ -33,6 +33,8 @@ the switch in Settings to stop future starts.
 - On Plasma and X11 window managers that support **Show desktop**, double-click
   an empty part of the dock to show the desktop. Double-click again to return.
   You can also enable the **Show desktop** strip next to the clock.
+- If a system monitor is installed, you can add its icon to the end of the
+  apps island in Dock settings. Its window takes the same spot when open.
 - Click the clock for the calendar. Click the sound, network or battery
   indicator for the control centre. The available controls depend on your
   desktop. Sound uses PipeWire (`wpctl`) or PulseAudio (`pactl`). Brightness

@@ -10,7 +10,6 @@ pub use show::{can_show_desktop, toggle_show_desktop};
 struct Tools {
     show_desktop: Option<show::Backend>,
     settings: Option<PathBuf>,
-    monitor: Option<PathBuf>,
     sound: Option<PathBuf>,
     mixer: bool,
     network: Option<PathBuf>,
@@ -22,6 +21,19 @@ struct Tools {
 }
 
 static TOOLS: OnceLock<Tools> = OnceLock::new();
+static MONITOR: OnceLock<Option<PathBuf>> = OnceLock::new();
+
+fn paths() -> Vec<PathBuf> {
+    std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()).filter(|p| p.is_absolute()).collect()
+}
+
+fn monitor(paths: &[PathBuf], kde: bool) -> Option<PathBuf> {
+    if kde {
+        first(paths, &["plasma-systemmonitor", "ksysguard", "gnome-system-monitor", "xfce4-taskmanager"])
+    } else {
+        first(paths, &["gnome-system-monitor", "missioncenter", "xfce4-taskmanager", "mate-system-monitor", "plasma-systemmonitor", "lxtask"])
+    }
+}
 
 fn first(paths: &[PathBuf], programs: &[&str]) -> Option<PathBuf> {
     use std::os::unix::fs::PermissionsExt;
@@ -38,7 +50,7 @@ fn gnome_settings(desktop: &str) -> bool {
 pub fn prepare() {
     crate::accent::prepare_dock();
     TOOLS.get_or_init(|| {
-        let paths: Vec<_> = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()).filter(|p| p.is_absolute()).collect();
+        let paths = paths();
         let kde = crate::kio::on_kde();
         let gnome = gnome_settings(&std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default());
         let settings = if kde {
@@ -48,11 +60,7 @@ pub fn prepare() {
         } else {
             first(&paths, &["xfce4-settings-manager", "mate-control-center", "lxqt-config"])
         };
-        let monitor = if kde {
-            first(&paths, &["plasma-systemmonitor", "ksysguard", "gnome-system-monitor", "xfce4-taskmanager"])
-        } else {
-            first(&paths, &["gnome-system-monitor", "missioncenter", "xfce4-taskmanager", "mate-system-monitor", "plasma-systemmonitor", "lxtask"])
-        };
+        MONITOR.get_or_init(|| monitor(&paths, kde));
         let swaync = if !kde && crate::tasklist::wayland_session() {
             first(&paths, &["swaync-client"])
         } else { None };
@@ -76,7 +84,7 @@ pub fn prepare() {
         };
         Tools {
             show_desktop: show::detect(),
-            settings, monitor, mixer, sound: first(&paths, &["pavucontrol"]), network: first(&paths, &["nm-connection-editor"]),
+            settings, mixer, sound: first(&paths, &["pavucontrol"]), network: first(&paths, &["nm-connection-editor"]),
             bluetooth: first(&paths, &["blueman-manager"]), swaync, display, cast: first(&paths, &["gnome-network-displays"]), snip,
         }
     });
@@ -126,8 +134,14 @@ pub fn show_notifications() -> anyhow::Result<()> {
     open_page("ms-settings:notifications")
 }
 
+/// Standalone Settings runs outside the dock process. Probe PATH on its
+/// worker only once and refresh the page if a monitor was found (#4875).
+pub fn prepare_system_monitor() -> bool {
+    MONITOR.get().is_none() && MONITOR.get_or_init(|| monitor(&paths(), crate::kio::on_kde())).is_some()
+}
+
 pub fn system_monitor() -> Option<&'static Path> {
-    TOOLS.get()?.monitor.as_deref()
+    MONITOR.get()?.as_deref()
 }
 
 // Translate the shared menu's page identifiers to the desktop's own panels.
